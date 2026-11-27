@@ -322,7 +322,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for VlessClientStream<S> {
                 match Pin::new(&mut this.inner).poll_write(cx, &this.write_coalesce_buf) {
                     Poll::Pending => break,
                     Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                    Poll::Ready(Ok(0)) => break,
+                    Poll::Ready(Ok(0)) => {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "VLESS write zero",
+                        )));
+                    }
                     Poll::Ready(Ok(n)) => this.write_coalesce_buf.advance(n),
                 }
             }

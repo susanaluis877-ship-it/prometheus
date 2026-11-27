@@ -274,7 +274,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for VisionStream<S> {
             match Pin::new(&mut this.inner).poll_write(cx, &this.write_wire_buf) {
                 Poll::Pending => break,
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Ready(Ok(0)) => break,
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "Vision 底层写入断开",
+                    )));
+                }
                 Poll::Ready(Ok(n)) => this.write_wire_buf.advance(n),
             }
         }

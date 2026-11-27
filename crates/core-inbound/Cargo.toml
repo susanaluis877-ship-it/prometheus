@@ -11,6 +11,7 @@ futures.workspace = true
 libc.workspace = true
 netstack-smoltcp.workspace = true
 parking_lot.workspace = true
+socket2.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tun-rs.workspace = true

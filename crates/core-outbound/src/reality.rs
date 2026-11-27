@@ -478,16 +478,27 @@ where
     let read_keys = TrafficKeys::from_secret(suite, &s_ap_secret)?;
     let write_keys = TrafficKeys::from_secret(suite, &c_ap_secret)?;
 
-    Ok(RealityTlsStream::new(io_stream, read_keys, write_keys))
+    Ok(RealityTlsStream::with_secrets(
+        io_stream,
+        suite,
+        s_ap_secret,
+        c_ap_secret,
+        read_keys,
+        write_keys,
+    ))
 }
 
 /// Full-duplex async TLS 1.3 stream established after REALITY authentication.
 pub struct RealityTlsStream<S> {
     inner: S,
+    suite: Tls13Suite,
+    read_secret: Vec<u8>,
+    write_secret: Vec<u8>,
     read_keys: TrafficKeys,
     write_keys: TrafficKeys,
     raw_in: BytesMut,
     plain_in: BytesMut,
+    post_hs_buf: BytesMut,
     write_cipher_buf: BytesMut,
     read_direct_raw: bool,
     eof: bool,
@@ -495,12 +506,34 @@ pub struct RealityTlsStream<S> {
 
 impl<S> RealityTlsStream<S> {
     pub fn new(inner: S, read_keys: TrafficKeys, write_keys: TrafficKeys) -> Self {
+        Self::with_secrets(
+            inner,
+            Tls13Suite::Aes128GcmSha256,
+            Vec::new(),
+            Vec::new(),
+            read_keys,
+            write_keys,
+        )
+    }
+
+    pub fn with_secrets(
+        inner: S,
+        suite: Tls13Suite,
+        read_secret: Vec<u8>,
+        write_secret: Vec<u8>,
+        read_keys: TrafficKeys,
+        write_keys: TrafficKeys,
+    ) -> Self {
         Self {
             inner,
+            suite,
+            read_secret,
+            write_secret,
             read_keys,
             write_keys,
             raw_in: BytesMut::with_capacity(32 * 1024),
             plain_in: BytesMut::with_capacity(32 * 1024),
+            post_hs_buf: BytesMut::new(),
             write_cipher_buf: BytesMut::with_capacity(32 * 1024),
             read_direct_raw: false,
             eof: false,
@@ -549,7 +582,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for RealityTlsStream<S> {
             if this.raw_in.len() >= 5 {
                 let rec_type = this.raw_in[0];
                 let rec_len = u16::from_be_bytes([this.raw_in[3], this.raw_in[4]]) as usize;
-                if rec_len > MAX_TLS_PLAINTEXT + 256 {
+                // Allow RFC 8446 record padding + AEAD expansion (matches rustls 18432B ciphertext bound)
+                if rec_len > MAX_TLS_PLAINTEXT + 2048 {
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "TLS 1.3 记录长度超出上限",
@@ -588,11 +622,54 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for RealityTlsStream<S> {
                             continue;
                         }
                         0x16 => {
-                            // Post-handshake NewSessionTicket etc. — safely ignore
+                            // Post-handshake messages (`NewSessionTicket` 0x04, `KeyUpdate` 0x18 per RFC 8446 §4.6)
+                            if plain_len > 0 {
+                                this.post_hs_buf.extend_from_slice(&body[..plain_len]);
+                                while let Some((mtype, full_msg)) = take_handshake_msg(&mut this.post_hs_buf)
+                                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?
+                                {
+                                    if mtype == 0x18 && !this.read_secret.is_empty() {
+                                        let hlen = this.suite.hash_len();
+                                        let next_read = hkdf_expand_label(
+                                            this.suite,
+                                            &this.read_secret,
+                                            b"traffic upd",
+                                            b"",
+                                            hlen,
+                                        )
+                                        .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+                                        this.read_keys = TrafficKeys::from_secret(this.suite, &next_read)
+                                            .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+                                        this.read_secret = next_read;
+
+                                        // If peer requested reciprocal KeyUpdate (`update_requested == 1`)
+                                        if full_msg.len() >= 5 && full_msg[4] == 1 && !this.write_secret.is_empty() {
+                                            let ku_reply = [0x18u8, 0x00, 0x00, 0x01, 0x00];
+                                            let ku_rec = this
+                                                .write_keys
+                                                .seal_record(0x16, &ku_reply)
+                                                .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+                                            this.write_cipher_buf.extend_from_slice(&ku_rec);
+
+                                            let next_write = hkdf_expand_label(
+                                                this.suite,
+                                                &this.write_secret,
+                                                b"traffic upd",
+                                                b"",
+                                                hlen,
+                                            )
+                                            .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+                                            this.write_keys = TrafficKeys::from_secret(this.suite, &next_write)
+                                                .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+                                            this.write_secret = next_write;
+                                        }
+                                    }
+                                }
+                            }
                             continue;
                         }
                         0x15 => {
-                            // close_notify or alert
+                            // close_notify or error alert
                             this.eof = true;
                             return Poll::Ready(Ok(()));
                         }
@@ -611,6 +688,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for RealityTlsStream<S> {
                     let filled = rbuf.filled();
                     if filled.is_empty() {
                         this.eof = true;
+                        if !this.raw_in.is_empty() {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "TLS 1.3 记录未完整接收即断开连接",
+                            )));
+                        }
                         return Poll::Ready(Ok(()));
                     }
                     this.raw_in.extend_from_slice(filled);
@@ -661,7 +744,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for RealityTlsStream<S> {
             match Pin::new(&mut this.inner).poll_write(cx, &this.write_cipher_buf) {
                 Poll::Pending => break,
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Ready(Ok(0)) => break,
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "TLS 底层连接已断开",
+                    )));
+                }
                 Poll::Ready(Ok(n)) => {
                     this.write_cipher_buf.advance(n);
                 }

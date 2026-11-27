@@ -16,7 +16,7 @@ use core_inbound::macos_net::{detect_lan_ipv4, MacosNetManager};
 use core_inbound::mixed::{start_mixed_inbound, MixedInboundHandle};
 use core_inbound::tun_inbound::{start_tun_inbound, TunHandle};
 use core_inbound::InboundDispatcher;
-use core_outbound::dialer::{as_udp_exchange, ProtectedDialer};
+use core_outbound::dialer::{as_udp_exchange, host_still_owns_ipv4, ProtectedDialer};
 pub use core_outbound::NodeProbeResult;
 use core_outbound::{
     BoxedStream, NodeRuntimeTelemetry, OutboundManager, SubscriptionRuntime,
@@ -33,7 +33,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::{broadcast, Mutex as AsyncMutex};
 use tracing::{info, warn};
 use uuid::Uuid;
@@ -1060,8 +1060,10 @@ impl Engine {
                 disp,
             )
             .await?;
+            self.dialer.set_tun_active(true);
             *guard = Some(handle);
         } else if let Some(handle) = guard.take() {
+            self.dialer.set_tun_active(false);
             handle.stop().await;
         }
 
@@ -1234,6 +1236,7 @@ impl Engine {
             *self.system_proxy_active.lock() = false;
         }
         if let Some(tun) = self.tun_handle.lock().await.take() {
+            self.dialer.set_tun_active(false);
             tun.stop().await;
         }
         if let Some(mixed) = self.mixed_handle.lock().await.take() {
@@ -1561,14 +1564,22 @@ impl Engine {
             (e, format!("{} → 无可用节点", sub_name), "error")
         })?;
         let node_key = OutboundManager::sub_node_key(sub_id, handler.name());
-        match handler.connect_tcp(target).await {
-            Ok(s) => {
+        match tokio::time::timeout(Duration::from_secs(10), handler.connect_tcp(target)).await {
+            Ok(Ok(s)) => {
                 self.outbounds.mark_node_success(&node_key);
                 Ok((s, format!("{} → {}", sub_name, desc)))
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 self.outbounds.mark_node_failure(&node_key);
                 Err((e, format!("{} → {}", sub_name, desc), "error"))
+            }
+            Err(_) => {
+                self.outbounds.mark_node_failure(&node_key);
+                Err((
+                    anyhow!("连接订阅节点 '{}' 握手超时", desc),
+                    format!("{} → {}", sub_name, desc),
+                    "error",
+                ))
             }
         }
     }
@@ -1709,6 +1720,7 @@ impl InboundDispatcher for Engine {
                 upload_bytes: 0,
                 download_bytes: 0,
             });
+            write_inbound_connect_error(inbound_tag, &mut client_stream, true).await;
             bail!(
                 "检测到指向 Prometheus 自身混合代理监听端口 ({}) 的回环请求，已安全拦截",
                 target
@@ -1734,6 +1746,7 @@ impl InboundDispatcher for Engine {
                 upload_bytes: 0,
                 download_bytes: 0,
             });
+            write_inbound_connect_error(inbound_tag, &mut client_stream, true).await;
             bail!(
                 "检测到引擎自身出站流量回流 ({} -> {})，已自动刷新物理网卡绑定并阻断回环",
                 src_addr,
@@ -1815,42 +1828,116 @@ impl InboundDispatcher for Engine {
                     Err((err, chain_label, status_label)) => {
                         self.update_connection_outbound(id, &chain_label, status_label);
                         self.finish_connection_metrics(id, 0, 0, status_label);
+                        write_inbound_connect_error(
+                            inbound_tag,
+                            &mut client_stream,
+                            status_label == "rejected",
+                        )
+                        .await;
                         return Err(err);
                     }
                 }
             } else if let Some(top_handler) = self.outbounds.get_top_node(&decision.target) {
                 let top_key = OutboundManager::top_node_key(&decision.target);
-                match top_handler.connect_tcp(&target).await {
-                    Ok(s) => {
+                let connect_res =
+                    tokio::time::timeout(Duration::from_secs(10), top_handler.connect_tcp(&target))
+                        .await;
+                match connect_res {
+                    Ok(Ok(s)) => {
                         self.outbounds.mark_node_success(&top_key);
                         s
                     }
-                    Err(err) => {
-                        let status_label = if decision.target == "REJECT" {
+                    Ok(Err(err)) => {
+                        let is_rejected = decision.target == "REJECT";
+                        let status_label = if is_rejected {
                             "rejected"
                         } else {
                             self.outbounds.mark_node_failure(&top_key);
                             "error"
                         };
                         self.finish_connection_metrics(id, 0, 0, status_label);
+                        write_inbound_connect_error(inbound_tag, &mut client_stream, is_rejected)
+                            .await;
                         return Err(err).with_context(|| {
                             format!("通过 '{}' 连接目标 '{}' 失败", decision.target, target)
                         });
                     }
+                    Err(_) => {
+                        self.outbounds.mark_node_failure(&top_key);
+                        self.finish_connection_metrics(id, 0, 0, "error");
+                        write_inbound_connect_error(inbound_tag, &mut client_stream, false).await;
+                        bail!("通过 '{}' 连接目标 '{}' 握手超时", decision.target, target);
+                    }
                 }
             } else {
                 self.finish_connection_metrics(id, 0, 0, "error");
+                write_inbound_connect_error(inbound_tag, &mut client_stream, false).await;
                 bail!("未找到顶层节点或订阅: '{}'", decision.target);
             };
 
+        // Send HTTP CONNECT `200 Connection Established` or SOCKS5 `0x05 0x00` ONLY AFTER
+        // the upstream tunnel is genuinely established so downstream proxies (e.g. Surge) never
+        // see false-positive `200 OK` followed by abrupt EOF when an outbound dial fails.
+        if let Err(e) = write_inbound_connect_success(inbound_tag, &mut client_stream).await {
+            self.finish_connection_metrics(id, 0, 0, "error");
+            return Err(e.into());
+        }
+
+        // Snapshot local physical interface IPv4 for non-loopback flows so Wi-Fi disconnect / DHCP IP
+        // changes immediately evict stale blackholed tunnels within <= 2 seconds.
+        let is_local_target = match &target {
+            TargetAddr::Ip(ip, _) => ip.is_loopback(),
+            TargetAddr::Domain(d, _) => {
+                let c = d.trim().trim_end_matches('.').to_ascii_lowercase();
+                c == "localhost" || c.ends_with(".localhost")
+            }
+        };
+        let bound_local_ipv4 = if is_local_target && decision.target == "DIRECT" {
+            None
+        } else {
+            self.dialer.current_bound_ipv4()
+        };
+
         self.active_conns.fetch_add(1, Ordering::Relaxed);
-        let relay_res = relay_bidirectional_counted(
+        let relay_fut = relay_bidirectional_counted(
             &mut client_stream,
             &mut remote_stream,
             &self.upload_total,
             &self.download_total,
-        )
-        .await;
+            Duration::from_secs(15),
+        );
+
+        let relay_res = if let Some(expected_ip) = bound_local_ipv4 {
+            let mut net_watch = tokio::time::interval(Duration::from_secs(2));
+            net_watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // Consume initial immediate tick
+            net_watch.tick().await;
+            tokio::pin!(relay_fut);
+            loop {
+                tokio::select! {
+                    res = &mut relay_fut => break res,
+                    _ = net_watch.tick() => {
+                        if !host_still_owns_ipv4(expected_ip) {
+                            let _ = self.dialer.refresh_physical_interface();
+                            warn!(
+                                "检测到物理网卡原 IP ({}) 已失效或断连，主动回收僵尸长连接 #{} ({})",
+                                expected_ip, id, target
+                            );
+                            break Err((
+                                std::io::Error::new(
+                                    std::io::ErrorKind::AddrNotAvailable,
+                                    format!("本地网卡 IP {} 已变更或断连", expected_ip),
+                                ),
+                                0,
+                                0,
+                            ));
+                        }
+                    }
+                }
+            }
+        } else {
+            relay_fut.await
+        };
         self.active_conns.fetch_sub(1, Ordering::Relaxed);
 
         match relay_res {
@@ -1858,58 +1945,491 @@ impl InboundDispatcher for Engine {
                 self.finish_connection_metrics(id, up, down, "closed");
                 Ok(())
             }
-            Err(e) => {
-                self.finish_connection_metrics(id, 0, 0, "error");
+            Err((e, up, down)) => {
+                self.finish_connection_metrics(id, up, down, "error");
                 Err(e.into())
             }
         }
     }
 }
 
-async fn relay_bidirectional_counted<A, B>(
+async fn write_inbound_connect_success<S>(inbound_tag: &str, client: &mut S) -> std::io::Result<()>
+where
+    S: tokio::io::AsyncWrite + Unpin + ?Sized,
+{
+    match inbound_tag {
+        "HTTP-CONNECT" => {
+            client
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await?;
+            client.flush().await?;
+        }
+        "SOCKS5" => {
+            client
+                .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .await?;
+            client.flush().await?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+async fn write_inbound_connect_error<S>(inbound_tag: &str, client: &mut S, is_rejected: bool)
+where
+    S: tokio::io::AsyncWrite + Unpin + ?Sized,
+{
+    match inbound_tag {
+        "HTTP-CONNECT" => {
+            let resp: &[u8] = if is_rejected {
+                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            } else {
+                b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            };
+            let _ = client.write_all(resp).await;
+            let _ = client.flush().await;
+            let _ = client.shutdown().await;
+        }
+        "SOCKS5" => {
+            let rep = if is_rejected { 0x02 } else { 0x05 };
+            let _ = client
+                .write_all(&[0x05, rep, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .await;
+            let _ = client.flush().await;
+            let _ = client.shutdown().await;
+        }
+        _ => {
+            let _ = client.shutdown().await;
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HalfState {
+    Transferring,
+    ShuttingDown,
+    Done,
+}
+
+struct TransferHalf {
+    buf: Box<[u8; 16384]>,
+    pos: usize,
+    cap: usize,
+    need_flush: bool,
+    state: HalfState,
+    transferred: u64,
+}
+
+impl TransferHalf {
+    fn new() -> Self {
+        Self {
+            buf: Box::new([0u8; 16384]),
+            pos: 0,
+            cap: 0,
+            need_flush: false,
+            state: HalfState::Transferring,
+            transferred: 0,
+        }
+    }
+
+    fn poll_transfer<R, W>(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+        reader: &mut R,
+        writer: &mut W,
+        global_counter: &AtomicU64,
+        made_progress: &mut bool,
+    ) -> std::task::Poll<std::io::Result<()>>
+    where
+        R: tokio::io::AsyncRead + Unpin + ?Sized,
+        W: tokio::io::AsyncWrite + Unpin + ?Sized,
+    {
+        use std::pin::Pin;
+        use std::task::Poll;
+        use tokio::io::ReadBuf;
+
+        let mut coop_budget = 0usize;
+
+        while self.state == HalfState::Transferring {
+            // 1. Drain any buffered plaintext into `writer` first
+            while self.pos < self.cap {
+                match Pin::new(&mut *writer).poll_write(cx, &self.buf[self.pos..self.cap]) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Ready(Ok(0)) => {
+                        return Poll::Ready(Err(std::io::Error::new(
+                            std::io::ErrorKind::WriteZero,
+                            "relay write returned 0 bytes",
+                        )));
+                    }
+                    Poll::Ready(Ok(n)) => {
+                        self.pos += n;
+                        self.need_flush = true;
+                        self.transferred += n as u64;
+                        global_counter.fetch_add(n as u64, Ordering::Relaxed);
+                        *made_progress = true;
+                    }
+                }
+            }
+
+            // Cooperative yield after 32 chunks (512 KiB) so one high-rate flow never starves peers
+            if coop_budget >= 32 {
+                if self.need_flush {
+                    match Pin::new(&mut *writer).poll_flush(cx) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                        Poll::Ready(Ok(())) => self.need_flush = false,
+                    }
+                }
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            coop_budget += 1;
+
+            // 2. Buffer empty -> attempt reading next chunk from `reader`
+            let mut rbuf = ReadBuf::new(&mut *self.buf);
+            match Pin::new(&mut *reader).poll_read(cx, &mut rbuf) {
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(())) => {
+                    let n = rbuf.filled().len();
+                    if n == 0 {
+                        // Reader reached clean EOF -> flush & half-close `writer`
+                        self.state = HalfState::ShuttingDown;
+                        break;
+                    }
+                    self.pos = 0;
+                    self.cap = n;
+                    *made_progress = true;
+                }
+                Poll::Pending => {
+                    // CRITICAL FIX: When `reader` has no more bytes (e.g. end of a 55k-token HTTP POST
+                    // burst), we MUST drive `writer.poll_flush(cx)` to completion so zero encrypted bytes
+                    // remain stranded in user-space buffers (`RealityTlsStream`, `VisionStream`,
+                    // `VlessClientStream`, `TrojanClientStream`, `TlsStream`, `Shadowsocks`)!
+                    if self.need_flush {
+                        match Pin::new(&mut *writer).poll_flush(cx) {
+                            Poll::Pending => return Poll::Pending,
+                            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                            Poll::Ready(Ok(())) => {
+                                self.need_flush = false;
+                            }
+                        }
+                    }
+                    return Poll::Pending;
+                }
+            }
+        }
+
+        if self.state == HalfState::ShuttingDown {
+            if self.need_flush {
+                match Pin::new(&mut *writer).poll_flush(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Ready(Ok(())) => self.need_flush = false,
+                }
+            }
+            match Pin::new(&mut *writer).poll_shutdown(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => {
+                    if e.kind() != std::io::ErrorKind::NotConnected {
+                        return Poll::Ready(Err(e));
+                    }
+                    self.state = HalfState::Done;
+                }
+                Poll::Ready(Ok(())) => {
+                    self.state = HalfState::Done;
+                }
+            }
+        }
+
+        Poll::Ready(Ok(()))
+    }
+}
+
+/// Flush-aware, half-close-bounded bidirectional stream relay.
+///
+/// Guarantees:
+/// 1. Every write burst is completely flushed (`poll_flush`) to the underlying socket whenever
+///    the reader yields `Poll::Pending`, eliminating tail-frame user-space buffer deadlocks.
+/// 2. Immediate symmetric teardown when either side returns an I/O error.
+/// 3. Once one side reaches EOF (`FIN`), the remaining half-open direction is allowed to keep
+///    draining as long as bytes actively flow, and is cleanly reaped if idle for `half_close_idle_timeout`.
+pub async fn relay_bidirectional_counted<A, B>(
     client: &mut A,
     remote: &mut B,
     global_up: &AtomicU64,
     global_down: &AtomicU64,
-) -> std::io::Result<(u64, u64)>
+    half_close_idle_timeout: Duration,
+) -> std::result::Result<(u64, u64), (std::io::Error, u64, u64)>
 where
     A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + ?Sized,
     B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + ?Sized,
 {
-    let (mut c_rd, mut c_wr) = tokio::io::split(client);
-    let (mut r_rd, mut r_wr) = tokio::io::split(remote);
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::Poll;
 
-    let c_to_r = async {
-        let mut buf = vec![0u8; 16384];
-        let mut total = 0u64;
-        loop {
-            let n = c_rd.read(&mut buf).await?;
-            if n == 0 {
-                let _ = r_wr.shutdown().await;
-                break;
-            }
-            r_wr.write_all(&buf[..n]).await?;
-            total += n as u64;
-            global_up.fetch_add(n as u64, Ordering::Relaxed);
+    let mut c_to_r = TransferHalf::new();
+    let mut r_to_c = TransferHalf::new();
+    let mut half_close_sleep: Option<Pin<Box<tokio::time::Sleep>>> = None;
+
+    let res = std::future::poll_fn(|cx| {
+        let mut made_progress = false;
+
+        let a_poll = c_to_r.poll_transfer(cx, client, remote, global_up, &mut made_progress);
+        if let Poll::Ready(Err(e)) = a_poll {
+            return Poll::Ready(Err(e));
         }
-        Ok::<u64, std::io::Error>(total)
-    };
 
-    let r_to_c = async {
-        let mut buf = vec![0u8; 16384];
-        let mut total = 0u64;
-        loop {
-            let n = r_rd.read(&mut buf).await?;
-            if n == 0 {
-                let _ = c_wr.shutdown().await;
-                break;
-            }
-            c_wr.write_all(&buf[..n]).await?;
-            total += n as u64;
-            global_down.fetch_add(n as u64, Ordering::Relaxed);
+        let b_poll = r_to_c.poll_transfer(cx, remote, client, global_down, &mut made_progress);
+        if let Poll::Ready(Err(e)) = b_poll {
+            return Poll::Ready(Err(e));
         }
-        Ok::<u64, std::io::Error>(total)
-    };
 
-    tokio::try_join!(c_to_r, r_to_c)
+        let a_done = matches!(a_poll, Poll::Ready(Ok(())));
+        let b_done = matches!(b_poll, Poll::Ready(Ok(())));
+
+        if a_done && b_done {
+            return Poll::Ready(Ok(()));
+        }
+
+        if a_done || b_done {
+            if half_close_sleep.is_none() || made_progress {
+                half_close_sleep = Some(Box::pin(tokio::time::sleep(half_close_idle_timeout)));
+            }
+            if let Some(ref mut timer) = half_close_sleep {
+                if timer.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(Ok(()));
+                }
+            }
+        }
+
+        Poll::Pending
+    })
+    .await;
+
+    match res {
+        Ok(()) => Ok((c_to_r.transferred, r_to_c.transferred)),
+        Err(e) => Err((e, c_to_r.transferred, r_to_c.transferred)),
+    }
+}
+
+#[cfg(test)]
+mod relay_tests {
+    use super::*;
+    use base64::Engine as _;
+    use tokio::io::AsyncReadExt;
+    use core_outbound::reality::{
+        accept_reality_for_test, connect_reality, decode_short_id, RealityClientConfig,
+    };
+    use core_outbound::vision::VisionStream;
+    use core_outbound::vless::{encode_vless_request_header, VlessClientStream};
+    use rand::rngs::OsRng;
+    use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
+
+    /// Reproduces the exact 55k-token (~256 KiB) cold-start SSE burst over a constrained socket
+    /// buffer (`duplex(4096)` forcing repeated `Poll::Pending` backpressure inside
+    /// `VisionStream -> VlessClientStream -> RealityTlsStream::poll_write`), where the client keeps
+    /// its write half OPEN waiting for SSE chunks after a silent prefill thinking delay.
+    #[tokio::test]
+    async fn test_relay_large_55k_token_burst_backpressure_then_silent_sse() {
+        let uuid = Uuid::new_v4();
+        let server_sk = X25519StaticSecret::random_from_rng(OsRng);
+        let server_pk = X25519PublicKey::from(&server_sk);
+        let pbk_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(server_pk.as_bytes());
+        let expected_sid = decode_short_id(Some("6ba85179e30d4fc2")).unwrap();
+
+        // Constrained 4 KiB wire buffer guarantees `inner.poll_write` hits `Poll::Pending` dozens of times!
+        let (wire_c, wire_s) = tokio::io::duplex(4096);
+        // Client <-> Relay pipe (simulating Surge HTTP CONNECT tunnel to `prometheus-daemon`)
+        let (mut app_client, mut relay_inbound) = tokio::io::duplex(64 * 1024);
+
+        let payload_size = 256 * 1024; // 256 KiB (~60k tokens JSON POST)
+        let tail_marker = b"<<END_OF_55K_SSE_REQUEST>>";
+        let mut request_payload = vec![b'X'; payload_size - tail_marker.len()];
+        request_payload.extend_from_slice(tail_marker);
+
+        let expected_len = request_payload.len();
+        let server_task = tokio::spawn(async move {
+            let mut s_reality = accept_reality_for_test(wire_s, &server_sk, expected_sid)
+                .await
+                .unwrap();
+
+            // Read VLESS v0 request header (`[0x00, uuid(16B), addons_len, addons..., cmd(1B), port(2B), atyp(1B), ipv4(4B)]`)
+            let mut fixed_prefix = [0u8; 18];
+            s_reality.read_exact(&mut fixed_prefix).await.unwrap();
+            assert_eq!(fixed_prefix[0], 0x00);
+            let addons_len = fixed_prefix[17] as usize;
+            let mut addons_and_addr = vec![0u8; addons_len + 1 + 2 + 1 + 4];
+            s_reality.read_exact(&mut addons_and_addr).await.unwrap();
+
+            // Send VLESS v0 response header `[0x00, 0x00]` right before wrapping `VisionStream`
+            s_reality.write_all(&[0x00, 0x00]).await.unwrap();
+            s_reality.flush().await.unwrap();
+
+            let mut s_vision = VisionStream::new(s_reality, uuid);
+            let mut received = Vec::with_capacity(expected_len);
+            let mut chunk = [0u8; 8192];
+            while received.len() < expected_len {
+                let n = s_vision.read(&mut chunk).await.unwrap();
+                assert!(n > 0, "unexpected EOF before receiving full 55k-token request");
+                received.extend_from_slice(&chunk[..n]);
+            }
+            assert!(received.ends_with(b"<<END_OF_55K_SSE_REQUEST>>"));
+
+            // Simulate silent XHigh prefill thinking window (zero bytes on wire while client write half is STILL OPEN!)
+            tokio::time::sleep(Duration::from_millis(200)).await;
+
+            let sse_resp = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: {\"delta\":\"hello\"}\n\ndata: [DONE]\n\n";
+            s_vision.write_all(sse_resp).await.unwrap();
+            s_vision.flush().await.unwrap();
+            s_vision.shutdown().await.unwrap();
+        });
+
+        let r_cfg = RealityClientConfig {
+            server_name: "www.apple.com".to_string(),
+            public_key_b64: pbk_b64,
+            short_id_hex: Some("6ba85179e30d4fc2".to_string()),
+            alpn: vec!["h2".to_string(), "http/1.1".to_string()],
+        };
+        let c_reality = connect_reality(wire_c, &r_cfg).await.unwrap();
+        let target = TargetAddr::Ip("130.12.40.63".parse().unwrap(), 443);
+        let req_hdr = encode_vless_request_header(uuid, 0x01, &target, true).unwrap();
+        let vless_stream = VlessClientStream::new(c_reality, req_hdr);
+        let mut relay_outbound = VisionStream::new(vless_stream, uuid);
+
+        let up_counter = Arc::new(AtomicU64::new(0));
+        let down_counter = Arc::new(AtomicU64::new(0));
+        let up_c = up_counter.clone();
+        let down_c = down_counter.clone();
+
+        let relay_task = tokio::spawn(async move {
+            relay_bidirectional_counted(
+                &mut relay_inbound,
+                &mut relay_outbound,
+                &up_c,
+                &down_c,
+                Duration::from_secs(5),
+            )
+            .await
+        });
+
+        // Client sends 256 KiB request WITHOUT closing write half (exact HTTP/2 SSE behavior!)
+        let client_flow = tokio::time::timeout(Duration::from_secs(5), async {
+            app_client.write_all(&request_payload).await.unwrap();
+            app_client.flush().await.unwrap();
+
+            // Wait for SSE response while keeping `app_client` write half open!
+            let mut sse_buf = Vec::new();
+            app_client.read_to_end(&mut sse_buf).await.unwrap();
+            let sse_text = String::from_utf8_lossy(&sse_buf).into_owned();
+            assert!(sse_text.contains("data: [DONE]"));
+
+            // Now client closes its write half after receiving `[DONE]`
+            app_client.shutdown().await.unwrap();
+        })
+        .await;
+
+        assert!(
+            client_flow.is_ok(),
+            "55k-token burst + silent SSE prefill must NOT deadlock on un-flushed write_cipher_buf!"
+        );
+        server_task.await.unwrap();
+        let (up_bytes, down_bytes) = relay_task.await.unwrap().expect("relay succeeded");
+        assert_eq!(up_bytes, payload_size as u64);
+        assert!(down_bytes > 50);
+    }
+
+    /// Verifies that if one side reaches EOF (`FIN`) while the other peer stays silent/blackholed,
+    /// `relay_bidirectional_counted` propagates `shutdown()` AND reaps the half-open zombie tunnel
+    /// promptly once `half_close_idle_timeout` elapses.
+    #[tokio::test]
+    async fn test_relay_half_close_zombie_reaped_both_directions() {
+        let up = AtomicU64::new(0);
+        let down = AtomicU64::new(0);
+
+        // Case 1: Client closes write half (`EOF`), upstream server is blackholed (never sends data or FIN)
+        let (mut app_client, mut relay_in1) = tokio::io::duplex(4096);
+        let (mut relay_out1, _blackholed_upstream) = tokio::io::duplex(4096);
+
+        app_client.write_all(b"PING").await.unwrap();
+        app_client.shutdown().await.unwrap();
+
+        let res1 = tokio::time::timeout(
+            Duration::from_secs(2),
+            relay_bidirectional_counted(
+                &mut relay_in1,
+                &mut relay_out1,
+                &up,
+                &down,
+                Duration::from_millis(120),
+            ),
+        )
+        .await
+        .expect("half-open zombie upstream must be reaped by half_close_idle_timeout")
+        .expect("clean reap");
+        assert_eq!(res1.0, 4);
+
+        // Case 2: Upstream sends response + `EOF`, pooled client forgets to close its write half
+        let (mut silent_client, mut relay_in2) = tokio::io::duplex(4096);
+        let (mut relay_out2, mut upstream2) = tokio::io::duplex(4096);
+
+        tokio::spawn(async move {
+            upstream2.write_all(b"DATA-FIN").await.unwrap();
+            upstream2.shutdown().await.unwrap();
+        });
+
+        let relay_handle = tokio::spawn(async move {
+            let u = AtomicU64::new(0);
+            let d = AtomicU64::new(0);
+            relay_bidirectional_counted(
+                &mut relay_in2,
+                &mut relay_out2,
+                &u,
+                &d,
+                Duration::from_millis(120),
+            )
+            .await
+        });
+
+        // Client immediately receives `DATA-FIN` AND `EOF` (`read_to_end` returns without hanging!)
+        let mut got = Vec::new();
+        tokio::time::timeout(Duration::from_secs(1), silent_client.read_to_end(&mut got))
+            .await
+            .expect("client must immediately receive FIN from relay")
+            .unwrap();
+        assert_eq!(got, b"DATA-FIN");
+
+        // Even though `silent_client` never called `shutdown()`, relay reaps itself after 120ms!
+        let res2 = tokio::time::timeout(Duration::from_secs(2), relay_handle)
+            .await
+            .expect("relay must reap half-open client within timeout")
+            .unwrap()
+            .unwrap();
+        assert_eq!(res2.1, 8);
+    }
+
+    #[tokio::test]
+    async fn test_http_connect_and_socks5_status_replies() {
+        let (mut c1, mut s1) = tokio::io::duplex(512);
+        write_inbound_connect_error("HTTP-CONNECT", &mut s1, false).await;
+        drop(s1);
+        let mut b1 = Vec::new();
+        c1.read_to_end(&mut b1).await.unwrap();
+        assert!(String::from_utf8_lossy(&b1).starts_with("HTTP/1.1 502 Bad Gateway"));
+
+        let (mut c2, mut s2) = tokio::io::duplex(512);
+        write_inbound_connect_error("HTTP-CONNECT", &mut s2, true).await;
+        drop(s2);
+        let mut b2 = Vec::new();
+        c2.read_to_end(&mut b2).await.unwrap();
+        assert!(String::from_utf8_lossy(&b2).starts_with("HTTP/1.1 403 Forbidden"));
+
+        let (mut c3, mut s3) = tokio::io::duplex(512);
+        write_inbound_connect_success("HTTP-CONNECT", &mut s3).await.unwrap();
+        drop(s3);
+        let mut b3 = Vec::new();
+        c3.read_to_end(&mut b3).await.unwrap();
+        assert_eq!(b3, b"HTTP/1.1 200 Connection Established\r\n\r\n");
+    }
 }

@@ -6,13 +6,14 @@ use core_dns::{DnsEngine, ProtectedUdpExchange};
 use parking_lot::{Mutex, RwLock};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
-use socket2::{Domain, Protocol, Socket, Type};
+use socket2::{Domain, Protocol, Socket, TcpKeepalive, Type};
 use std::collections::HashMap;
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::num::NonZeroU32;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -33,6 +34,7 @@ pub struct PhysicalInterface {
 /// ephemeral `(src_port, dst_port)` tuples to guarantee zero routing loops.
 pub struct ProtectedDialer {
     bound_iface: RwLock<Option<PhysicalInterface>>,
+    tun_active: AtomicBool,
     recent_outbound_flows: Mutex<HashMap<(u16, u16), Instant>>,
     connect_timeout: Duration,
     doh_tls_connector: TlsConnector,
@@ -54,10 +56,26 @@ impl ProtectedDialer {
 
         Self {
             bound_iface: RwLock::new(detected),
+            tun_active: AtomicBool::new(false),
             recent_outbound_flows: Mutex::new(HashMap::with_capacity(128)),
-            connect_timeout: Duration::from_secs(10),
+            connect_timeout: Duration::from_secs(5),
             doh_tls_connector: TlsConnector::from(Arc::new(tls_cfg)),
         }
+    }
+
+    pub fn set_tun_active(&self, active: bool) {
+        self.tun_active.store(active, Ordering::Relaxed);
+    }
+
+    pub fn is_tun_active(&self) -> bool {
+        self.tun_active.load(Ordering::Relaxed)
+    }
+
+    /// Returns the primary physical interface's current IPv4 address via zero-subprocess `getifaddrs`.
+    /// Used by bidirectional relay to detect when a Wi-Fi roam / DHCP renewal invalidates in-flight tunnels.
+    pub fn current_bound_ipv4(&self) -> Option<Ipv4Addr> {
+        let pref = self.bound_iface.read().as_ref().map(|i| i.name.clone());
+        detect_active_interface_ipv4(pref.as_deref())
     }
 
     pub fn refresh_physical_interface(&self) -> Option<PhysicalInterface> {
@@ -124,16 +142,26 @@ impl ProtectedDialer {
         {
             Ok(s) => Ok(s),
             Err(first_err) if !is_loopback => {
-                // If physical interface changed (e.g. Wi-Fi -> Hotspot/Ethernet), refresh and retry once
+                // Physical interface may have flapped, renewed DHCP IP on the SAME `en0` index,
+                // or switched (e.g. Wi-Fi <-> Ethernet/Hotspot). Always refresh and retry once!
                 let prev_idx = iface.take().map(|i| i.index);
                 if let Some(fresh) = self.refresh_physical_interface() {
-                    if Some(fresh.index) != prev_idx {
-                        if let Ok(s) = self
-                            .dial_tcp_addr_with_iface(addr, Some(fresh.index))
-                            .await
-                        {
-                            return Ok(s);
-                        }
+                    if Some(fresh.index) == prev_idx {
+                        // Brief settle pause when the same `en0` just reassociated / renewed IP
+                        tokio::time::sleep(Duration::from_millis(120)).await;
+                    }
+                    if let Ok(s) = self
+                        .dial_tcp_addr_with_iface(addr, Some(fresh.index))
+                        .await
+                    {
+                        return Ok(s);
+                    }
+                }
+                // If Prometheus's own TUN is NOT active, fall back once to unbound kernel routing
+                // so transient `IP_BOUND_IF` `ENETDOWN` during interface handoff never blocks traffic.
+                if !self.is_tun_active() {
+                    if let Ok(s) = self.dial_tcp_addr_with_iface(addr, None).await {
+                        return Ok(s);
                     }
                 }
                 Err(first_err)
@@ -162,6 +190,20 @@ impl ProtectedDialer {
         }
 
         socket.set_nodelay(true)?;
+        // Enable aggressive TCP Keepalive (15s idle, 10s interval, 3 retries -> ~45s dead-peer detection)
+        // so long-silent LLM thinking / SSE tunnels keep NAT mappings alive and detect silent blackholes.
+        let keepalive = TcpKeepalive::new()
+            .with_time(Duration::from_secs(15))
+            .with_interval(Duration::from_secs(10));
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "linux",
+            target_os = "freebsd"
+        ))]
+        let keepalive = keepalive.with_retries(3);
+        let _ = socket.set_tcp_keepalive(&keepalive);
+
         socket.set_nonblocking(true)?;
 
         match socket.connect(&addr.into()) {
@@ -465,4 +507,113 @@ pub fn detect_macos_default_interface() -> Option<PhysicalInterface> {
 
 pub fn as_udp_exchange(dialer: &Arc<ProtectedDialer>) -> Arc<dyn ProtectedUdpExchange> {
     dialer.clone()
+}
+
+/// Checks via zero-subprocess `getifaddrs` whether `expected_ip` is still assigned to an `IFF_UP`
+/// interface on this host. Returns `false` immediately when Wi-Fi disconnects or renews to a different IP.
+pub fn host_still_owns_ipv4(expected_ip: Ipv4Addr) -> bool {
+    if expected_ip.is_loopback() || expected_ip.is_unspecified() {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        let mut addrs: *mut libc::ifaddrs = std::ptr::null_mut();
+        if unsafe { libc::getifaddrs(&mut addrs) } != 0 || addrs.is_null() {
+            return true;
+        }
+        let mut found = false;
+        let mut cur = addrs;
+        while !cur.is_null() {
+            let ifa = unsafe { &*cur };
+            cur = ifa.ifa_next;
+            let flags = ifa.ifa_flags as i32;
+            // Require both IFF_UP and IFF_RUNNING so link-down Wi-Fi disassociation is caught immediately
+            if (flags & libc::IFF_UP) == 0 || (flags & libc::IFF_RUNNING) == 0 {
+                continue;
+            }
+            if ifa.ifa_addr.is_null() {
+                continue;
+            }
+            let family = unsafe { (*ifa.ifa_addr).sa_family } as i32;
+            if family == libc::AF_INET {
+                let sin = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in) };
+                let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                if ip == expected_ip {
+                    found = true;
+                    break;
+                }
+            }
+        }
+        unsafe {
+            libc::freeifaddrs(addrs);
+        }
+        found
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = expected_ip;
+        true
+    }
+}
+
+fn detect_active_interface_ipv4(preferred_iface: Option<&str>) -> Option<Ipv4Addr> {
+    #[cfg(unix)]
+    {
+        let mut addrs: *mut libc::ifaddrs = std::ptr::null_mut();
+        if unsafe { libc::getifaddrs(&mut addrs) } != 0 || addrs.is_null() {
+            return None;
+        }
+        let mut preferred_match: Option<Ipv4Addr> = None;
+        let mut en_match: Option<Ipv4Addr> = None;
+        let mut cur = addrs;
+        while !cur.is_null() {
+            let ifa = unsafe { &*cur };
+            cur = ifa.ifa_next;
+            let flags = ifa.ifa_flags as i32;
+            if (flags & libc::IFF_UP) == 0
+                || (flags & libc::IFF_RUNNING) == 0
+                || (flags & libc::IFF_LOOPBACK) != 0
+            {
+                continue;
+            }
+            if ifa.ifa_name.is_null() || ifa.ifa_addr.is_null() {
+                continue;
+            }
+            if (unsafe { (*ifa.ifa_addr).sa_family } as i32) != libc::AF_INET {
+                continue;
+            }
+            let name = unsafe { CStr::from_ptr(ifa.ifa_name) }
+                .to_str()
+                .unwrap_or("");
+            if name.starts_with("utun")
+                || name.starts_with("lo")
+                || name.starts_with("awdl")
+                || name.starts_with("llw")
+                || name.starts_with("bridge")
+            {
+                continue;
+            }
+            let sin = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in) };
+            let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+            if ip.is_loopback() || ip.is_link_local() || ip.is_unspecified() {
+                continue;
+            }
+            if preferred_iface == Some(name) {
+                preferred_match = Some(ip);
+                break;
+            }
+            if name.starts_with("en") && en_match.is_none() {
+                en_match = Some(ip);
+            }
+        }
+        unsafe {
+            libc::freeifaddrs(addrs);
+        }
+        preferred_match.or(en_match)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = preferred_iface;
+        None
+    }
 }

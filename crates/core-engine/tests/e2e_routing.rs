@@ -307,6 +307,7 @@ async fn test_e2e_two_stage_routing_and_failover_events() {
                 l.local_addr().unwrap().port()
             },
             bind_address: "127.0.0.1".to_string(),
+            allow_lan: false,
             system_proxy: false,
             tun: TunConfig::default(),
         },
