@@ -1,0 +1,21 @@
+[package]
+name = "core-inbound"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+bytes.workspace = true
+futures.workspace = true
+libc.workspace = true
+netstack-smoltcp.workspace = true
+parking_lot.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tun-rs.workspace = true
+url.workspace = true
+
+core-config.workspace = true
+core-dns.workspace = true
+core-outbound.workspace = true

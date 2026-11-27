@@ -1,0 +1,1915 @@
+pub mod events;
+pub mod subscription;
+
+pub use crate::events::{EventKind, EventSeverity, EventStore, RouterEvent};
+use crate::subscription::fetch_subscription_url;
+use anyhow::{anyhow, bail, Context, Result};
+use async_trait::async_trait;
+use core_config::clash::parse_clash_subscription;
+use core_config::region::country_display_name;
+use core_config::{
+    parse_region_target, spawn_config_watcher, AppConfig, RoutingMode, RuleFailoverPolicy,
+    SubDefaultMode, SubInternalRule, SubscriptionConfig, TargetAddr, SUB_AUTO_FASTEST,
+};
+use core_dns::{DnsEngine, FakeIpPool};
+use core_inbound::macos_net::{detect_lan_ipv4, MacosNetManager};
+use core_inbound::mixed::{start_mixed_inbound, MixedInboundHandle};
+use core_inbound::tun_inbound::{start_tun_inbound, TunHandle};
+use core_inbound::InboundDispatcher;
+use core_outbound::dialer::{as_udp_exchange, ProtectedDialer};
+pub use core_outbound::NodeProbeResult;
+use core_outbound::{
+    BoxedStream, NodeRuntimeTelemetry, OutboundManager, SubscriptionRuntime,
+};
+pub use core_router::RouteDecision;
+use core_router::{match_sub_rules, RouteContext, Router};
+use notify::RecommendedWatcher;
+use parking_lot::{Mutex, RwLock};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs;
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::{broadcast, Mutex as AsyncMutex};
+use tracing::{info, warn};
+use uuid::Uuid;
+
+const MAX_RECENT_CONNECTIONS: usize = 200;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConnectionRecord {
+    pub id: u64,
+    pub timestamp_ms: u64,
+    pub inbound: String,
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_pid: Option<u32>,
+    pub process_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_path: Option<String>,
+    pub destination: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_ip: Option<String>,
+    pub matched_rule: String,
+    pub outbound: String,
+    pub status: String,
+    pub upload_bytes: u64,
+    pub download_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct TrafficSnapshot {
+    pub upload_total: u64,
+    pub download_total: u64,
+    pub upload_speed: u64,
+    pub download_speed: u64,
+    pub active_connections: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EngineStatus {
+    pub running: bool,
+    pub is_root: bool,
+    pub config_path: String,
+    pub mixed_port: u16,
+    pub bind_address: String,
+    pub allow_lan: bool,
+    pub lan_ip: Option<String>,
+    pub system_proxy_enabled: bool,
+    pub tun_enabled: bool,
+    pub tun_interface: Option<String>,
+    pub physical_interface: Option<String>,
+    pub mode: RoutingMode,
+    pub selected_global: Option<String>,
+    /// Top-level first-class targets ONLY (`DIRECT`, `REJECT`, standalone `outbounds`, and `subscriptions`).
+    pub outbound_names: Vec<String>,
+    /// Active default exit node per `subscription_id`.
+    pub sub_active_defaults: HashMap<String, String>,
+    /// Live telemetry keyed by `top::<name>` or `sub::<sub_id>::<node_name>`.
+    pub node_telemetry: HashMap<String, NodeRuntimeTelemetry>,
+    pub unresolved_events: usize,
+    pub traffic: TrafficSnapshot,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TelemetryEvent {
+    pub status: EngineStatus,
+    pub recent_connections: Vec<ConnectionRecord>,
+    pub events: Vec<RouterEvent>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubscriptionSyncSummary {
+    pub subscription: SubscriptionConfig,
+    pub imported_nodes: usize,
+    pub skipped_proxies: usize,
+    pub config: AppConfig,
+}
+
+pub struct Engine {
+    config_path: PathBuf,
+    config: RwLock<AppConfig>,
+    dialer: Arc<ProtectedDialer>,
+    dns: Arc<DnsEngine>,
+    router: Arc<Router>,
+    outbounds: Arc<OutboundManager>,
+    events: Arc<EventStore>,
+    net_mgr: Arc<MacosNetManager>,
+
+    mixed_handle: AsyncMutex<Option<MixedInboundHandle>>,
+    tun_handle: AsyncMutex<Option<TunHandle>>,
+    system_proxy_active: Mutex<bool>,
+    _watcher: Mutex<Option<RecommendedWatcher>>,
+
+    next_conn_id: AtomicU64,
+    active_conns: AtomicUsize,
+    upload_total: AtomicU64,
+    download_total: AtomicU64,
+    upload_speed: AtomicU64,
+    download_speed: AtomicU64,
+    connections: Mutex<VecDeque<ConnectionRecord>>,
+    event_tx: broadcast::Sender<TelemetryEvent>,
+}
+
+impl Engine {
+    pub async fn start_from_path(config_path: PathBuf, watch_file: bool) -> Result<Arc<Self>> {
+        let cfg = AppConfig::load_from_path(&config_path)?;
+        Self::start_with_config(config_path, cfg, watch_file).await
+    }
+
+    pub async fn start_with_config(
+        config_path: PathBuf,
+        cfg: AppConfig,
+        watch_file: bool,
+    ) -> Result<Arc<Self>> {
+        cfg.validate()?;
+
+        let dialer = Arc::new(ProtectedDialer::new());
+        let fake_pool = Arc::new(FakeIpPool::new(cfg.inbound.tun.fake_ip_range, 8192));
+        let dns = Arc::new(DnsEngine::new(
+            fake_pool.clone(),
+            &cfg.dns.nameservers,
+            as_udp_exchange(&dialer),
+        ));
+        dns.update_policies(&merged_dns_policies(&cfg));
+
+        let router = Arc::new(Router::from_config(&cfg)?);
+        let outbounds = Arc::new(OutboundManager::new(
+            &cfg.outbounds,
+            &cfg.subscriptions,
+            dialer.clone(),
+            dns.clone(),
+        )?);
+        let events = Arc::new(EventStore::load_for_config_path(&config_path));
+        let net_mgr = Arc::new(MacosNetManager::new());
+
+        net_mgr.recover_stale_dns(&fake_pool.dns_server_ip().to_string());
+
+        let (event_tx, _) = broadcast::channel(64);
+
+        let engine = Arc::new(Self {
+            config_path: config_path.clone(),
+            config: RwLock::new(cfg.clone()),
+            dialer,
+            dns,
+            router,
+            outbounds,
+            events,
+            net_mgr,
+            mixed_handle: AsyncMutex::new(None),
+            tun_handle: AsyncMutex::new(None),
+            system_proxy_active: Mutex::new(false),
+            _watcher: Mutex::new(None),
+            next_conn_id: AtomicU64::new(1),
+            active_conns: AtomicUsize::new(0),
+            upload_total: AtomicU64::new(0),
+            download_total: AtomicU64::new(0),
+            upload_speed: AtomicU64::new(0),
+            download_speed: AtomicU64::new(0),
+            connections: Mutex::new(VecDeque::with_capacity(MAX_RECENT_CONNECTIONS)),
+            event_tx,
+        });
+
+        engine.restart_mixed_listener().await?;
+
+        if cfg.inbound.system_proxy {
+            if let Err(e) = engine.set_system_proxy(true).await {
+                warn!("启动时自动开启系统代理失败: {:#}", e);
+            }
+        }
+        if cfg.inbound.tun.enabled && MacosNetManager::is_root() {
+            if let Err(e) = engine.set_tun_enabled(true).await {
+                warn!("启动时自动开启 TUN 失败: {:#}", e);
+            }
+        }
+
+        Self::spawn_telemetry_loop(Arc::downgrade(&engine));
+
+        if watch_file {
+            if let Ok((watcher, mut rx)) = spawn_config_watcher(config_path) {
+                *engine._watcher.lock() = Some(watcher);
+                let weak_eng = Arc::downgrade(&engine);
+                tokio::spawn(async move {
+                    while let Some(new_cfg) = rx.recv().await {
+                        let Some(eng) = weak_eng.upgrade() else {
+                            break;
+                        };
+                        if let Err(e) = eng.apply_config_in_memory(new_cfg).await {
+                            warn!("应用热重载配置失败: {:#}", e);
+                        }
+                    }
+                });
+            }
+        }
+
+        Ok(engine)
+    }
+
+    fn spawn_telemetry_loop(weak: std::sync::Weak<Self>) {
+        tokio::spawn(async move {
+            let mut prev_up = 0u64;
+            let mut prev_down = 0u64;
+            let mut tick = 0u64;
+            let mut interval = tokio::time::interval(Duration::from_millis(250));
+
+            loop {
+                interval.tick().await;
+                let Some(eng) = weak.upgrade() else {
+                    break;
+                };
+                tick = tick.wrapping_add(1);
+                if tick % 4 == 0 {
+                    let cur_up = eng.upload_total.load(Ordering::Relaxed);
+                    let cur_down = eng.download_total.load(Ordering::Relaxed);
+                    eng.upload_speed
+                        .store(cur_up.saturating_sub(prev_up), Ordering::Relaxed);
+                    eng.download_speed
+                        .store(cur_down.saturating_sub(prev_down), Ordering::Relaxed);
+                    prev_up = cur_up;
+                    prev_down = cur_down;
+                }
+
+                if eng.event_tx.receiver_count() > 0 {
+                    let evt = TelemetryEvent {
+                        status: eng.status().await,
+                        recent_connections: eng.recent_connections(),
+                        events: eng.events.list(),
+                    };
+                    let _ = eng.event_tx.send(evt);
+                }
+            }
+        });
+    }
+
+    async fn restart_mixed_listener(self: &Arc<Self>) -> Result<SocketAddr> {
+        let (bind_addr, port) = {
+            let cfg = self.config.read();
+            (cfg.inbound.effective_bind_address(), cfg.inbound.mixed_port)
+        };
+        let mut guard = self.mixed_handle.lock().await;
+        if let Some(old) = guard.take() {
+            old.stop_and_wait().await;
+        }
+        let disp: Arc<dyn InboundDispatcher> = self.clone();
+        let handle = start_mixed_inbound(&bind_addr, port, disp).await?;
+        let addr = handle.listen_addr();
+        *guard = Some(handle);
+        Ok(addr)
+    }
+
+    pub async fn mixed_listen_addr(&self) -> Option<SocketAddr> {
+        self.mixed_handle.lock().await.as_ref().map(|h| h.listen_addr())
+    }
+
+    pub fn subscribe_events(&self) -> broadcast::Receiver<TelemetryEvent> {
+        self.event_tx.subscribe()
+    }
+
+    pub fn list_events(&self) -> Vec<RouterEvent> {
+        self.events.list()
+    }
+
+    pub fn clear_resolved_events(&self) -> Vec<RouterEvent> {
+        self.events.clear_resolved();
+        self.events.list()
+    }
+
+    pub fn dismiss_event(&self, event_id: &str) -> Vec<RouterEvent> {
+        self.events.resolve_by_id(event_id);
+        self.events.list()
+    }
+
+    pub fn config_path(&self) -> &Path {
+        &self.config_path
+    }
+
+    pub fn get_config(&self) -> AppConfig {
+        self.config.read().clone()
+    }
+
+    pub fn get_raw_config_text(&self) -> Result<String> {
+        if self.config_path.exists() {
+            Ok(fs::read_to_string(&self.config_path)?)
+        } else {
+            self.config.read().to_formatted_string(false)
+        }
+    }
+
+    pub async fn update_raw_config_text(self: &Arc<Self>, raw_text: &str) -> Result<AppConfig> {
+        let is_toml = self
+            .config_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("toml"))
+            .unwrap_or(false);
+        let parsed = AppConfig::parse_str(raw_text, is_toml)?;
+        if let Some(parent) = self.config_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&self.config_path, raw_text)?;
+        self.apply_config_in_memory(parsed.clone()).await?;
+        Ok(parsed)
+    }
+
+    pub async fn update_config(self: &Arc<Self>, new_cfg: AppConfig) -> Result<()> {
+        new_cfg.save_to_path(&self.config_path)?;
+        self.apply_config_in_memory(new_cfg).await
+    }
+
+    pub async fn apply_config_in_memory(self: &Arc<Self>, new_cfg: AppConfig) -> Result<()> {
+        new_cfg.validate()?;
+        let port_changed = {
+            let old = self.config.read();
+            old.inbound.mixed_port != new_cfg.inbound.mixed_port
+                || old.inbound.effective_bind_address() != new_cfg.inbound.effective_bind_address()
+        };
+
+        self.dns.update_nameservers(&new_cfg.dns.nameservers);
+        self.dns.update_policies(&merged_dns_policies(&new_cfg));
+        self.outbounds
+            .reload(&new_cfg.outbounds, &new_cfg.subscriptions)?;
+        self.router.update_from_config(&new_cfg)?;
+        *self.config.write() = new_cfg;
+
+        if port_changed {
+            self.restart_mixed_listener().await?;
+            if *self.system_proxy_active.lock() {
+                let port = self.config.read().inbound.mixed_port;
+                let _ = self.net_mgr.enable_system_proxy("127.0.0.1", port);
+            }
+        }
+        info!("两级路由与订阅配置已完成无损热更新");
+        Ok(())
+    }
+
+    pub async fn set_routing_mode(
+        self: &Arc<Self>,
+        mode: RoutingMode,
+        selected_global: Option<String>,
+    ) -> Result<()> {
+        let mut cfg = self.get_config();
+        cfg.mode = mode;
+        if selected_global.is_some() {
+            cfg.selected_global = selected_global;
+        }
+        self.update_config(cfg).await
+    }
+
+    // ========================================================================
+    // Encapsulated Subscription Management & Internal Sub-Router Controls
+    // ========================================================================
+
+    pub async fn import_subscription(
+        self: &Arc<Self>,
+        url: &str,
+        custom_name: Option<String>,
+    ) -> Result<SubscriptionSyncSummary> {
+        let trimmed_url = url.trim();
+        if trimmed_url.is_empty() {
+            bail!("订阅链接不能为空");
+        }
+        let existing_id = {
+            let cfg = self.config.read();
+            cfg.subscriptions
+                .iter()
+                .find(|s| s.url == trimmed_url)
+                .map(|s| s.id.clone())
+        };
+        let sub_id =
+            existing_id.unwrap_or_else(|| format!("sub-{}", &Uuid::new_v4().to_string()[..8]));
+
+        let summary = self
+            .sync_subscription_internal(&sub_id, trimmed_url, custom_name)
+            .await?;
+
+        // Kick off non-blocking background `/cdn-cgi/trace` probe across the subscription's nodes
+        let eng_bg = self.clone();
+        let sid_bg = summary.subscription.id.clone();
+        tokio::spawn(async move {
+            let _ = eng_bg.probe_subscription_nodes(&sid_bg).await;
+        });
+
+        Ok(summary)
+    }
+
+    pub async fn refresh_subscription(
+        self: &Arc<Self>,
+        sub_id: &str,
+    ) -> Result<SubscriptionSyncSummary> {
+        let (url, existing_name) = {
+            let cfg = self.config.read();
+            let sub = cfg
+                .subscriptions
+                .iter()
+                .find(|s| s.id == sub_id)
+                .ok_or_else(|| anyhow!("未找到订阅 ID: '{}'", sub_id))?;
+            (sub.url.clone(), Some(sub.name.clone()))
+        };
+        let summary = self
+            .sync_subscription_internal(sub_id, &url, existing_name)
+            .await?;
+
+        let eng_bg = self.clone();
+        let sid_bg = sub_id.to_string();
+        tokio::spawn(async move {
+            let _ = eng_bg.probe_subscription_nodes(&sid_bg).await;
+        });
+
+        Ok(summary)
+    }
+
+    async fn sync_subscription_internal(
+        self: &Arc<Self>,
+        sub_id: &str,
+        url: &str,
+        preferred_name: Option<String>,
+    ) -> Result<SubscriptionSyncSummary> {
+        let fetched = fetch_subscription_url(url, &self.dialer, &self.dns).await?;
+        let mut parsed = parse_clash_subscription(&fetched.body)?;
+
+        let mut cfg = self.get_config();
+        let old_sub = cfg
+            .subscriptions
+            .iter()
+            .find(|s| s.id == sub_id)
+            .cloned();
+
+        // Carry over previously probed `(exit_ip, country_code)` onto matching refreshed nodes
+        if let Some(ref prev) = old_sub {
+            let prev_geo: HashMap<&str, (Option<String>, Option<String>)> = prev
+                .nodes
+                .iter()
+                .map(|n| {
+                    (
+                        n.name(),
+                        (
+                            n.exit_ip().map(String::from),
+                            n.country_code().map(String::from),
+                        ),
+                    )
+                })
+                .collect();
+            for n in &mut parsed.nodes {
+                if let Some((ip, cc)) = prev_geo.get(n.name()) {
+                    n.set_probe_geo(ip.clone(), cc.clone());
+                }
+            }
+        }
+
+        // Ensure unique top-level subscription name
+        let mut taken_top: HashSet<String> = HashSet::new();
+        taken_top.insert("DIRECT".to_string());
+        taken_top.insert("REJECT".to_string());
+        taken_top.insert(SUB_AUTO_FASTEST.to_string());
+        for ob in &cfg.outbounds {
+            taken_top.insert(ob.name().to_string());
+        }
+        for s in &cfg.subscriptions {
+            if s.id != sub_id {
+                taken_top.insert(s.name.clone());
+            }
+        }
+
+        let base_name = preferred_name
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or(fetched.suggested_name)
+            .unwrap_or_else(|| "Clash订阅".to_string());
+        let mut sub_name = base_name.clone();
+        let mut sfx = 2usize;
+        while taken_top.contains(&sub_name) {
+            sub_name = format!("{}-{}", base_name, sfx);
+            sfx += 1;
+        }
+
+        let new_node_names: HashSet<String> =
+            parsed.nodes.iter().map(|n| n.name().to_string()).collect();
+
+        // Preserve user's internal rules & evaluate offline transitions if upstream dropped any bound node!
+        let mut internal_rules = old_sub
+            .as_ref()
+            .map(|s| s.internal_rules.clone())
+            .unwrap_or_default();
+
+        for ir in &mut internal_rules {
+            if ir.target == SUB_AUTO_FASTEST {
+                ir.target_offline = false;
+                continue;
+            }
+            if let Some(region_cc) = parse_region_target(&ir.target) {
+                ir.target_country = Some(region_cc.clone());
+                let has_any_in_region = parsed.nodes.iter().any(|n| {
+                    n.effective_country()
+                        .map(|c| c.eq_ignore_ascii_case(&region_cc))
+                        .unwrap_or(false)
+                });
+                if has_any_in_region {
+                    ir.target_offline = false;
+                    self.events.resolve_by_rule(sub_id, &ir.id);
+                } else {
+                    ir.target_offline = true;
+                    let expr = format!("{},{}", ir.kind, ir.pattern);
+                    let cc_label = country_display_name(&region_cc);
+                    self.events.upsert_rule_event(
+                        EventKind::SameRegionExhausted,
+                        EventSeverity::Critical,
+                        sub_id,
+                        &sub_name,
+                        &ir.id,
+                        &expr,
+                        &ir.target,
+                        Some(region_cc),
+                        None,
+                        false,
+                        format!(
+                            "订阅「{}」刷新后已无任何 {} 可用节点，内部规则 ({}) 已进入阻断保护态",
+                            sub_name, cc_label, expr
+                        ),
+                    );
+                }
+                continue;
+            }
+            if new_node_names.contains(&ir.target) {
+                ir.target_offline = false;
+                self.events.resolve_by_rule(sub_id, &ir.id);
+                continue;
+            }
+
+            // Target node disappeared from upstream subscription!
+            let expected_cc = ir.target_country.clone().or_else(|| {
+                old_sub
+                    .as_ref()
+                    .and_then(|s| s.nodes.iter().find(|n| n.name() == ir.target))
+                    .and_then(|n| n.effective_country())
+            });
+            ir.target_country = expected_cc.clone();
+            ir.target_offline = true;
+            let expr = format!("{},{}", ir.kind, ir.pattern);
+
+            match ir.failover {
+                RuleFailoverPolicy::Reject => {
+                    self.events.upsert_rule_event(
+                        EventKind::RuleTargetOffline,
+                        EventSeverity::Critical,
+                        sub_id,
+                        &sub_name,
+                        &ir.id,
+                        &expr,
+                        &ir.target,
+                        expected_cc,
+                        None,
+                        false,
+                        format!(
+                            "订阅「{}」刷新后节点「{}」已下线，内部规则 ({}) 默认进入阻断保护态，请在下方指定新节点或开启同国家容灾",
+                            sub_name, ir.target, expr
+                        ),
+                    );
+                }
+                RuleFailoverPolicy::SameRegion => {
+                    let replacement = expected_cc.as_deref().and_then(|cc| {
+                        parsed.nodes.iter().find(|n| {
+                            n.effective_country()
+                                .map(|c| c.eq_ignore_ascii_case(cc))
+                                .unwrap_or(false)
+                        })
+                    });
+                    if let Some(rep_node) = replacement {
+                        let old_target = ir.target.clone();
+                        let new_target = rep_node.name().to_string();
+                        let cc_str = expected_cc.clone().unwrap_or_default();
+                        ir.target = new_target.clone();
+                        ir.target_offline = false;
+                        self.events.upsert_rule_event(
+                            EventKind::SameRegionFailover,
+                            EventSeverity::Info,
+                            sub_id,
+                            &sub_name,
+                            &ir.id,
+                            &expr,
+                            &old_target,
+                            expected_cc,
+                            Some(new_target.clone()),
+                            false,
+                            format!(
+                                "订阅「{}」刷新后原节点「{}」已下线，已按同国家策略 ({}) 自动切换至「{}」",
+                                sub_name,
+                                old_target,
+                                country_display_name(&cc_str),
+                                new_target
+                            ),
+                        );
+                    } else {
+                        let cc_label = expected_cc
+                            .as_deref()
+                            .map(country_display_name)
+                            .unwrap_or("未知地区");
+                        self.events.upsert_rule_event(
+                            EventKind::SameRegionExhausted,
+                            EventSeverity::Critical,
+                            sub_id,
+                            &sub_name,
+                            &ir.id,
+                            &expr,
+                            &ir.target,
+                            expected_cc,
+                            None,
+                            false,
+                            format!(
+                                "订阅「{}」原节点「{}」已下线，且同地区 ({}) 无任何可用节点，已阻断该规则流量",
+                                sub_name, ir.target, cc_label
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+
+        let prev_mode = old_sub
+            .as_ref()
+            .map(|s| s.default_mode)
+            .unwrap_or(SubDefaultMode::AutoFastest);
+        let prev_selected = old_sub.as_ref().and_then(|s| s.selected_node.clone()).filter(|sel| {
+            new_node_names.contains(sel)
+        });
+        let default_mode = if prev_mode == SubDefaultMode::Manual && prev_selected.is_none() {
+            SubDefaultMode::AutoFastest
+        } else {
+            prev_mode
+        };
+
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+
+        let imported_nodes = parsed.nodes.len();
+        let skipped_proxies = parsed.skipped_proxies;
+
+        let sub_record = SubscriptionConfig {
+            id: sub_id.to_string(),
+            name: sub_name,
+            url: url.to_string(),
+            updated_at_ms: now_ms,
+            update_interval_hours: fetched.update_interval_hours,
+            user_info: fetched.user_info,
+            nameserver_policy: parsed.nameserver_policy,
+            nodes: parsed.nodes,
+            internal_rules,
+            default_mode,
+            selected_node: prev_selected,
+            tolerance_ms: old_sub.map(|s| s.tolerance_ms).unwrap_or(50),
+        };
+
+        if let Some(slot) = cfg.subscriptions.iter_mut().find(|s| s.id == sub_id) {
+            *slot = sub_record.clone();
+        } else {
+            cfg.subscriptions.push(sub_record.clone());
+        }
+
+        sanitize_top_level_rules(&mut cfg);
+        self.update_config(cfg.clone()).await?;
+
+        Ok(SubscriptionSyncSummary {
+            subscription: sub_record,
+            imported_nodes,
+            skipped_proxies,
+            config: cfg,
+        })
+    }
+
+    pub async fn delete_subscription(self: &Arc<Self>, sub_id: &str) -> Result<AppConfig> {
+        let mut cfg = self.get_config();
+        let before = cfg.subscriptions.len();
+        cfg.subscriptions.retain(|s| s.id != sub_id);
+        if cfg.subscriptions.len() == before {
+            bail!("未找到订阅 ID: '{}'", sub_id);
+        }
+        self.events.remove_by_subscription(sub_id);
+        sanitize_top_level_rules(&mut cfg);
+        self.update_config(cfg.clone()).await?;
+        Ok(cfg)
+    }
+
+    pub async fn set_subscription_default_exit(
+        self: &Arc<Self>,
+        sub_id: &str,
+        default_mode: SubDefaultMode,
+        selected_node: Option<String>,
+    ) -> Result<AppConfig> {
+        let mut cfg = self.get_config();
+        let sub = cfg
+            .subscriptions
+            .iter_mut()
+            .find(|s| s.id == sub_id)
+            .ok_or_else(|| anyhow!("未找到订阅 ID: '{}'", sub_id))?;
+
+        sub.default_mode = default_mode;
+        if let Some(sel) = selected_node {
+            if !sub.nodes.iter().any(|n| n.name() == sel) {
+                bail!("节点 '{}' 不属于订阅 '{}'", sel, sub.name);
+            }
+            sub.selected_node = Some(sel);
+        } else if default_mode == SubDefaultMode::Manual && sub.selected_node.is_none() {
+            sub.selected_node = sub.nodes.first().map(|n| n.name().to_string());
+        }
+
+        self.update_config(cfg.clone()).await?;
+        Ok(cfg)
+    }
+
+    pub async fn update_subscription_internal_rules(
+        self: &Arc<Self>,
+        sub_id: &str,
+        mut rules: Vec<SubInternalRule>,
+    ) -> Result<AppConfig> {
+        let mut cfg = self.get_config();
+        let sub = cfg
+            .subscriptions
+            .iter_mut()
+            .find(|s| s.id == sub_id)
+            .ok_or_else(|| anyhow!("未找到订阅 ID: '{}'", sub_id))?;
+
+        for r in &mut rules {
+            if r.id.trim().is_empty() {
+                r.id = format!("ir-{}", &Uuid::new_v4().to_string()[..8]);
+            }
+            if let Some(region_cc) = parse_region_target(&r.target) {
+                r.target = format!("REGION:{}", region_cc);
+                r.target_country = Some(region_cc);
+                r.target_offline = false;
+            } else if r.target != SUB_AUTO_FASTEST {
+                let inferred = self
+                    .outbounds
+                    .effective_sub_node_country(sub_id, &r.target)
+                    .or_else(|| {
+                        sub.nodes
+                            .iter()
+                            .find(|n| n.name() == r.target)
+                            .and_then(|n| n.effective_country())
+                    });
+                if inferred.is_some() {
+                    r.target_country = inferred;
+                }
+                if sub.nodes.iter().any(|n| n.name() == r.target) {
+                    r.target_offline = false;
+                }
+            } else {
+                r.target_offline = false;
+            }
+        }
+
+        sub.internal_rules = rules;
+        cfg.validate()?;
+        self.update_config(cfg.clone()).await?;
+        Ok(cfg)
+    }
+
+    /// Probes all nodes inside `sub_id` via `/cdn-cgi/trace` and persists `(exit_ip, country_code)` to disk.
+    pub async fn probe_subscription_nodes(
+        self: &Arc<Self>,
+        sub_id: &str,
+    ) -> Result<(Option<String>, HashMap<String, Option<NodeProbeResult>>)> {
+        let (winner, results) = self.outbounds.probe_all_sub_nodes(sub_id).await?;
+        self.persist_sub_probe_results(sub_id, &results);
+        Ok((winner, results))
+    }
+
+    pub async fn probe_single_sub_node(
+        self: &Arc<Self>,
+        sub_id: &str,
+        node_name: &str,
+    ) -> Result<NodeProbeResult> {
+        let res = self.outbounds.probe_sub_node(sub_id, node_name).await?;
+        let mut single = HashMap::new();
+        single.insert(node_name.to_string(), Some(res.clone()));
+        self.persist_sub_probe_results(sub_id, &single);
+        Ok(res)
+    }
+
+    fn persist_sub_probe_results(
+        &self,
+        sub_id: &str,
+        results: &HashMap<String, Option<NodeProbeResult>>,
+    ) {
+        let mut cfg = self.config.write();
+        let Some(sub) = cfg.subscriptions.iter_mut().find(|s| s.id == sub_id) else {
+            return;
+        };
+        let mut changed = false;
+        let mut discovered_cc: HashMap<String, String> = HashMap::new();
+
+        for node in &mut sub.nodes {
+            if let Some(Some(probe)) = results.get(node.name()) {
+                if probe.exit_ip.is_some() || probe.country_code.is_some() {
+                    if node.exit_ip() != probe.exit_ip.as_deref()
+                        || node.country_code() != probe.country_code.as_deref()
+                    {
+                        node.set_probe_geo(probe.exit_ip.clone(), probe.country_code.clone());
+                        changed = true;
+                    }
+                    if let Some(ref cc) = probe.country_code {
+                        discovered_cc.insert(node.name().to_string(), cc.clone());
+                    }
+                }
+            }
+        }
+
+        for ir in &mut sub.internal_rules {
+            if let Some(cc) = discovered_cc.get(&ir.target) {
+                if ir.target_country.as_ref() != Some(cc) {
+                    ir.target_country = Some(cc.clone());
+                    changed = true;
+                }
+            }
+        }
+
+        if changed {
+            let _ = cfg.save_to_path(&self.config_path);
+        }
+    }
+
+    // ========================================================================
+    // Event Center Remediation Actions
+    // ========================================================================
+
+    /// User action 1 in Event Center: Reassign a broken internal rule to `new_target`.
+    pub async fn resolve_event_rebind_node(
+        self: &Arc<Self>,
+        event_id: &str,
+        new_target: &str,
+    ) -> Result<(AppConfig, Vec<RouterEvent>)> {
+        let evt = self
+            .events
+            .get(event_id)
+            .ok_or_else(|| anyhow!("未找到事件 ID: '{}'", event_id))?;
+
+        let mut cfg = self.get_config();
+        let sub = cfg
+            .subscriptions
+            .iter_mut()
+            .find(|s| s.id == evt.subscription_id)
+            .ok_or_else(|| anyhow!("关联订阅已不存在"))?;
+
+        if new_target != SUB_AUTO_FASTEST
+            && parse_region_target(new_target).is_none()
+            && !sub.nodes.iter().any(|n| n.name() == new_target)
+        {
+            bail!("节点 '{}' 不属于订阅 '{}'", new_target, sub.name);
+        }
+
+        let new_cc = if new_target == SUB_AUTO_FASTEST {
+            None
+        } else if let Some(rcc) = parse_region_target(new_target) {
+            Some(rcc)
+        } else {
+            self.outbounds
+                .effective_sub_node_country(&evt.subscription_id, new_target)
+        };
+
+        let rule = sub
+            .internal_rules
+            .iter_mut()
+            .find(|r| r.id == evt.rule_id)
+            .ok_or_else(|| anyhow!("关联的订阅内部规则已不存在"))?;
+
+        rule.target = new_target.to_string();
+        rule.target_offline = false;
+        rule.target_country = new_cc;
+
+        self.update_config(cfg.clone()).await?;
+        // Reset failure counter on newly assigned target so it gets a fresh chance
+        self.outbounds
+            .mark_node_success(&OutboundManager::sub_node_key(&evt.subscription_id, new_target));
+        self.events.resolve_by_rule(&evt.subscription_id, &evt.rule_id);
+
+        Ok((cfg, self.events.list()))
+    }
+
+    /// User action 2 in Event Center: Enable `SameRegion` automatic failover for the rule & switch immediately.
+    pub async fn resolve_event_enable_same_region(
+        self: &Arc<Self>,
+        event_id: &str,
+    ) -> Result<(AppConfig, Vec<RouterEvent>, Option<String>)> {
+        let evt = self
+            .events
+            .get(event_id)
+            .ok_or_else(|| anyhow!("未找到事件 ID: '{}'", event_id))?;
+
+        let mut cfg = self.get_config();
+        let sub_rt = self
+            .outbounds
+            .get_subscription_by_id(&evt.subscription_id)
+            .ok_or_else(|| anyhow!("关联订阅已不存在"))?;
+
+        let expected_cc = evt
+            .expected_country
+            .clone()
+            .or_else(|| {
+                self.outbounds
+                    .effective_sub_node_country(&evt.subscription_id, &evt.failed_node)
+            });
+
+        let chosen_backup = expected_cc.as_deref().and_then(|cc| {
+            self.outbounds
+                .same_region_candidates(&sub_rt, &evt.failed_node, cc)
+                .into_iter()
+                .next()
+                .map(|(n, _)| n)
+        });
+
+        let sub = cfg
+            .subscriptions
+            .iter_mut()
+            .find(|s| s.id == evt.subscription_id)
+            .ok_or_else(|| anyhow!("关联订阅已不存在"))?;
+        let rule = sub
+            .internal_rules
+            .iter_mut()
+            .find(|r| r.id == evt.rule_id)
+            .ok_or_else(|| anyhow!("关联的订阅内部规则已不存在"))?;
+
+        rule.failover = RuleFailoverPolicy::SameRegion;
+        if expected_cc.is_some() {
+            rule.target_country = expected_cc.clone();
+        }
+
+        if let Some(ref backup_name) = chosen_backup {
+            // If original node was permanently removed on refresh, rebind to the chosen same-region node
+            if rule.target_offline {
+                rule.target = backup_name.clone();
+                rule.target_offline = false;
+            }
+            self.events.resolve_by_rule(&evt.subscription_id, &evt.rule_id);
+            let cc_label = expected_cc
+                .as_deref()
+                .map(country_display_name)
+                .unwrap_or("同地区");
+            self.events.upsert_rule_event(
+                EventKind::SameRegionFailover,
+                EventSeverity::Info,
+                &evt.subscription_id,
+                &evt.subscription_name,
+                &evt.rule_id,
+                &evt.rule_expr,
+                &evt.failed_node,
+                expected_cc,
+                Some(backup_name.clone()),
+                false,
+                format!(
+                    "已为规则 ({}) 开启同国家自动容灾，当前由 {} 节点「{}」接管",
+                    evt.rule_expr, cc_label, backup_name
+                ),
+            );
+        }
+
+        self.update_config(cfg.clone()).await?;
+        Ok((cfg, self.events.list(), chosen_backup))
+    }
+
+    // ========================================================================
+    // System Network Controls & Top-Level Probes
+    // ========================================================================
+
+    pub async fn set_allow_lan(self: &Arc<Self>, enabled: bool) -> Result<()> {
+        let prev_inbound = self.config.read().inbound.clone();
+        let next_bind = if enabled {
+            "0.0.0.0".to_string()
+        } else {
+            "127.0.0.1".to_string()
+        };
+
+        {
+            let mut cfg = self.config.write();
+            cfg.inbound.allow_lan = enabled;
+            cfg.inbound.bind_address = next_bind.clone();
+        }
+
+        if let Err(err) = self.restart_mixed_listener().await {
+            self.config.write().inbound = prev_inbound;
+            let _ = self.restart_mixed_listener().await;
+            return Err(err);
+        }
+
+        let cfg = self.config.read().clone();
+        cfg.save_to_path(&self.config_path)?;
+        info!(
+            "局域网连接已{} (监听地址: {}:{})",
+            if enabled { "开启" } else { "关闭" },
+            next_bind,
+            cfg.inbound.mixed_port
+        );
+        Ok(())
+    }
+
+    pub async fn set_system_proxy(&self, enabled: bool) -> Result<()> {
+        if enabled {
+            let port = self
+                .mixed_listen_addr()
+                .await
+                .map(|a| a.port())
+                .unwrap_or_else(|| self.config.read().inbound.mixed_port);
+            self.net_mgr.enable_system_proxy("127.0.0.1", port)?;
+            *self.system_proxy_active.lock() = true;
+        } else {
+            self.net_mgr.disable_system_proxy()?;
+            *self.system_proxy_active.lock() = false;
+        }
+        let mut cfg = self.config.write();
+        cfg.inbound.system_proxy = enabled;
+        let _ = cfg.save_to_path(&self.config_path);
+        Ok(())
+    }
+
+    pub async fn set_tun_enabled(self: &Arc<Self>, enabled: bool) -> Result<()> {
+        let mut guard = self.tun_handle.lock().await;
+        if enabled {
+            if guard.is_some() {
+                return Ok(());
+            }
+            let tun_cfg = self.config.read().inbound.tun.clone();
+            let disp: Arc<dyn InboundDispatcher> = self.clone();
+            let handle = start_tun_inbound(
+                &tun_cfg,
+                self.dialer.clone(),
+                self.dns.clone(),
+                self.net_mgr.clone(),
+                disp,
+            )
+            .await?;
+            *guard = Some(handle);
+        } else if let Some(handle) = guard.take() {
+            handle.stop().await;
+        }
+
+        let mut cfg = self.config.write();
+        cfg.inbound.tun.enabled = enabled;
+        let _ = cfg.save_to_path(&self.config_path);
+        Ok(())
+    }
+
+    pub fn test_rule(&self, raw_target: &str, process_name: Option<String>) -> RouteDecision {
+        let trimmed = raw_target.trim();
+        let host = if trimmed.contains("://") {
+            url::Url::parse(trimmed)
+                .ok()
+                .and_then(|u| u.host_str().map(String::from))
+                .unwrap_or_else(|| trimmed.to_string())
+        } else {
+            trimmed.split(':').next().unwrap_or(trimmed).to_string()
+        };
+
+        let (proc_name, proc_path) = match process_name {
+            Some(raw_p) => {
+                let p = raw_p.trim().to_string();
+                if p.is_empty() {
+                    (None, None)
+                } else if p.contains('/') {
+                    (
+                        Some(core_router::process::display_name_from_path(&p)),
+                        Some(p),
+                    )
+                } else {
+                    (Some(p), None)
+                }
+            }
+            None => (None, None),
+        };
+
+        let mut ctx = if let Ok(ip) = host.parse::<IpAddr>() {
+            RouteContext {
+                domain: None,
+                dst_ip: Some(ip),
+                dst_port: 443,
+                process_pid: None,
+                process_name: proc_name,
+                process_path: proc_path,
+                src_addr: None,
+            }
+        } else {
+            RouteContext {
+                domain: Some(host),
+                dst_ip: None,
+                dst_port: 443,
+                process_pid: None,
+                process_name: proc_name,
+                process_path: proc_path,
+                src_addr: None,
+            }
+        };
+
+        let mut dec = self.router.route(&mut ctx);
+        // If top-level routes to a Subscription, also preview its Stage-2 internal resolution!
+        if let Some(sub_rt) = self.outbounds.get_subscription_by_name(&dec.target) {
+            if let Some(ir) = match_sub_rules(&sub_rt.compiled_rules, sub_rt.has_process_rules, &mut ctx) {
+                if let Some(rcc) = parse_region_target(&ir.target) {
+                    let chosen = self
+                        .outbounds
+                        .pick_sub_region_candidates(&sub_rt, &rcc, 1)
+                        .into_iter()
+                        .next()
+                        .map(|(_, n)| n)
+                        .unwrap_or_else(|| "无同地区节点".to_string());
+                    dec.target = format!(
+                        "{} → [{}自动] {}",
+                        sub_rt.config.name,
+                        country_display_name(&rcc),
+                        chosen
+                    );
+                } else {
+                    dec.target = format!("{} → [内部规则] {}", sub_rt.config.name, ir.target);
+                }
+            } else if let Ok((_, desc)) = self.outbounds.pick_sub_default_node(&sub_rt) {
+                dec.target = format!("{} → {}", sub_rt.config.name, desc);
+            }
+        }
+        dec
+    }
+
+    pub async fn ping_outbound(&self, name: &str) -> Result<(String, NodeProbeResult)> {
+        let (resolved_node, res) = self.outbounds.probe_top_target(name).await?;
+        // Persist `(exit_ip, country_code)` if `name` is a standalone top-level node
+        {
+            let mut cfg = self.config.write();
+            if let Some(ob) = cfg.outbounds.iter_mut().find(|o| o.name() == name) {
+                if res.exit_ip.is_some() || res.country_code.is_some() {
+                    ob.set_probe_geo(res.exit_ip.clone(), res.country_code.clone());
+                    let _ = cfg.save_to_path(&self.config_path);
+                }
+            }
+        }
+        Ok((resolved_node, res))
+    }
+
+    pub async fn status(&self) -> EngineStatus {
+        let cfg = self.config.read().clone();
+        let tun_if = self
+            .tun_handle
+            .lock()
+            .await
+            .as_ref()
+            .map(|t| t.interface_name().to_string());
+        let phys_if = self.dialer.current_interface().map(|i| i.name);
+        let lan_ip = detect_lan_ipv4(phys_if.as_deref()).map(|ip| ip.to_string());
+        let (bind_address, mixed_port) = self
+            .mixed_handle
+            .lock()
+            .await
+            .as_ref()
+            .map(|h| {
+                let addr = h.listen_addr();
+                (addr.ip().to_string(), addr.port())
+            })
+            .unwrap_or_else(|| (cfg.inbound.effective_bind_address(), cfg.inbound.mixed_port));
+        let allow_lan = cfg.inbound.lan_enabled();
+
+        // Top-level peers ONLY!
+        let mut outbound_names = vec!["DIRECT".to_string(), "REJECT".to_string()];
+        for ob in &cfg.outbounds {
+            outbound_names.push(ob.name().to_string());
+        }
+        for sub in &cfg.subscriptions {
+            outbound_names.push(sub.name.clone());
+        }
+
+        EngineStatus {
+            running: true,
+            is_root: MacosNetManager::is_root(),
+            config_path: self.config_path.display().to_string(),
+            mixed_port,
+            bind_address,
+            allow_lan,
+            lan_ip,
+            system_proxy_enabled: *self.system_proxy_active.lock(),
+            tun_enabled: tun_if.is_some(),
+            tun_interface: tun_if,
+            physical_interface: phys_if,
+            mode: cfg.mode,
+            selected_global: cfg.selected_global,
+            outbound_names,
+            sub_active_defaults: self.outbounds.subscription_active_defaults(),
+            node_telemetry: self.outbounds.telemetry_snapshot(),
+            unresolved_events: self.events.unresolved_count(),
+            traffic: TrafficSnapshot {
+                upload_total: self.upload_total.load(Ordering::Relaxed),
+                download_total: self.download_total.load(Ordering::Relaxed),
+                upload_speed: self.upload_speed.load(Ordering::Relaxed),
+                download_speed: self.download_speed.load(Ordering::Relaxed),
+                active_connections: self.active_conns.load(Ordering::Relaxed),
+            },
+        }
+    }
+
+    pub fn recent_connections(&self) -> Vec<ConnectionRecord> {
+        self.connections.lock().iter().cloned().collect()
+    }
+
+    pub async fn shutdown(&self) {
+        info!("正在执行 Prometheus Engine 安全停机与系统网络回滚...");
+        if *self.system_proxy_active.lock() {
+            let _ = self.net_mgr.disable_system_proxy();
+            *self.system_proxy_active.lock() = false;
+        }
+        if let Some(tun) = self.tun_handle.lock().await.take() {
+            tun.stop().await;
+        }
+        if let Some(mixed) = self.mixed_handle.lock().await.take() {
+            mixed.stop_and_wait().await;
+        }
+    }
+
+    fn record_connection(&self, rec: ConnectionRecord) {
+        let mut guard = self.connections.lock();
+        if guard.len() >= MAX_RECENT_CONNECTIONS {
+            guard.pop_back();
+        }
+        guard.push_front(rec);
+    }
+
+    fn update_connection_outbound(&self, id: u64, outbound_chain: &str, status: &str) {
+        let mut guard = self.connections.lock();
+        if let Some(item) = guard.iter_mut().find(|r| r.id == id) {
+            item.outbound = outbound_chain.to_string();
+            item.status = status.to_string();
+        }
+    }
+
+    fn finish_connection_metrics(&self, id: u64, up: u64, down: u64, status: &str) {
+        let mut guard = self.connections.lock();
+        if let Some(item) = guard.iter_mut().find(|r| r.id == id) {
+            item.upload_bytes = up;
+            item.download_bytes = down;
+            item.status = status.to_string();
+        }
+    }
+
+    /// Stage-2 Subscription Sub-Router execution (with Fail-Closed `REJECT` + Same-Region Failover + Event Center).
+    async fn connect_via_subscription(
+        &self,
+        sub: &SubscriptionRuntime,
+        ctx: &mut RouteContext,
+        target: &TargetAddr,
+    ) -> std::result::Result<(BoxedStream, String), (anyhow::Error, String, &'static str)> {
+        let sub_id = &sub.config.id;
+        let sub_name = &sub.config.name;
+
+        if let Some(ir) = match_sub_rules(&sub.compiled_rules, sub.has_process_rules, ctx) {
+            let expr = format!("{},{}", ir.kind, ir.pattern);
+
+            if ir.target == SUB_AUTO_FASTEST {
+                let cands = self.outbounds.pick_sub_fastest_candidates(sub, 3);
+                if cands.is_empty() {
+                    return Err((
+                        anyhow!("订阅 '{}' 内部没有任何可用节点", sub_name),
+                        format!("{} [规则 {}] → 无可用节点", sub_name, expr),
+                        "error",
+                    ));
+                }
+                let mut last_err = None;
+                let mut last_chosen = String::new();
+                for (handler, chosen) in cands {
+                    let key = OutboundManager::sub_node_key(sub_id, &chosen);
+                    match tokio::time::timeout(Duration::from_secs(6), handler.connect_tcp(target))
+                        .await
+                    {
+                        Ok(Ok(s)) => {
+                            self.outbounds.mark_node_success(&key);
+                            self.outbounds.set_sub_sticky_winner(sub_id, &chosen);
+                            return Ok((
+                                s,
+                                format!("{} [规则 {}] → 自动最快 ({})", sub_name, expr, chosen),
+                            ));
+                        }
+                        Ok(Err(e)) => {
+                            self.outbounds.mark_node_failure(&key);
+                            self.outbounds.mark_node_failure(&key);
+                            last_chosen = chosen;
+                            last_err = Some(e);
+                        }
+                        Err(_) => {
+                            self.outbounds.mark_node_failure(&key);
+                            self.outbounds.mark_node_failure(&key);
+                            last_chosen = chosen.clone();
+                            last_err = Some(anyhow!("连接订阅节点 '{}' 超时", chosen));
+                        }
+                    }
+                }
+                return Err((
+                    last_err.unwrap_or_else(|| anyhow!("订阅自动最快节点连接失败")),
+                    format!("{} [规则 {}] → 自动最快 ({})", sub_name, expr, last_chosen),
+                    "error",
+                ));
+            }
+
+            // Dynamic Region Group target (`REGION:US`, `REGION:JP`, etc.)
+            if let Some(region_cc) = parse_region_target(&ir.target) {
+                let cc_label = country_display_name(&region_cc);
+                let cands = self
+                    .outbounds
+                    .pick_sub_region_candidates(sub, &region_cc, 3);
+                for (handler, chosen) in cands {
+                    let key = OutboundManager::sub_node_key(sub_id, &chosen);
+                    match tokio::time::timeout(Duration::from_secs(6), handler.connect_tcp(target))
+                        .await
+                    {
+                        Ok(Ok(stream)) => {
+                            self.outbounds.mark_node_success(&key);
+                            self.outbounds
+                                .set_sub_region_sticky_winner(sub_id, &region_cc, &chosen);
+                            self.events.resolve_by_rule(sub_id, &ir.id);
+                            return Ok((
+                                stream,
+                                format!("{} [{}自动] → {}", sub_name, cc_label, chosen),
+                            ));
+                        }
+                        Ok(Err(_)) | Err(_) => {
+                            self.outbounds.mark_node_failure(&key);
+                            self.outbounds.mark_node_failure(&key);
+                        }
+                    }
+                }
+
+                self.events.upsert_rule_event(
+                    EventKind::SameRegionExhausted,
+                    EventSeverity::Critical,
+                    sub_id,
+                    sub_name,
+                    &ir.id,
+                    &expr,
+                    &ir.target,
+                    Some(region_cc.clone()),
+                    None,
+                    true,
+                    format!(
+                        "订阅「{}」内部规则 ({}) 指定的地区 ({}) 当前无可用健康节点，已安全阻断流量",
+                        sub_name, expr, cc_label
+                    ),
+                );
+                return Err((
+                    anyhow!("订阅 '{}' 内地区 ({}) 无可用节点", sub_name, cc_label),
+                    format!("{} [{}无可用节点 → REJECT]", sub_name, cc_label),
+                    "rejected",
+                ));
+            }
+
+            // Specific internal node targeted by `ir`
+            let primary_healthy =
+                !ir.target_offline && self.outbounds.is_sub_node_healthy(sub_id, &ir.target);
+            if primary_healthy {
+                if let Some(primary_handler) = sub.nodes.get(&ir.target) {
+                    let key = OutboundManager::sub_node_key(sub_id, &ir.target);
+                    match tokio::time::timeout(
+                        Duration::from_secs(6),
+                        primary_handler.connect_tcp(target),
+                    )
+                    .await
+                    {
+                        Ok(Ok(stream)) => {
+                            self.outbounds.mark_node_success(&key);
+                            return Ok((
+                                stream,
+                                format!("{} [规则 {}] → {}", sub_name, expr, ir.target),
+                            ));
+                        }
+                        Ok(Err(_)) | Err(_) => {
+                            self.outbounds.mark_node_failure(&key);
+                            self.outbounds.mark_node_failure(&key); // Mark immediately down for failover
+                        }
+                    }
+                }
+            }
+
+            // Primary target node is either removed (`target_offline`) or unreachable!
+            let expected_cc = ir
+                .target_country
+                .clone()
+                .or_else(|| self.outbounds.effective_sub_node_country(sub_id, &ir.target));
+
+            match ir.failover {
+                RuleFailoverPolicy::Reject => {
+                    self.events.upsert_rule_event(
+                        EventKind::RuleTargetOffline,
+                        EventSeverity::Critical,
+                        sub_id,
+                        sub_name,
+                        &ir.id,
+                        &expr,
+                        &ir.target,
+                        expected_cc,
+                        None,
+                        true,
+                        format!(
+                            "订阅「{}」内部规则 ({}) 绑定的节点「{}」已下线或无法连接，流量已被安全阻断",
+                            sub_name, expr, ir.target
+                        ),
+                    );
+                    return Err((
+                        anyhow!(
+                            "订阅 '{}' 内部规则 ({}) 目标节点 '{}' 不可用，已执行 Fail-Closed 阻断",
+                            sub_name,
+                            expr,
+                            ir.target
+                        ),
+                        format!("{} [规则阻断: {} 不可用] → REJECT", sub_name, ir.target),
+                        "rejected",
+                    ));
+                }
+                RuleFailoverPolicy::SameRegion => {
+                    if let Some(ref cc) = expected_cc {
+                        let cands = self.outbounds.same_region_candidates(sub, &ir.target, cc);
+                        for (cand_name, cand_handler) in cands.into_iter().take(3) {
+                            let ckey = OutboundManager::sub_node_key(sub_id, &cand_name);
+                            if let Ok(Ok(stream)) = tokio::time::timeout(
+                                Duration::from_secs(6),
+                                cand_handler.connect_tcp(target),
+                            )
+                            .await
+                            {
+                                self.outbounds.mark_node_success(&ckey);
+                                self.events.upsert_rule_event(
+                                    EventKind::SameRegionFailover,
+                                    EventSeverity::Info,
+                                    sub_id,
+                                    sub_name,
+                                    &ir.id,
+                                    &expr,
+                                    &ir.target,
+                                    expected_cc.clone(),
+                                    Some(cand_name.clone()),
+                                    false,
+                                    format!(
+                                        "订阅「{}」内部规则 ({}) 原节点「{}」不可用，已自动切换至同地区 ({}) 节点「{}」",
+                                        sub_name,
+                                        expr,
+                                        ir.target,
+                                        country_display_name(cc),
+                                        cand_name
+                                    ),
+                                );
+                                return Ok((
+                                    stream,
+                                    format!(
+                                        "{} [同国容灾 {}: {} → {}]",
+                                        sub_name, cc, ir.target, cand_name
+                                    ),
+                                ));
+                            } else {
+                                self.outbounds.mark_node_failure(&ckey);
+                            }
+                        }
+                    }
+
+                    let cc_label = expected_cc
+                        .as_deref()
+                        .map(country_display_name)
+                        .unwrap_or("未知地区");
+                    self.events.upsert_rule_event(
+                        EventKind::SameRegionExhausted,
+                        EventSeverity::Critical,
+                        sub_id,
+                        sub_name,
+                        &ir.id,
+                        &expr,
+                        &ir.target,
+                        expected_cc,
+                        None,
+                        true,
+                        format!(
+                            "订阅「{}」内部规则 ({}) 原节点「{}」不可用，且同地区 ({}) 无可用后备节点，已阻断流量",
+                            sub_name, expr, ir.target, cc_label
+                        ),
+                    );
+                    return Err((
+                        anyhow!("同地区 ({}) 无可用后备节点，已阻断流量", cc_label),
+                        format!(
+                            "{} [同国无可用节点 ({}) → REJECT]",
+                            sub_name, cc_label
+                        ),
+                        "rejected",
+                    ));
+                }
+            }
+        }
+
+        // No internal rule matched -> route via subscription's default exit (`AutoFastest` or `Manual`)
+        if sub.config.default_mode == SubDefaultMode::AutoFastest {
+            let cands = self.outbounds.pick_sub_fastest_candidates(sub, 3);
+            if cands.is_empty() {
+                return Err((
+                    anyhow!("订阅 '{}' 内部没有任何可用节点", sub_name),
+                    format!("{} → 无可用节点", sub_name),
+                    "error",
+                ));
+            }
+            let mut last_err = None;
+            let mut last_chosen = String::new();
+            for (handler, chosen) in cands {
+                let node_key = OutboundManager::sub_node_key(sub_id, &chosen);
+                match tokio::time::timeout(Duration::from_secs(6), handler.connect_tcp(target))
+                    .await
+                {
+                    Ok(Ok(s)) => {
+                        self.outbounds.mark_node_success(&node_key);
+                        self.outbounds.set_sub_sticky_winner(sub_id, &chosen);
+                        return Ok((s, format!("{} → 自动最快 ({})", sub_name, chosen)));
+                    }
+                    Ok(Err(e)) => {
+                        self.outbounds.mark_node_failure(&node_key);
+                        self.outbounds.mark_node_failure(&node_key);
+                        last_chosen = chosen;
+                        last_err = Some(e);
+                    }
+                    Err(_) => {
+                        self.outbounds.mark_node_failure(&node_key);
+                        self.outbounds.mark_node_failure(&node_key);
+                        last_chosen = chosen.clone();
+                        last_err = Some(anyhow!("连接订阅节点 '{}' 超时", chosen));
+                    }
+                }
+            }
+            return Err((
+                last_err.unwrap_or_else(|| anyhow!("订阅默认出口连接失败")),
+                format!("{} → 自动最快 ({})", sub_name, last_chosen),
+                "error",
+            ));
+        }
+
+        let (handler, desc) = self.outbounds.pick_sub_default_node(sub).map_err(|e| {
+            (e, format!("{} → 无可用节点", sub_name), "error")
+        })?;
+        let node_key = OutboundManager::sub_node_key(sub_id, handler.name());
+        match handler.connect_tcp(target).await {
+            Ok(s) => {
+                self.outbounds.mark_node_success(&node_key);
+                Ok((s, format!("{} → {}", sub_name, desc)))
+            }
+            Err(e) => {
+                self.outbounds.mark_node_failure(&node_key);
+                Err((e, format!("{} → {}", sub_name, desc), "error"))
+            }
+        }
+    }
+}
+
+fn merged_dns_policies(cfg: &AppConfig) -> HashMap<String, String> {
+    let mut merged = HashMap::new();
+    for sub in &cfg.subscriptions {
+        for (k, v) in &sub.nameserver_policy {
+            merged.insert(k.clone(), v.clone());
+        }
+    }
+    for (k, v) in &cfg.dns.nameserver_policy {
+        merged.insert(k.clone(), v.clone());
+    }
+    merged
+}
+
+fn sanitize_top_level_rules(cfg: &mut AppConfig) {
+    let mut valid_top = HashSet::new();
+    valid_top.insert("DIRECT".to_string());
+    valid_top.insert("REJECT".to_string());
+    for ob in &cfg.outbounds {
+        valid_top.insert(ob.name().to_string());
+    }
+    for sub in &cfg.subscriptions {
+        valid_top.insert(sub.name.clone());
+    }
+
+    if let Some(ref g) = cfg.selected_global {
+        if !valid_top.contains(g) {
+            cfg.selected_global = None;
+        }
+    }
+
+    let mut cleaned = Vec::with_capacity(cfg.rules.len());
+    for rule in &cfg.rules {
+        let trimmed = rule.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            cleaned.push(rule.clone());
+            continue;
+        }
+        let parts: Vec<&str> = trimmed.split(',').map(str::trim).collect();
+        match parts.as_slice() {
+            ["FINAL" | "MATCH", target, ..] => {
+                if valid_top.contains(*target) {
+                    cleaned.push(rule.clone());
+                } else {
+                    cleaned.push("FINAL,DIRECT".to_string());
+                }
+            }
+            [_, _, target, ..] => {
+                if valid_top.contains(*target) {
+                    cleaned.push(rule.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+    if !cleaned
+        .iter()
+        .any(|r| r.trim().starts_with("FINAL,") || r.trim().starts_with("MATCH,"))
+    {
+        cleaned.push("FINAL,DIRECT".to_string());
+    }
+    cfg.rules = cleaned;
+}
+
+fn is_target_self_inbound(
+    target: &TargetAddr,
+    listen_addr: Option<SocketAddr>,
+    fallback_port: u16,
+    lan_ip: Option<std::net::Ipv4Addr>,
+) -> bool {
+    let self_port = listen_addr.map(|a| a.port()).unwrap_or(fallback_port);
+    if target.port() != self_port {
+        return false;
+    }
+    match target {
+        TargetAddr::Ip(ip, _) => {
+            ip.is_loopback()
+                || ip.is_unspecified()
+                || listen_addr.map(|a| a.ip() == *ip).unwrap_or(false)
+                || (listen_addr.map(|a| !a.ip().is_loopback()).unwrap_or(false)
+                    && lan_ip.map(|l| IpAddr::V4(l) == *ip).unwrap_or(false))
+        }
+        TargetAddr::Domain(d, _) => {
+            let clean = d.trim().trim_end_matches('.').to_ascii_lowercase();
+            clean == "localhost" || clean == "ip6-localhost" || clean.ends_with(".localhost")
+        }
+    }
+}
+
+#[async_trait]
+impl InboundDispatcher for Engine {
+    async fn dispatch_tcp(
+        &self,
+        inbound_tag: &'static str,
+        mut client_stream: BoxedStream,
+        src_addr: SocketAddr,
+        mut target: TargetAddr,
+    ) -> Result<()> {
+        if let TargetAddr::Ip(IpAddr::V4(v4), port) = target {
+            if let Some(domain) = self.dns.fake_pool().lookup_domain(v4) {
+                target = TargetAddr::Domain(domain, port);
+            }
+        }
+
+        let id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
+        let ts_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+
+        // Guard 1: Prevent inbound -> own MixedInbound (`127.0.0.1:7890` / `localhost:7890` / LAN IP:7890) infinite loop!
+        let current_mixed = self.mixed_listen_addr().await;
+        let cfg_mixed_port = self.config.read().inbound.mixed_port;
+        let current_lan_ip = if current_mixed.map(|a| !a.ip().is_loopback()).unwrap_or(false) {
+            let phys = self.dialer.current_interface().map(|i| i.name);
+            detect_lan_ipv4(phys.as_deref())
+        } else {
+            None
+        };
+        if is_target_self_inbound(&target, current_mixed, cfg_mixed_port, current_lan_ip) {
+            self.record_connection(ConnectionRecord {
+                id,
+                timestamp_ms: ts_ms,
+                inbound: inbound_tag.to_string(),
+                source: src_addr.to_string(),
+                process_pid: None,
+                process_name: None,
+                process_path: None,
+                destination: target.to_string(),
+                resolved_ip: None,
+                matched_rule: "LOOP-GUARD (自身代理端口)".to_string(),
+                outbound: "REJECT".to_string(),
+                status: "rejected".to_string(),
+                upload_bytes: 0,
+                download_bytes: 0,
+            });
+            bail!(
+                "检测到指向 Prometheus 自身混合代理监听端口 ({}) 的回环请求，已安全拦截",
+                target
+            );
+        }
+
+        // Guard 2: O(1) detection if one of `ProtectedDialer`'s own outbound sockets re-entered Inbound (e.g. TUN)!
+        if self.dialer.is_own_outbound_flow(src_addr.port(), target.port()) {
+            let _ = self.dialer.refresh_physical_interface();
+            self.record_connection(ConnectionRecord {
+                id,
+                timestamp_ms: ts_ms,
+                inbound: inbound_tag.to_string(),
+                source: src_addr.to_string(),
+                process_pid: None,
+                process_name: None,
+                process_path: None,
+                destination: target.to_string(),
+                resolved_ip: None,
+                matched_rule: "LOOP-GUARD (出站回流拦截)".to_string(),
+                outbound: "REJECT".to_string(),
+                status: "rejected".to_string(),
+                upload_bytes: 0,
+                download_bytes: 0,
+            });
+            bail!(
+                "检测到引擎自身出站流量回流 ({} -> {})，已自动刷新物理网卡绑定并阻断回环",
+                src_addr,
+                target
+            );
+        }
+
+        // Stage 1: Top-Level Router (always attribute local client process via zero-subprocess `pcblist_n` + `proc_pidpath`)
+        let mut ctx = RouteContext::from_target(&target, Some(src_addr));
+        ctx.populate_process_info();
+
+        if ctx.dst_ip.is_none() && self.router.has_resolvable_public_cidr_rules() {
+            if let Some(ref dom) = ctx.domain {
+                if !dom.eq_ignore_ascii_case("localhost") && !dom.ends_with(".localhost") {
+                    if let Ok(resolved_ip) = self.dns.resolve_real_ip(dom).await {
+                        ctx.dst_ip = Some(resolved_ip);
+                    }
+                }
+            }
+        }
+        let mut decision = self.router.route(&mut ctx);
+
+        // Guard 3: Never route traffic targeting a proxy server's own `(host, port)` through that same proxy!
+        if self
+            .outbounds
+            .is_proxy_server_endpoint(&decision.target, &target)
+        {
+            decision = RouteDecision {
+                target: "DIRECT".to_string(),
+                matched_rule: "PROXY-SERVER-BYPASS,DIRECT".to_string(),
+            };
+        }
+
+        // If routing DIRECT for a domain target, resolve real IP (warm in DNS cache for DirectOutbound) so UI displays both Domain & IP
+        if decision.target == "DIRECT" && ctx.dst_ip.is_none() {
+            if let TargetAddr::Domain(ref host, _) = target {
+                if let Ok(real_ip) = self.dns.resolve_real_ip(host).await {
+                    ctx.dst_ip = Some(real_ip);
+                }
+            }
+        }
+
+        let resolved_ip_str = match (&target, ctx.dst_ip) {
+            (TargetAddr::Domain(_, _), Some(ip)) => Some(ip.to_string()),
+            _ => None,
+        };
+
+        let initial_status = if decision.target == "REJECT" {
+            "rejected"
+        } else {
+            "active"
+        };
+
+        self.record_connection(ConnectionRecord {
+            id,
+            timestamp_ms: ts_ms,
+            inbound: inbound_tag.to_string(),
+            source: src_addr.to_string(),
+            process_pid: ctx.process_pid,
+            process_name: ctx.process_name.clone(),
+            process_path: ctx.process_path.clone(),
+            destination: target.to_string(),
+            resolved_ip: resolved_ip_str,
+            matched_rule: decision.matched_rule.clone(),
+            outbound: decision.target.clone(),
+            status: initial_status.to_string(),
+            upload_bytes: 0,
+            download_bytes: 0,
+        });
+
+        // Dispatch either to a Stage-2 Subscription Sub-Router OR a Top-Level Standalone Node!
+        let mut remote_stream =
+            if let Some(sub_rt) = self.outbounds.get_subscription_by_name(&decision.target) {
+                match self.connect_via_subscription(&sub_rt, &mut ctx, &target).await {
+                    Ok((s, chain_label)) => {
+                        self.update_connection_outbound(id, &chain_label, "active");
+                        s
+                    }
+                    Err((err, chain_label, status_label)) => {
+                        self.update_connection_outbound(id, &chain_label, status_label);
+                        self.finish_connection_metrics(id, 0, 0, status_label);
+                        return Err(err);
+                    }
+                }
+            } else if let Some(top_handler) = self.outbounds.get_top_node(&decision.target) {
+                let top_key = OutboundManager::top_node_key(&decision.target);
+                match top_handler.connect_tcp(&target).await {
+                    Ok(s) => {
+                        self.outbounds.mark_node_success(&top_key);
+                        s
+                    }
+                    Err(err) => {
+                        let status_label = if decision.target == "REJECT" {
+                            "rejected"
+                        } else {
+                            self.outbounds.mark_node_failure(&top_key);
+                            "error"
+                        };
+                        self.finish_connection_metrics(id, 0, 0, status_label);
+                        return Err(err).with_context(|| {
+                            format!("通过 '{}' 连接目标 '{}' 失败", decision.target, target)
+                        });
+                    }
+                }
+            } else {
+                self.finish_connection_metrics(id, 0, 0, "error");
+                bail!("未找到顶层节点或订阅: '{}'", decision.target);
+            };
+
+        self.active_conns.fetch_add(1, Ordering::Relaxed);
+        let relay_res = relay_bidirectional_counted(
+            &mut client_stream,
+            &mut remote_stream,
+            &self.upload_total,
+            &self.download_total,
+        )
+        .await;
+        self.active_conns.fetch_sub(1, Ordering::Relaxed);
+
+        match relay_res {
+            Ok((up, down)) => {
+                self.finish_connection_metrics(id, up, down, "closed");
+                Ok(())
+            }
+            Err(e) => {
+                self.finish_connection_metrics(id, 0, 0, "error");
+                Err(e.into())
+            }
+        }
+    }
+}
+
+async fn relay_bidirectional_counted<A, B>(
+    client: &mut A,
+    remote: &mut B,
+    global_up: &AtomicU64,
+    global_down: &AtomicU64,
+) -> std::io::Result<(u64, u64)>
+where
+    A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + ?Sized,
+    B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + ?Sized,
+{
+    let (mut c_rd, mut c_wr) = tokio::io::split(client);
+    let (mut r_rd, mut r_wr) = tokio::io::split(remote);
+
+    let c_to_r = async {
+        let mut buf = vec![0u8; 16384];
+        let mut total = 0u64;
+        loop {
+            let n = c_rd.read(&mut buf).await?;
+            if n == 0 {
+                let _ = r_wr.shutdown().await;
+                break;
+            }
+            r_wr.write_all(&buf[..n]).await?;
+            total += n as u64;
+            global_up.fetch_add(n as u64, Ordering::Relaxed);
+        }
+        Ok::<u64, std::io::Error>(total)
+    };
+
+    let r_to_c = async {
+        let mut buf = vec![0u8; 16384];
+        let mut total = 0u64;
+        loop {
+            let n = r_rd.read(&mut buf).await?;
+            if n == 0 {
+                let _ = c_wr.shutdown().await;
+                break;
+            }
+            c_wr.write_all(&buf[..n]).await?;
+            total += n as u64;
+            global_down.fetch_add(n as u64, Ordering::Relaxed);
+        }
+        Ok::<u64, std::io::Error>(total)
+    };
+
+    tokio::try_join!(c_to_r, r_to_c)
+}

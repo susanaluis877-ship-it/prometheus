@@ -1,0 +1,1035 @@
+pub mod clash;
+pub mod region;
+pub mod uri;
+
+use anyhow::{bail, Context, Result};
+use ipnet::Ipv4Net;
+use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::fs;
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use tokio::sync::mpsc;
+use tracing::{info, warn};
+use uuid::Uuid;
+
+/// Reserved target token inside a subscription representing its internal URL-Test fastest node.
+pub const SUB_AUTO_FASTEST: &str = "AUTO";
+
+/// Prefix for dynamic country/region group targets inside a subscription (`"REGION:US"`, `"REGION:JP"`, etc.).
+pub const SUB_REGION_PREFIX: &str = "REGION:";
+
+/// Extracts the normalized 2-letter uppercase ISO country code if `target` is a `REGION:<CC>` target.
+pub fn parse_region_target(target: &str) -> Option<String> {
+    let rest = target.trim().strip_prefix(SUB_REGION_PREFIX)?;
+    let cc = rest.trim().to_ascii_uppercase();
+    if cc.len() == 2 && cc.chars().all(|c| c.is_ascii_alphabetic()) {
+        Some(cc)
+    } else {
+        None
+    }
+}
+
+/// Unified destination address used across Inbound, Router, and Outbound layers.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TargetAddr {
+    Ip(IpAddr, u16),
+    Domain(String, u16),
+}
+
+impl TargetAddr {
+    pub fn host_str(&self) -> String {
+        match self {
+            TargetAddr::Ip(ip, _) => ip.to_string(),
+            TargetAddr::Domain(d, _) => d.clone(),
+        }
+    }
+
+    pub fn port(&self) -> u16 {
+        match self {
+            TargetAddr::Ip(_, p) | TargetAddr::Domain(_, p) => *p,
+        }
+    }
+
+    pub fn from_socket_addr(addr: SocketAddr) -> Self {
+        TargetAddr::Ip(addr.ip(), addr.port())
+    }
+}
+
+impl fmt::Display for TargetAddr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            TargetAddr::Ip(IpAddr::V6(ip), port) => write!(f, "[{}]:{}", ip, port),
+            TargetAddr::Ip(ip, port) => write!(f, "{}:{}", ip, port),
+            TargetAddr::Domain(d, port) => write!(f, "{}:{}", d, port),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum RoutingMode {
+    #[default]
+    Rule,
+    Global,
+    Direct,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum SubDefaultMode {
+    #[default]
+    AutoFastest,
+    Manual,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum RuleFailoverPolicy {
+    #[default]
+    Reject,
+    SameRegion,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SubInternalRule {
+    pub id: String,
+    pub kind: String,
+    pub pattern: String,
+    /// Must be `SUB_AUTO_FASTEST` ("AUTO") or a concrete node name inside this subscription.
+    /// `DIRECT` and `REJECT` are strictly disallowed inside subscription internal rules!
+    pub target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_country: Option<String>,
+    #[serde(default)]
+    pub failover: RuleFailoverPolicy,
+    /// Set to `true` when `target` disappeared during a subscription refresh and awaits user action or failover.
+    #[serde(default)]
+    pub target_offline: bool,
+}
+
+impl SubInternalRule {
+    pub fn display_expr(&self) -> String {
+        format!("{},{},{}", self.kind, self.pattern, self.target)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SubscriptionUserInfo {
+    #[serde(default)]
+    pub upload_bytes: u64,
+    #[serde(default)]
+    pub download_bytes: u64,
+    #[serde(default)]
+    pub total_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expire_unix: Option<u64>,
+}
+
+/// First-class encapsulated Subscription Outbound Entity (peer to standalone `OutboundConfig`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SubscriptionConfig {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    #[serde(default)]
+    pub updated_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_interval_hours: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_info: Option<SubscriptionUserInfo>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub nameserver_policy: HashMap<String, String>,
+    /// Encapsulated private nodes (invisible to top-level routing rules).
+    #[serde(default)]
+    pub nodes: Vec<OutboundConfig>,
+    /// Internal second-stage routing rules (only process traffic routed to this subscription).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub internal_rules: Vec<SubInternalRule>,
+    /// Default exit policy for traffic entering this subscription that matches no `internal_rules`.
+    #[serde(default)]
+    pub default_mode: SubDefaultMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_node: Option<String>,
+    #[serde(default = "default_sub_tolerance")]
+    pub tolerance_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppConfig {
+    #[serde(default)]
+    pub inbound: InboundConfig,
+    #[serde(default)]
+    pub mode: RoutingMode,
+    #[serde(default)]
+    pub selected_global: Option<String>,
+    #[serde(default)]
+    pub dns: DnsConfig,
+    /// Top-level standalone self-built nodes (First-class citizens).
+    #[serde(default)]
+    pub outbounds: Vec<OutboundConfig>,
+    /// Top-level encapsulated subscription entities (First-class citizens, peer to `outbounds`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subscriptions: Vec<SubscriptionConfig>,
+    /// Top-level routing rules (can ONLY target `DIRECT`, `REJECT`, `outbounds`, or `subscriptions`).
+    #[serde(default = "default_rules")]
+    pub rules: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InboundConfig {
+    #[serde(default = "default_mixed_port")]
+    pub mixed_port: u16,
+    #[serde(default = "default_bind_address")]
+    pub bind_address: String,
+    #[serde(default)]
+    pub allow_lan: bool,
+    #[serde(default)]
+    pub system_proxy: bool,
+    #[serde(default)]
+    pub tun: TunConfig,
+}
+
+impl InboundConfig {
+    /// Returns whether accepting connections from LAN devices is effectively enabled.
+    pub fn lan_enabled(&self) -> bool {
+        self.allow_lan || !is_loopback_bind(&self.bind_address)
+    }
+
+    /// Computes the effective TCP bind address for the Mixed HTTP/SOCKS5 inbound listener.
+    pub fn effective_bind_address(&self) -> String {
+        let trimmed = self.bind_address.trim();
+        if self.allow_lan {
+            if trimmed.is_empty() || is_loopback_bind(trimmed) {
+                "0.0.0.0".to_string()
+            } else {
+                trimmed.to_string()
+            }
+        } else if trimmed.is_empty() {
+            default_bind_address()
+        } else {
+            trimmed.to_string()
+        }
+    }
+}
+
+impl Default for InboundConfig {
+    fn default() -> Self {
+        Self {
+            mixed_port: default_mixed_port(),
+            bind_address: default_bind_address(),
+            allow_lan: false,
+            system_proxy: false,
+            tun: TunConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TunConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_mtu")]
+    pub mtu: u16,
+    #[serde(default = "default_fake_ip_range")]
+    pub fake_ip_range: Ipv4Net,
+}
+
+impl Default for TunConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mtu: default_mtu(),
+            fake_ip_range: default_fake_ip_range(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DnsConfig {
+    #[serde(default = "default_nameservers")]
+    pub nameservers: Vec<String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub nameserver_policy: HashMap<String, String>,
+}
+
+impl Default for DnsConfig {
+    fn default() -> Self {
+        Self {
+            nameservers: default_nameservers(),
+            nameserver_policy: HashMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum VlessTransport {
+    #[default]
+    Tcp,
+    Tls,
+    Reality,
+    Ws,
+    WsTls,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum OutboundConfig {
+    Http {
+        name: String,
+        server: String,
+        port: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        username: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        password: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_ip: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        country_code: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subscription_id: Option<String>,
+    },
+    Socks5 {
+        name: String,
+        server: String,
+        port: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        username: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        password: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_ip: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        country_code: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subscription_id: Option<String>,
+    },
+    Shadowsocks {
+        name: String,
+        server: String,
+        port: u16,
+        cipher: String,
+        password: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_ip: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        country_code: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subscription_id: Option<String>,
+    },
+    Trojan {
+        name: String,
+        server: String,
+        port: u16,
+        password: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sni: Option<String>,
+        #[serde(default)]
+        skip_cert_verify: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ws_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ws_host: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_ip: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        country_code: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subscription_id: Option<String>,
+    },
+    Vless {
+        name: String,
+        server: String,
+        port: u16,
+        uuid: Uuid,
+        #[serde(default)]
+        transport: VlessTransport,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        flow: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sni: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reality_public_key: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reality_short_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fingerprint: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ws_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ws_host: Option<String>,
+        #[serde(default)]
+        skip_cert_verify: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_ip: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        country_code: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subscription_id: Option<String>,
+    },
+}
+
+impl OutboundConfig {
+    pub fn name(&self) -> &str {
+        match self {
+            OutboundConfig::Http { name, .. }
+            | OutboundConfig::Socks5 { name, .. }
+            | OutboundConfig::Shadowsocks { name, .. }
+            | OutboundConfig::Trojan { name, .. }
+            | OutboundConfig::Vless { name, .. } => name,
+        }
+    }
+
+    pub fn set_name(&mut self, new_name: String) {
+        match self {
+            OutboundConfig::Http { name, .. }
+            | OutboundConfig::Socks5 { name, .. }
+            | OutboundConfig::Shadowsocks { name, .. }
+            | OutboundConfig::Trojan { name, .. }
+            | OutboundConfig::Vless { name, .. } => *name = new_name,
+        }
+    }
+
+    pub fn exit_ip(&self) -> Option<&str> {
+        match self {
+            OutboundConfig::Http { exit_ip, .. }
+            | OutboundConfig::Socks5 { exit_ip, .. }
+            | OutboundConfig::Shadowsocks { exit_ip, .. }
+            | OutboundConfig::Trojan { exit_ip, .. }
+            | OutboundConfig::Vless { exit_ip, .. } => exit_ip.as_deref(),
+        }
+    }
+
+    pub fn country_code(&self) -> Option<&str> {
+        match self {
+            OutboundConfig::Http { country_code, .. }
+            | OutboundConfig::Socks5 { country_code, .. }
+            | OutboundConfig::Shadowsocks { country_code, .. }
+            | OutboundConfig::Trojan { country_code, .. }
+            | OutboundConfig::Vless { country_code, .. } => country_code.as_deref(),
+        }
+    }
+
+    /// Returns persisted probed `country_code`, or falls back to name-based country inference.
+    pub fn effective_country(&self) -> Option<String> {
+        self.country_code()
+            .map(|s| s.to_ascii_uppercase())
+            .or_else(|| region::infer_country_from_name(self.name()))
+    }
+
+    pub fn set_probe_geo(&mut self, new_ip: Option<String>, new_cc: Option<String>) {
+        match self {
+            OutboundConfig::Http {
+                exit_ip,
+                country_code,
+                ..
+            }
+            | OutboundConfig::Socks5 {
+                exit_ip,
+                country_code,
+                ..
+            }
+            | OutboundConfig::Shadowsocks {
+                exit_ip,
+                country_code,
+                ..
+            }
+            | OutboundConfig::Trojan {
+                exit_ip,
+                country_code,
+                ..
+            }
+            | OutboundConfig::Vless {
+                exit_ip,
+                country_code,
+                ..
+            } => {
+                if new_ip.is_some() {
+                    *exit_ip = new_ip;
+                }
+                if new_cc.is_some() {
+                    *country_code = new_cc;
+                }
+            }
+        }
+    }
+
+    pub fn take_legacy_subscription_id(&mut self) -> Option<String> {
+        match self {
+            OutboundConfig::Http {
+                subscription_id, ..
+            }
+            | OutboundConfig::Socks5 {
+                subscription_id, ..
+            }
+            | OutboundConfig::Shadowsocks {
+                subscription_id, ..
+            }
+            | OutboundConfig::Trojan {
+                subscription_id, ..
+            }
+            | OutboundConfig::Vless {
+                subscription_id, ..
+            } => subscription_id.take(),
+        }
+    }
+
+    pub fn protocol_name(&self) -> &'static str {
+        match self {
+            OutboundConfig::Http { .. } => "http",
+            OutboundConfig::Socks5 { .. } => "socks5",
+            OutboundConfig::Shadowsocks { .. } => "shadowsocks",
+            OutboundConfig::Trojan { .. } => "trojan",
+            OutboundConfig::Vless { .. } => "vless",
+        }
+    }
+
+    pub fn server_host(&self) -> &str {
+        match self {
+            OutboundConfig::Http { server, .. }
+            | OutboundConfig::Socks5 { server, .. }
+            | OutboundConfig::Shadowsocks { server, .. }
+            | OutboundConfig::Trojan { server, .. }
+            | OutboundConfig::Vless { server, .. } => server,
+        }
+    }
+
+    pub fn server_port(&self) -> u16 {
+        match self {
+            OutboundConfig::Http { port, .. }
+            | OutboundConfig::Socks5 { port, .. }
+            | OutboundConfig::Shadowsocks { port, .. }
+            | OutboundConfig::Trojan { port, .. }
+            | OutboundConfig::Vless { port, .. } => *port,
+        }
+    }
+}
+
+fn default_sub_tolerance() -> u64 {
+    50
+}
+
+fn default_mixed_port() -> u16 {
+    7890
+}
+
+fn default_bind_address() -> String {
+    "127.0.0.1".to_string()
+}
+
+fn default_mtu() -> u16 {
+    1500
+}
+
+fn default_fake_ip_range() -> Ipv4Net {
+    "198.18.0.0/15".parse().expect("valid CIDR")
+}
+
+fn default_nameservers() -> Vec<String> {
+    vec![
+        "https://dns.alidns.com/dns-query".to_string(),
+        "223.5.5.5:53".to_string(),
+        "1.1.1.1:53".to_string(),
+    ]
+}
+
+fn default_rules() -> Vec<String> {
+    vec![
+        "IP-CIDR,127.0.0.0/8,DIRECT".to_string(),
+        "IP-CIDR,192.168.0.0/16,DIRECT".to_string(),
+        "IP-CIDR,10.0.0.0/8,DIRECT".to_string(),
+        "IP-CIDR,172.16.0.0/12,DIRECT".to_string(),
+        "DOMAIN-SUFFIX,local,DIRECT".to_string(),
+        "FINAL,DIRECT".to_string(),
+    ]
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            inbound: InboundConfig::default(),
+            mode: RoutingMode::Rule,
+            selected_global: None,
+            dns: DnsConfig::default(),
+            outbounds: Vec::new(),
+            subscriptions: Vec::new(),
+            rules: default_rules(),
+        }
+    }
+}
+
+impl AppConfig {
+    pub fn default_config_path() -> PathBuf {
+        let base = dirs::home_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(".config")
+            .join("prometheus");
+        base.join("config.yaml")
+    }
+
+    /// Transparently migrates any flat `subscription_id`-tagged outbounds from older configs
+    /// into their owning `SubscriptionConfig.nodes` private pool.
+    pub fn migrate_legacy_flat_nodes(&mut self) {
+        if self.subscriptions.is_empty() {
+            for ob in &mut self.outbounds {
+                let _ = ob.take_legacy_subscription_id();
+            }
+            return;
+        }
+        let mut standalone = Vec::with_capacity(self.outbounds.len());
+        for mut ob in self.outbounds.drain(..) {
+            if let Some(sub_id) = ob.take_legacy_subscription_id() {
+                if let Some(sub) = self.subscriptions.iter_mut().find(|s| s.id == sub_id) {
+                    if !sub.nodes.iter().any(|n| n.name() == ob.name()) {
+                        sub.nodes.push(ob);
+                    }
+                }
+            } else {
+                standalone.push(ob);
+            }
+        }
+        self.outbounds = standalone;
+    }
+
+    pub fn parse_str(content: &str, is_toml: bool) -> Result<Self> {
+        let mut cfg: AppConfig = if is_toml {
+            toml::from_str(content).context("TOML 配置解析失败")?
+        } else {
+            serde_yaml::from_str(content).context("YAML 配置解析失败")?
+        };
+        cfg.migrate_legacy_flat_nodes();
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn to_formatted_string(&self, is_toml: bool) -> Result<String> {
+        if is_toml {
+            Ok(toml::to_string_pretty(self)?)
+        } else {
+            Ok(serde_yaml::to_string(self)?)
+        }
+    }
+
+    pub fn load_from_path(path: &Path) -> Result<Self> {
+        if !path.exists() {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let default_cfg = AppConfig::default();
+            default_cfg.save_to_path(path)?;
+            return Ok(default_cfg);
+        }
+        let raw = fs::read_to_string(path)
+            .with_context(|| format!("无法读取配置文件: {}", path.display()))?;
+        let is_toml = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("toml"))
+            .unwrap_or(false);
+        Self::parse_str(&raw, is_toml)
+    }
+
+    pub fn save_to_path(&self, path: &Path) -> Result<()> {
+        self.validate()?;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let is_toml = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("toml"))
+            .unwrap_or(false);
+        let formatted = self.to_formatted_string(is_toml)?;
+        fs::write(path, formatted)
+            .with_context(|| format!("无法写入配置文件: {}", path.display()))?;
+        Ok(())
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.inbound.mixed_port == 0 {
+            bail!("inbound.mixed_port 不能为 0");
+        }
+
+        // Top-level namespace: ONLY `DIRECT`, `REJECT`, standalone `outbounds`, and `subscriptions`!
+        let mut top_names = HashSet::new();
+        top_names.insert("DIRECT".to_string());
+        top_names.insert("REJECT".to_string());
+        top_names.insert(SUB_AUTO_FASTEST.to_string()); // Reserve "AUTO" from top-level names
+
+        for ob in &self.outbounds {
+            validate_single_outbound(ob)?;
+            if is_self_inbound_loop(ob.server_host(), ob.server_port(), &self.inbound) {
+                bail!(
+                    "节点 '{}' 的地址 ({}:{}) 指向了 Prometheus 自身的混合代理监听端口，会导致无限网络回环",
+                    ob.name(),
+                    ob.server_host(),
+                    ob.server_port()
+                );
+            }
+            let name = ob.name().trim();
+            if !top_names.insert(name.to_string()) {
+                bail!("存在重复或保留的顶层节点名称: '{}'", name);
+            }
+        }
+
+        // Remove reserved token from valid top-level targets
+        top_names.remove(SUB_AUTO_FASTEST);
+
+        for sub in &self.subscriptions {
+            let sname = sub.name.trim();
+            if sname.is_empty() {
+                bail!("订阅名称不能为空");
+            }
+            if sname == SUB_AUTO_FASTEST || !top_names.insert(sname.to_string()) {
+                bail!(
+                    "订阅名称 '{}' 与已有自建节点、订阅或保留字冲突",
+                    sname
+                );
+            }
+
+            // Validate private namespace inside `sub`
+            let mut sub_node_names = HashSet::new();
+            for node in &sub.nodes {
+                validate_single_outbound(node)?;
+                if is_self_inbound_loop(node.server_host(), node.server_port(), &self.inbound) {
+                    bail!(
+                        "订阅 '{}' 内部节点 '{}' 的地址指向了 Prometheus 自身的监听端口，会导致网络回环",
+                        sname,
+                        node.name()
+                    );
+                }
+                let nname = node.name().trim();
+                if matches!(nname, "DIRECT" | "REJECT" | SUB_AUTO_FASTEST) {
+                    bail!("订阅 '{}' 内部节点使用了保留名称 '{}'", sname, nname);
+                }
+                if !sub_node_names.insert(nname.to_string()) {
+                    bail!("订阅 '{}' 内部存在重复节点名称 '{}'", sname, nname);
+                }
+            }
+
+            if let Some(ref sel) = sub.selected_node {
+                if !sub.nodes.is_empty() && !sub_node_names.contains(sel.as_str()) {
+                    bail!(
+                        "订阅 '{}' 默认指定节点 '{}' 不属于该订阅内部节点列表",
+                        sname,
+                        sel
+                    );
+                }
+            }
+
+            // Validate subscription internal rules: strictly NO `DIRECT` / `REJECT`, only `AUTO` or private nodes!
+            for ir in &sub.internal_rules {
+                let kind = ir.kind.trim();
+                let pat = ir.pattern.trim();
+                let tgt = ir.target.trim();
+                if pat.is_empty() {
+                    bail!("订阅 '{}' 内部规则匹配内容不能为空", sname);
+                }
+                if !matches!(
+                    kind,
+                    "DOMAIN"
+                        | "DOMAIN-SUFFIX"
+                        | "DOMAIN-KEYWORD"
+                        | "IP-CIDR"
+                        | "IP-CIDR6"
+                        | "PROCESS-NAME"
+                        | "PROCESS-PATH"
+                ) {
+                    bail!("订阅 '{}' 内部规则类型不支持: '{}'", sname, kind);
+                }
+                if matches!(kind, "IP-CIDR" | "IP-CIDR6") && pat.parse::<ipnet::IpNet>().is_err() {
+                    bail!("订阅 '{}' 内部规则 IP-CIDR 无效: '{}'", sname, pat);
+                }
+                if tgt.eq_ignore_ascii_case("DIRECT") || tgt.eq_ignore_ascii_case("REJECT") {
+                    bail!(
+                        "订阅 '{}' 内部规则不允许指向 '{}'（仅允许指向本订阅内部节点或 AUTO 自动最快）",
+                        sname,
+                        tgt
+                    );
+                }
+                if tgt != SUB_AUTO_FASTEST
+                    && parse_region_target(tgt).is_none()
+                    && !ir.target_offline
+                    && !sub_node_names.contains(tgt)
+                {
+                    bail!(
+                        "订阅 '{}' 内部规则引用了不存在的内部节点 '{}'",
+                        sname,
+                        tgt
+                    );
+                }
+            }
+        }
+
+        // Validate top-level rules: CANNOT reference any subscription's private child nodes!
+        for rule in &self.rules {
+            let trimmed = rule.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let parts: Vec<&str> = trimmed.split(',').map(|s| s.trim()).collect();
+            match parts.as_slice() {
+                ["FINAL" | "MATCH", target, ..] => {
+                    if !top_names.contains(*target) {
+                        bail!(
+                            "主路由规则 '{}' 引用了不存在或非顶层的出站目标 '{}'（主路由只能指向自建节点或订阅整体）",
+                            trimmed,
+                            target
+                        );
+                    }
+                }
+                [kind, pat, target, ..] => {
+                    if pat.is_empty() {
+                        bail!("主路由规则 '{}' 的匹配模式不能为空", trimmed);
+                    }
+                    if !matches!(
+                        *kind,
+                        "DOMAIN"
+                            | "DOMAIN-SUFFIX"
+                            | "DOMAIN-KEYWORD"
+                            | "IP-CIDR"
+                            | "IP-CIDR6"
+                            | "PROCESS-NAME"
+                            | "PROCESS-PATH"
+                    ) {
+                        bail!("不支持的主路由规则类型 '{}' (规则: '{}')", kind, trimmed);
+                    }
+                    if !top_names.contains(*target) {
+                        bail!(
+                            "主路由规则 '{}' 引用了不存在或非顶层的出站目标 '{}'（主路由只能指向自建节点或订阅整体）",
+                            trimmed,
+                            target
+                        );
+                    }
+                }
+                _ => bail!("主路由规则格式无效: '{}'", trimmed),
+            }
+        }
+
+        Ok(())
+    }
+}
+
+fn is_loopback_bind(addr: &str) -> bool {
+    let clean = addr
+        .trim()
+        .trim_matches(|c| c == '[' || c == ']')
+        .trim_end_matches('.');
+    if clean.is_empty()
+        || clean.eq_ignore_ascii_case("localhost")
+        || clean.eq_ignore_ascii_case("ip6-localhost")
+    {
+        return true;
+    }
+    if let Ok(ip) = clean.parse::<IpAddr>() {
+        return ip.is_loopback();
+    }
+    false
+}
+
+fn is_self_inbound_loop(server_host: &str, server_port: u16, inbound: &InboundConfig) -> bool {
+    if server_port != inbound.mixed_port {
+        return false;
+    }
+    let clean = server_host
+        .trim()
+        .trim_matches(|c| c == '[' || c == ']')
+        .trim_end_matches('.');
+    let eff_bind = inbound.effective_bind_address();
+    if clean.eq_ignore_ascii_case("localhost")
+        || clean.eq_ignore_ascii_case("ip6-localhost")
+        || clean.eq_ignore_ascii_case(inbound.bind_address.trim())
+        || clean.eq_ignore_ascii_case(eff_bind.trim())
+    {
+        return true;
+    }
+    if let Ok(ip) = clean.parse::<IpAddr>() {
+        return ip.is_loopback() || ip.is_unspecified();
+    }
+    false
+}
+
+fn validate_single_outbound(ob: &OutboundConfig) -> Result<()> {
+    let name = ob.name().trim();
+    if name.is_empty() {
+        bail!("节点名称不能为空");
+    }
+    if ob.server_host().trim().is_empty() || ob.server_port() == 0 {
+        bail!("节点 '{}' 的服务器地址或端口无效", name);
+    }
+    if let OutboundConfig::Vless {
+        transport: VlessTransport::Reality,
+        reality_public_key,
+        sni,
+        ..
+    } = ob
+    {
+        if reality_public_key.as_deref().unwrap_or("").trim().is_empty() {
+            bail!("VLESS REALITY 节点 '{}' 缺少 reality_public_key (pbk)", name);
+        }
+        if sni.as_deref().unwrap_or("").trim().is_empty() {
+            bail!("VLESS REALITY 节点 '{}' 缺少 sni (serverName)", name);
+        }
+    }
+    Ok(())
+}
+
+/// Spawns a background file watcher on `config_path` that emits newly validated `AppConfig`
+/// whenever the file is modified on disk.
+pub fn spawn_config_watcher(path: PathBuf) -> Result<(RecommendedWatcher, mpsc::Receiver<AppConfig>)> {
+    let (raw_tx, mut raw_rx) = mpsc::unbounded_channel::<()>();
+    let watch_target = path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let target_file_name = path.file_name().map(|s| s.to_os_string());
+
+    let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
+        if let Ok(event) = res {
+            if event.kind.is_modify() || event.kind.is_create() {
+                if let Some(ref expected_name) = target_file_name {
+                    let hit = event
+                        .paths
+                        .iter()
+                        .any(|p| p.file_name() == Some(expected_name.as_os_str()));
+                    if !hit {
+                        return;
+                    }
+                }
+                let _ = raw_tx.send(());
+            }
+        }
+    })?;
+
+    if watch_target.exists() {
+        watcher.watch(&watch_target, RecursiveMode::NonRecursive)?;
+    }
+
+    let (cfg_tx, cfg_rx) = mpsc::channel(8);
+    tokio::spawn(async move {
+        while raw_rx.recv().await.is_some() {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            while raw_rx.try_recv().is_ok() {}
+            match AppConfig::load_from_path(&path) {
+                Ok(cfg) => {
+                    info!("检测到配置文件变更并校验通过: {}", path.display());
+                    if cfg_tx.send(cfg).await.is_err() {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    warn!("配置文件热重载校验失败，保持原配置运行: {:#}", err);
+                }
+            }
+        }
+    });
+
+    Ok((watcher, cfg_rx))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_two_level_encapsulation_validation() {
+        let mut cfg = AppConfig::default();
+        cfg.outbounds.push(OutboundConfig::Vless {
+            name: "Self-Reality".to_string(),
+            server: "1.2.3.4".to_string(),
+            port: 443,
+            uuid: Uuid::parse_str("b85798ef-e9dc-46a4-9a87-8da4499d36d0").unwrap(),
+            transport: VlessTransport::Reality,
+            flow: Some("xtls-rprx-vision".to_string()),
+            sni: Some("www.apple.com".to_string()),
+            reality_public_key: Some("m6R2vD9G2sL5xK8pQ1wZ3nB7vC4mN9jH2gF5dS8aP0k".to_string()),
+            reality_short_id: Some("a1b2c3d4".to_string()),
+            fingerprint: Some("chrome".to_string()),
+            ws_path: None,
+            ws_host: None,
+            skip_cert_verify: false,
+            exit_ip: Some("1.2.3.4".to_string()),
+            country_code: Some("HK".to_string()),
+            subscription_id: None,
+        });
+        cfg.subscriptions.push(SubscriptionConfig {
+            id: "sub-1".to_string(),
+            name: "FlyintPro".to_string(),
+            url: "https://example.com/sub".to_string(),
+            updated_at_ms: 0,
+            update_interval_hours: None,
+            user_info: None,
+            nameserver_policy: HashMap::new(),
+            nodes: vec![OutboundConfig::Trojan {
+                name: "USA 025".to_string(),
+                server: "us.example.com".to_string(),
+                port: 443,
+                password: "pw".to_string(),
+                sni: None,
+                skip_cert_verify: false,
+                ws_path: None,
+                ws_host: None,
+                exit_ip: None,
+                country_code: Some("US".to_string()),
+                subscription_id: None,
+            }],
+            internal_rules: vec![SubInternalRule {
+                id: "ir-1".to_string(),
+                kind: "DOMAIN-SUFFIX".to_string(),
+                pattern: "claude.ai".to_string(),
+                target: "USA 025".to_string(),
+                target_country: Some("US".to_string()),
+                failover: RuleFailoverPolicy::Reject,
+                target_offline: false,
+            }],
+            default_mode: SubDefaultMode::AutoFastest,
+            selected_node: None,
+            tolerance_ms: 50,
+        });
+
+        // Valid: top-level rule targets `FlyintPro` (the subscription entity) and `Self-Reality`
+        cfg.rules.insert(0, "DOMAIN-SUFFIX,google.com,FlyintPro".to_string());
+        cfg.rules.insert(0, "DOMAIN-SUFFIX,ipinfo.io,Self-Reality".to_string());
+        assert!(cfg.validate().is_ok());
+
+        // Invalid: top-level rule tries to target `USA 025` (encapsulated inside `FlyintPro`)!
+        let mut bad_top = cfg.clone();
+        bad_top.rules.insert(0, "DOMAIN-SUFFIX,openai.com,USA 025".to_string());
+        assert!(bad_top.validate().is_err());
+
+        // Invalid: subscription internal rule tries to target `DIRECT`!
+        let mut bad_sub = cfg.clone();
+        bad_sub.subscriptions[0].internal_rules[0].target = "DIRECT".to_string();
+        assert!(bad_sub.validate().is_err());
+    }
+
+    #[test]
+    fn test_allow_lan_effective_bind_address() {
+        let mut inbound = InboundConfig::default();
+        assert!(!inbound.lan_enabled());
+        assert_eq!(inbound.effective_bind_address(), "127.0.0.1");
+
+        // Enabling `allow_lan` overrides loopback bind_address to 0.0.0.0
+        inbound.allow_lan = true;
+        assert!(inbound.lan_enabled());
+        assert_eq!(inbound.effective_bind_address(), "0.0.0.0");
+
+        // Preserves explicit custom non-loopback bind (e.g. IPv6 wildcard `::`)
+        inbound.bind_address = "::".to_string();
+        assert_eq!(inbound.effective_bind_address(), "::");
+
+        // Legacy YAML with `bind_address: 0.0.0.0` (without `allow_lan` flag) still counts as LAN enabled
+        let legacy = InboundConfig {
+            allow_lan: false,
+            bind_address: "0.0.0.0".to_string(),
+            ..InboundConfig::default()
+        };
+        assert!(legacy.lan_enabled());
+        assert_eq!(legacy.effective_bind_address(), "0.0.0.0");
+    }
+}

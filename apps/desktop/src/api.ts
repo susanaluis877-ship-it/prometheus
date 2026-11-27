@@ -1,0 +1,197 @@
+import { invoke } from "@tauri-apps/api/core";
+import type {
+  AppConfig,
+  EngineStatus,
+  NodeProbeResult,
+  OutboundConfig,
+  RouterEvent,
+  RoutingMode,
+  SubDefaultMode,
+  SubInternalRule,
+  SubscriptionSyncSummary,
+} from "./types";
+
+export const DAEMON_HTTP = "http://127.0.0.1:19090";
+export const DAEMON_WS = "ws://127.0.0.1:19090/ws/events";
+
+export class ApiClientError extends Error {
+  code: string;
+  constructor(message: string, code = "UNKNOWN") {
+    super(message);
+    this.code = code;
+  }
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(`${DAEMON_HTTP}${path}`, {
+    headers: {
+      "Content-Type": "application/json",
+    },
+    ...init,
+  });
+  if (!res.ok) {
+    let payload = { error: `HTTP ${res.status}`, code: "HTTP_ERROR" };
+    try {
+      payload = await res.json();
+    } catch {
+      // ignore
+    }
+    throw new ApiClientError(payload.error || `请求失败 (${res.status})`, payload.code);
+  }
+  return res.json() as Promise<T>;
+}
+
+export const api = {
+  async ensureDaemon(): Promise<void> {
+    try {
+      await invoke("ensure_daemon_running");
+    } catch {
+      // Browser preview fallback
+    }
+  },
+
+  async elevateDaemonForTun(): Promise<void> {
+    await invoke("elevate_daemon_for_tun");
+  },
+
+  getStatus: () => request<EngineStatus>("/api/status"),
+  getConfig: () => request<AppConfig>("/api/config"),
+  saveConfig: (cfg: AppConfig) =>
+    request<AppConfig>("/api/config", {
+      method: "PUT",
+      body: JSON.stringify(cfg),
+    }),
+
+  getRawConfig: () => request<{ content: string }>("/api/config/raw"),
+  saveRawConfig: (content: string) =>
+    request<AppConfig>("/api/config/raw", {
+      method: "PUT",
+      body: JSON.stringify({ content }),
+    }),
+
+  setMode: (mode: RoutingMode, selected_global: string | null) =>
+    request<EngineStatus>("/api/mode", {
+      method: "POST",
+      body: JSON.stringify({ mode, selected_global }),
+    }),
+
+  setAllowLan: (enabled: boolean) =>
+    request<EngineStatus>("/api/allow-lan", {
+      method: "POST",
+      body: JSON.stringify({ enabled }),
+    }),
+
+  setSystemProxy: (enabled: boolean) =>
+    request<EngineStatus>("/api/system-proxy", {
+      method: "POST",
+      body: JSON.stringify({ enabled }),
+    }),
+
+  setTun: (enabled: boolean) =>
+    request<EngineStatus>("/api/tun", {
+      method: "POST",
+      body: JSON.stringify({ enabled }),
+    }),
+
+  importUri: (uri: string) =>
+    request<OutboundConfig>("/api/outbounds/import-uri", {
+      method: "POST",
+      body: JSON.stringify({ uri }),
+    }),
+
+  pingOutbound: (name: string) =>
+    request<{
+      name: string;
+      resolved_node: string;
+      latency_ms: number;
+      real_latency_ms?: number;
+      exit_ip?: string | null;
+      country_code?: string | null;
+    }>("/api/outbounds/ping", {
+      method: "POST",
+      body: JSON.stringify({ name }),
+    }),
+
+  // Subscription Sub-Router APIs
+  importSubscription: (url: string, name?: string) =>
+    request<SubscriptionSyncSummary>("/api/subscriptions/import", {
+      method: "POST",
+      body: JSON.stringify({ url, name: name?.trim() || null }),
+    }),
+
+  refreshSubscription: (id: string) =>
+    request<SubscriptionSyncSummary>("/api/subscriptions/refresh", {
+      method: "POST",
+      body: JSON.stringify({ id }),
+    }),
+
+  deleteSubscription: (id: string) =>
+    request<AppConfig>("/api/subscriptions/delete", {
+      method: "POST",
+      body: JSON.stringify({ id }),
+    }),
+
+  probeSubscription: (id: string, node_name?: string) =>
+    request<{
+      id: string;
+      winner?: string | null;
+      results: Record<string, NodeProbeResult | null>;
+      config: AppConfig;
+    }>("/api/subscriptions/probe", {
+      method: "POST",
+      body: JSON.stringify({ id, node_name: node_name || null }),
+    }),
+
+  setSubscriptionDefaultExit: (
+    id: string,
+    default_mode: SubDefaultMode,
+    selected_node?: string | null
+  ) =>
+    request<AppConfig>("/api/subscriptions/default-exit", {
+      method: "POST",
+      body: JSON.stringify({ id, default_mode, selected_node: selected_node || null }),
+    }),
+
+  saveSubscriptionRules: (id: string, internal_rules: SubInternalRule[]) =>
+    request<AppConfig>("/api/subscriptions/rules", {
+      method: "POST",
+      body: JSON.stringify({ id, internal_rules }),
+    }),
+
+  // Event Center APIs
+  getEvents: () => request<RouterEvent[]>("/api/events"),
+
+  resolveEventRebind: (event_id: string, new_target: string) =>
+    request<{ config: AppConfig; events: RouterEvent[] }>("/api/events/resolve-rebind", {
+      method: "POST",
+      body: JSON.stringify({ event_id, new_target }),
+    }),
+
+  resolveEventSameRegion: (event_id: string) =>
+    request<{
+      config: AppConfig;
+      events: RouterEvent[];
+      chosen_backup?: string | null;
+    }>("/api/events/resolve-same-region", {
+      method: "POST",
+      body: JSON.stringify({ event_id }),
+    }),
+
+  dismissEvent: (event_id: string) =>
+    request<RouterEvent[]>("/api/events/dismiss", {
+      method: "POST",
+      body: JSON.stringify({ event_id }),
+    }),
+
+  clearResolvedEvents: () =>
+    request<RouterEvent[]>("/api/events/clear-resolved", {
+      method: "POST",
+      body: "{}",
+    }),
+
+  testRule: (target: string, process_name?: string) =>
+    request<{ target: string; matched_rule: string }>("/api/rules/test", {
+      method: "POST",
+      body: JSON.stringify({ target, process_name: process_name || null }),
+    }),
+};

@@ -1,0 +1,82 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/core-config",
+    "crates/core-dns",
+    "crates/core-router",
+    "crates/core-outbound",
+    "crates/core-inbound",
+    "crates/core-engine",
+    "crates/core-daemon",
+    "apps/desktop/src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["Prometheus Contributors"]
+
+[workspace.dependencies]
+tokio = { version = "1.40", features = ["full"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+serde_yaml = "0.9"
+toml = "0.8"
+anyhow = "1.0"
+thiserror = "1.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+arc-swap = "1.7"
+bytes = "1.7"
+futures = "0.3"
+async-trait = "0.1"
+parking_lot = "0.12"
+lru = "0.12"
+uuid = { version = "1.10", features = ["v4", "serde"] }
+url = "2.5"
+percent-encoding = "2.3"
+base64 = "0.22"
+hex = "0.4"
+rand = "0.8"
+ipnet = { version = "2.10", features = ["serde"] }
+notify = "6.1"
+dirs = "5.0"
+socket2 = { version = "0.5", features = ["all"] }
+libc = "0.2"
+
+# Crypto & TLS & REALITY
+aws-lc-rs = "1.19"
+x25519-dalek = { version = "2.0", features = ["static_secrets", "reusable_secrets"] }
+ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+aes-gcm = "0.10"
+chacha20poly1305 = "0.10"
+hkdf = "0.12"
+hmac = "0.12"
+sha2 = "0.10"
+subtle = "2.6"
+
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "0.26"
+rustls-pki-types = "1.8"
+tokio-tungstenite = "0.24"
+http = "1.1"
+
+# Proxy & Network Stack
+shadowsocks = { version = "1.21", default-features = false, features = ["aead-cipher"] }
+hickory-proto = "0.24"
+tun-rs = { version = "2", features = ["async"] }
+netstack-smoltcp = "0.2"
+
+# Control Plane
+axum = { version = "0.7", features = ["ws", "macros"] }
+tower-http = { version = "0.6", features = ["cors"] }
+
+# Internal Crates
+core-config = { path = "crates/core-config" }
+core-dns = { path = "crates/core-dns" }
+core-router = { path = "crates/core-router" }
+core-outbound = { path = "crates/core-outbound" }
+core-inbound = { path = "crates/core-inbound" }
+core-engine = { path = "crates/core-engine" }

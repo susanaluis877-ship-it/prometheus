@@ -1,0 +1,622 @@
+use anyhow::Result;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use core_config::uri::parse_proxy_uri;
+use core_config::{
+    AppConfig, OutboundConfig, RoutingMode, SubDefaultMode, SubInternalRule, SUB_AUTO_FASTEST,
+};
+use core_engine::{
+    ConnectionRecord, Engine, EngineStatus, NodeProbeResult, RouterEvent, SubscriptionSyncSummary,
+    TelemetryEvent,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::sync::Notify;
+use tower_http::cors::{Any, CorsLayer};
+use tracing::{error, info};
+
+#[derive(Clone)]
+struct DaemonState {
+    engine: Arc<Engine>,
+    shutdown_notify: Arc<Notify>,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "info,core_engine=info,core_inbound=info".into()),
+        )
+        .init();
+
+    let args: Vec<String> = std::env::args().collect();
+    let mut api_port: u16 = 19090;
+    let mut config_path = AppConfig::default_config_path();
+    let mut enable_tun = false;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--port" if i + 1 < args.len() => {
+                api_port = args[i + 1].parse().unwrap_or(19090);
+                i += 2;
+            }
+            "--config" if i + 1 < args.len() => {
+                config_path = PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
+            "--enable-tun" => {
+                enable_tun = true;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+
+    let engine = Engine::start_from_path(config_path.clone(), true).await?;
+    if enable_tun {
+        if let Err(e) = engine.set_tun_enabled(true).await {
+            error!("--enable-tun 启动失败: {:#}", e);
+        }
+    }
+
+    let shutdown_notify = Arc::new(Notify::new());
+    let state = DaemonState {
+        engine: engine.clone(),
+        shutdown_notify: shutdown_notify.clone(),
+    };
+
+    let cors = CorsLayer::new()
+        .allow_origin(Any)
+        .allow_methods(Any)
+        .allow_headers(Any);
+
+    let app = Router::new()
+        .route("/api/status", get(get_status))
+        .route("/api/connections", get(get_connections))
+        .route("/api/config", get(get_config).put(put_config))
+        .route("/api/config/raw", get(get_raw_config).put(put_raw_config))
+        .route("/api/mode", post(post_mode))
+        .route("/api/allow-lan", post(post_allow_lan))
+        .route("/api/system-proxy", post(post_system_proxy))
+        .route("/api/tun", post(post_tun))
+        .route("/api/outbounds/import-uri", post(post_import_uri))
+        .route("/api/outbounds/ping", post(post_ping_outbound))
+        // Subscription Sub-Router APIs
+        .route("/api/subscriptions/import", post(post_import_subscription))
+        .route("/api/subscriptions/refresh", post(post_refresh_subscription))
+        .route("/api/subscriptions/delete", post(post_delete_subscription))
+        .route("/api/subscriptions/probe", post(post_probe_subscription))
+        .route(
+            "/api/subscriptions/default-exit",
+            post(post_sub_default_exit),
+        )
+        .route("/api/subscriptions/rules", post(post_sub_internal_rules))
+        // Event Center APIs
+        .route("/api/events", get(get_events))
+        .route("/api/events/resolve-rebind", post(post_event_rebind))
+        .route(
+            "/api/events/resolve-same-region",
+            post(post_event_same_region),
+        )
+        .route("/api/events/dismiss", post(post_event_dismiss))
+        .route("/api/events/clear-resolved", post(post_events_clear))
+        .route("/api/rules/test", post(post_test_rule))
+        .route("/api/shutdown", post(post_shutdown))
+        .route("/ws/events", get(ws_events))
+        .layer(cors)
+        .with_state(state);
+
+    let bind_addr = SocketAddr::from(([127, 0, 0, 1], api_port));
+    let listener = tokio::net::TcpListener::bind(bind_addr).await?;
+    info!(
+        "prometheus-daemon 控制面已就绪: http://{} (配置文件: {})",
+        bind_addr,
+        config_path.display()
+    );
+
+    let sig_notify = shutdown_notify.clone();
+    tokio::spawn(async move {
+        let ctrl_c = tokio::signal::ctrl_c();
+        #[cfg(unix)]
+        {
+            let mut sigterm =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                    .expect("register SIGTERM");
+            tokio::select! {
+                _ = ctrl_c => {},
+                _ = sigterm.recv() => {},
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = ctrl_c.await;
+        }
+        sig_notify.notify_waiters();
+    });
+
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            shutdown_notify.notified().await;
+        })
+        .await?;
+
+    engine.shutdown().await;
+    info!("prometheus-daemon 已安全退出");
+    Ok(())
+}
+
+struct ApiError {
+    status: StatusCode,
+    code: &'static str,
+    message: String,
+}
+
+impl ApiError {
+    fn bad_request(err: impl std::fmt::Display) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            code: "BAD_REQUEST",
+            message: err.to_string(),
+        }
+    }
+
+    fn from_anyhow(err: anyhow::Error) -> Self {
+        let msg = format!("{:#}", err);
+        if msg.contains("REQUIRES_ROOT") {
+            Self {
+                status: StatusCode::FORBIDDEN,
+                code: "REQUIRES_ROOT",
+                message: msg,
+            }
+        } else {
+            Self {
+                status: StatusCode::BAD_REQUEST,
+                code: "ENGINE_ERROR",
+                message: msg,
+            }
+        }
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (
+            self.status,
+            Json(json!({
+                "error": self.message,
+                "code": self.code,
+            })),
+        )
+            .into_response()
+    }
+}
+
+async fn get_status(State(st): State<DaemonState>) -> Json<EngineStatus> {
+    Json(st.engine.status().await)
+}
+
+async fn get_connections(State(st): State<DaemonState>) -> Json<Vec<ConnectionRecord>> {
+    Json(st.engine.recent_connections())
+}
+
+async fn get_events(State(st): State<DaemonState>) -> Json<Vec<RouterEvent>> {
+    Json(st.engine.list_events())
+}
+
+async fn get_config(State(st): State<DaemonState>) -> Json<AppConfig> {
+    Json(st.engine.get_config())
+}
+
+async fn put_config(
+    State(st): State<DaemonState>,
+    Json(new_cfg): Json<AppConfig>,
+) -> std::result::Result<Json<AppConfig>, ApiError> {
+    st.engine
+        .update_config(new_cfg.clone())
+        .await
+        .map_err(ApiError::from_anyhow)?;
+    Ok(Json(new_cfg))
+}
+
+#[derive(Serialize, Deserialize)]
+struct RawConfigDto {
+    content: String,
+}
+
+async fn get_raw_config(
+    State(st): State<DaemonState>,
+) -> std::result::Result<Json<RawConfigDto>, ApiError> {
+    let content = st
+        .engine
+        .get_raw_config_text()
+        .map_err(ApiError::from_anyhow)?;
+    Ok(Json(RawConfigDto { content }))
+}
+
+async fn put_raw_config(
+    State(st): State<DaemonState>,
+    Json(dto): Json<RawConfigDto>,
+) -> std::result::Result<Json<AppConfig>, ApiError> {
+    let parsed = st
+        .engine
+        .update_raw_config_text(&dto.content)
+        .await
+        .map_err(ApiError::from_anyhow)?;
+    Ok(Json(parsed))
+}
+
+#[derive(Deserialize)]
+struct ModeReq {
+    mode: RoutingMode,
+    selected_global: Option<String>,
+}
+
+async fn post_mode(
+    State(st): State<DaemonState>,
+    Json(req): Json<ModeReq>,
+) -> std::result::Result<Json<EngineStatus>, ApiError> {
+    st.engine
+        .set_routing_mode(req.mode, req.selected_global)
+        .await
+        .map_err(ApiError::from_anyhow)?;
+    Ok(Json(st.engine.status().await))
+}
+
+#[derive(Deserialize)]
+struct ToggleReq {
+    enabled: bool,
+}
+
+async fn post_allow_lan(
+    State(st): State<DaemonState>,
+    Json(req): Json<ToggleReq>,
+) -> std::result::Result<Json<EngineStatus>, ApiError> {
+    st.engine
+        .set_allow_lan(req.enabled)
+        .await
+        .map_err(ApiError::from_anyhow)?;
+    Ok(Json(st.engine.status().await))
+}
+
+async fn post_system_proxy(
+    State(st): State<DaemonState>,
+    Json(req): Json<ToggleReq>,
+) -> std::result::Result<Json<EngineStatus>, ApiError> {
+    st.engine
+        .set_system_proxy(req.enabled)
+        .await
+        .map_err(ApiError::from_anyhow)?;
+    Ok(Json(st.engine.status().await))
+}
+
+async fn post_tun(
+    State(st): State<DaemonState>,
+    Json(req): Json<ToggleReq>,
+) -> std::result::Result<Json<EngineStatus>, ApiError> {
+    st.engine
+        .set_tun_enabled(req.enabled)
+        .await
+        .map_err(ApiError::from_anyhow)?;
+    Ok(Json(st.engine.status().await))
+}
+
+#[derive(Deserialize)]
+struct ImportUriReq {
+    uri: String,
+}
+
+async fn post_import_uri(
+    State(st): State<DaemonState>,
+    Json(req): Json<ImportUriReq>,
+) -> std::result::Result<Json<OutboundConfig>, ApiError> {
+    let mut outbound = parse_proxy_uri(&req.uri).map_err(ApiError::bad_request)?;
+    let mut cfg = st.engine.get_config();
+
+    let base_name = outbound.name().to_string();
+    let mut unique_name = base_name.clone();
+    let mut suffix = 2usize;
+    while unique_name == SUB_AUTO_FASTEST
+        || cfg.outbounds.iter().any(|o| o.name() == unique_name)
+        || cfg.subscriptions.iter().any(|s| s.name == unique_name)
+    {
+        unique_name = format!("{}-{}", base_name, suffix);
+        suffix += 1;
+    }
+    if unique_name != base_name {
+        outbound.set_name(unique_name);
+    }
+
+    cfg.outbounds.push(outbound.clone());
+    st.engine
+        .update_config(cfg)
+        .await
+        .map_err(ApiError::from_anyhow)?;
+    Ok(Json(outbound))
+}
+
+#[derive(Deserialize)]
+struct PingReq {
+    name: String,
+}
+
+#[derive(Serialize)]
+struct PingResp {
+    name: String,
+    resolved_node: String,
+    latency_ms: u64,
+    real_latency_ms: u64,
+    exit_ip: Option<String>,
+    country_code: Option<String>,
+}
+
+async fn post_ping_outbound(
+    State(st): State<DaemonState>,
+    Json(req): Json<PingReq>,
+) -> std::result::Result<Json<PingResp>, ApiError> {
+    let (resolved_node, probe) = st
+        .engine
+        .ping_outbound(&req.name)
+        .await
+        .map_err(ApiError::from_anyhow)?;
+    Ok(Json(PingResp {
+        name: req.name,
+        resolved_node,
+        latency_ms: probe.latency_ms,
+        real_latency_ms: probe.real_latency_ms,
+        exit_ip: probe.exit_ip,
+        country_code: probe.country_code,
+    }))
+}
+
+#[derive(Deserialize)]
+struct ImportSubReq {
+    url: String,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+async fn post_import_subscription(
+    State(st): State<DaemonState>,
+    Json(req): Json<ImportSubReq>,
+) -> std::result::Result<Json<SubscriptionSyncSummary>, ApiError> {
+    let summary = st
+        .engine
+        .import_subscription(&req.url, req.name)
+        .await
+        .map_err(ApiError::from_anyhow)?;
+    Ok(Json(summary))
+}
+
+#[derive(Deserialize)]
+struct SubIdReq {
+    id: String,
+}
+
+async fn post_refresh_subscription(
+    State(st): State<DaemonState>,
+    Json(req): Json<SubIdReq>,
+) -> std::result::Result<Json<SubscriptionSyncSummary>, ApiError> {
+    let summary = st
+        .engine
+        .refresh_subscription(&req.id)
+        .await
+        .map_err(ApiError::from_anyhow)?;
+    Ok(Json(summary))
+}
+
+async fn post_delete_subscription(
+    State(st): State<DaemonState>,
+    Json(req): Json<SubIdReq>,
+) -> std::result::Result<Json<AppConfig>, ApiError> {
+    let cfg = st
+        .engine
+        .delete_subscription(&req.id)
+        .await
+        .map_err(ApiError::from_anyhow)?;
+    Ok(Json(cfg))
+}
+
+#[derive(Deserialize)]
+struct ProbeSubReq {
+    id: String,
+    #[serde(default)]
+    node_name: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ProbeSubResp {
+    id: String,
+    winner: Option<String>,
+    results: HashMap<String, Option<NodeProbeResult>>,
+    config: AppConfig,
+}
+
+async fn post_probe_subscription(
+    State(st): State<DaemonState>,
+    Json(req): Json<ProbeSubReq>,
+) -> std::result::Result<Json<ProbeSubResp>, ApiError> {
+    if let Some(node) = req.node_name {
+        let single = st
+            .engine
+            .probe_single_sub_node(&req.id, &node)
+            .await
+            .map_err(ApiError::from_anyhow)?;
+        let mut results = HashMap::new();
+        results.insert(node, Some(single));
+        Ok(Json(ProbeSubResp {
+            id: req.id,
+            winner: None,
+            results,
+            config: st.engine.get_config(),
+        }))
+    } else {
+        let (winner, results) = st
+            .engine
+            .probe_subscription_nodes(&req.id)
+            .await
+            .map_err(ApiError::from_anyhow)?;
+        Ok(Json(ProbeSubResp {
+            id: req.id,
+            winner,
+            results,
+            config: st.engine.get_config(),
+        }))
+    }
+}
+
+#[derive(Deserialize)]
+struct SubDefaultExitReq {
+    id: String,
+    default_mode: SubDefaultMode,
+    #[serde(default)]
+    selected_node: Option<String>,
+}
+
+async fn post_sub_default_exit(
+    State(st): State<DaemonState>,
+    Json(req): Json<SubDefaultExitReq>,
+) -> std::result::Result<Json<AppConfig>, ApiError> {
+    let cfg = st
+        .engine
+        .set_subscription_default_exit(&req.id, req.default_mode, req.selected_node)
+        .await
+        .map_err(ApiError::from_anyhow)?;
+    Ok(Json(cfg))
+}
+
+#[derive(Deserialize)]
+struct SubRulesReq {
+    id: String,
+    internal_rules: Vec<SubInternalRule>,
+}
+
+async fn post_sub_internal_rules(
+    State(st): State<DaemonState>,
+    Json(req): Json<SubRulesReq>,
+) -> std::result::Result<Json<AppConfig>, ApiError> {
+    let cfg = st
+        .engine
+        .update_subscription_internal_rules(&req.id, req.internal_rules)
+        .await
+        .map_err(ApiError::from_anyhow)?;
+    Ok(Json(cfg))
+}
+
+#[derive(Deserialize)]
+struct ResolveRebindReq {
+    event_id: String,
+    new_target: String,
+}
+
+#[derive(Serialize)]
+struct EventActionResp {
+    config: AppConfig,
+    events: Vec<RouterEvent>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    chosen_backup: Option<String>,
+}
+
+async fn post_event_rebind(
+    State(st): State<DaemonState>,
+    Json(req): Json<ResolveRebindReq>,
+) -> std::result::Result<Json<EventActionResp>, ApiError> {
+    let (config, events) = st
+        .engine
+        .resolve_event_rebind_node(&req.event_id, &req.new_target)
+        .await
+        .map_err(ApiError::from_anyhow)?;
+    Ok(Json(EventActionResp {
+        config,
+        events,
+        chosen_backup: None,
+    }))
+}
+
+#[derive(Deserialize)]
+struct EventIdReq {
+    event_id: String,
+}
+
+async fn post_event_same_region(
+    State(st): State<DaemonState>,
+    Json(req): Json<EventIdReq>,
+) -> std::result::Result<Json<EventActionResp>, ApiError> {
+    let (config, events, chosen_backup) = st
+        .engine
+        .resolve_event_enable_same_region(&req.event_id)
+        .await
+        .map_err(ApiError::from_anyhow)?;
+    Ok(Json(EventActionResp {
+        config,
+        events,
+        chosen_backup,
+    }))
+}
+
+async fn post_event_dismiss(
+    State(st): State<DaemonState>,
+    Json(req): Json<EventIdReq>,
+) -> Json<Vec<RouterEvent>> {
+    Json(st.engine.dismiss_event(&req.event_id))
+}
+
+async fn post_events_clear(State(st): State<DaemonState>) -> Json<Vec<RouterEvent>> {
+    Json(st.engine.clear_resolved_events())
+}
+
+#[derive(Deserialize)]
+struct RuleTestReq {
+    target: String,
+    process_name: Option<String>,
+}
+
+async fn post_test_rule(
+    State(st): State<DaemonState>,
+    Json(req): Json<RuleTestReq>,
+) -> Json<core_engine::RouteDecision> {
+    Json(st.engine.test_rule(&req.target, req.process_name))
+}
+
+async fn post_shutdown(State(st): State<DaemonState>) -> Json<serde_json::Value> {
+    st.shutdown_notify.notify_waiters();
+    Json(json!({ "ok": true }))
+}
+
+async fn ws_events(
+    ws: WebSocketUpgrade,
+    State(st): State<DaemonState>,
+) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_ws(socket, st))
+}
+
+async fn handle_ws(mut socket: WebSocket, st: DaemonState) {
+    let mut rx = st.engine.subscribe_events();
+    let initial = TelemetryEvent {
+        status: st.engine.status().await,
+        recent_connections: st.engine.recent_connections(),
+        events: st.engine.list_events(),
+    };
+    if let Ok(txt) = serde_json::to_string(&initial) {
+        if socket.send(Message::Text(txt)).await.is_err() {
+            return;
+        }
+    }
+
+    while let Ok(evt) = rx.recv().await {
+        if let Ok(txt) = serde_json::to_string(&evt) {
+            if socket.send(Message::Text(txt)).await.is_err() {
+                break;
+            }
+        }
+    }
+}
