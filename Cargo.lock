@@ -766,7 +766,7 @@ dependencies = [
 
 [[package]]
 name = "core-config"
-version = "0.1.0-beta.8"
+version = "0.1.0-beta.9"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -790,16 +790,22 @@ dependencies = [
 
 [[package]]
 name = "core-daemon"
-version = "0.1.0-beta.8"
+version = "0.1.0-beta.9"
 dependencies = [
  "anyhow",
  "axum",
  "core-config",
  "core-engine",
  "futures",
+ "hyper",
+ "hyper-util",
+ "libc",
+ "parking_lot",
  "serde",
  "serde_json",
+ "socket2 0.5.10",
  "tokio",
+ "tower",
  "tower-http",
  "tracing",
  "tracing-subscriber",
@@ -807,7 +813,7 @@ dependencies = [
 
 [[package]]
 name = "core-dns"
-version = "0.1.0-beta.8"
+version = "0.1.0-beta.9"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -826,7 +832,7 @@ dependencies = [
 
 [[package]]
 name = "core-engine"
-version = "0.1.0-beta.8"
+version = "0.1.0-beta.9"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -897,7 +903,7 @@ dependencies = [
 
 [[package]]
 name = "core-inbound"
-version = "0.1.0-beta.8"
+version = "0.1.0-beta.9"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -919,7 +925,7 @@ dependencies = [
 
 [[package]]
 name = "core-outbound"
-version = "0.1.0-beta.8"
+version = "0.1.0-beta.9"
 dependencies = [
  "aes-gcm 0.10.3",
  "anyhow",
@@ -960,7 +966,7 @@ dependencies = [
 
 [[package]]
 name = "core-router"
-version = "0.1.0-beta.8"
+version = "0.1.0-beta.9"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -2159,6 +2165,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "h2"
+version = "0.4.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b634322c4924093fe6a6e05ecbe5717cd3c6014934455f4ae8e5cf14ba3264a8"
+dependencies = [
+ "atomic-waker",
+ "bytes",
+ "fnv",
+ "futures-core",
+ "futures-sink",
+ "http",
+ "indexmap 2.14.2",
+ "slab",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "hash32"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2361,7 +2386,9 @@ checksum = "229c6ff5584df4c6becbfe00567128bac768c8cd32ebc8a8366bd81ed072e8f3"
 dependencies = [
  "atomic-waker",
  "bytes",
+ "futures-channel",
  "futures-core",
+ "h2",
  "http",
  "http-body",
  "httparse",
@@ -3965,7 +3992,7 @@ dependencies = [
 
 [[package]]
 name = "prometheus-desktop"
-version = "0.1.0-beta.8"
+version = "0.1.0-beta.9"
 dependencies = [
  "anyhow",
  "core-config",
@@ -3975,6 +4002,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "socket2 0.5.10",
  "tauri",
  "tauri-build",
  "tokio",
@@ -5492,6 +5520,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
+ "libc",
  "pin-project-lite",
  "tokio",
 ]

@@ -1,7 +1,8 @@
 use anyhow::Result;
+use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -14,20 +15,33 @@ use core_engine::{
     BuiltinRulesetStatus, ConnectionRecord, Engine, EngineStatus, NodeProbeResult, RouterEvent,
     SubscriptionSyncSummary, TelemetryEvent,
 };
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, OpenOptions};
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::Notify;
+use tower::ServiceExt as _;
 use tower_http::cors::{Any, CorsLayer};
 use tracing::{error, info};
+
+#[derive(Debug, Clone)]
+struct HandoffPlan {
+    target_daemon_bin: PathBuf,
+    preserve_tun: bool,
+}
 
 #[derive(Clone)]
 struct DaemonState {
     engine: Arc<Engine>,
     shutdown_notify: Arc<Notify>,
+    initial_exe_path: PathBuf,
+    handoff_plan: Arc<Mutex<Option<HandoffPlan>>>,
 }
 
 #[tokio::main]
@@ -70,10 +84,18 @@ async fn main() -> Result<()> {
         }
     }
 
+    let initial_exe_path = std::env::args_os()
+        .next()
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_exe().ok())
+        .unwrap_or_else(|| PathBuf::from("/Applications/Prometheus.app/Contents/MacOS/prometheus-daemon"));
     let shutdown_notify = Arc::new(Notify::new());
+    let handoff_plan = Arc::new(Mutex::new(None));
     let state = DaemonState {
         engine: engine.clone(),
         shutdown_notify: shutdown_notify.clone(),
+        initial_exe_path,
+        handoff_plan: handoff_plan.clone(),
     };
 
     let cors = CorsLayer::new()
@@ -123,6 +145,7 @@ async fn main() -> Result<()> {
         )
         .route("/api/rules/test", post(post_test_rule))
         .route("/api/shutdown", post(post_shutdown))
+        .route("/api/handoff-update", post(post_handoff_update))
         .route("/ws/events", get(ws_events))
         .layer(cors)
         .with_state(state);
@@ -130,8 +153,10 @@ async fn main() -> Result<()> {
     let bind_addr = SocketAddr::from(([127, 0, 0, 1], api_port));
     let listener = tokio::net::TcpListener::bind(bind_addr).await?;
     info!(
-        "prometheus-daemon 控制面已就绪: http://{} (配置文件: {})",
+        "prometheus-daemon 控制面已就绪: http://{} (PID={}, euid={}, 配置文件: {})",
         bind_addr,
+        std::process::id(),
+        current_euid(),
         config_path.display()
     );
 
@@ -155,13 +180,14 @@ async fn main() -> Result<()> {
         sig_notify.notify_waiters();
     });
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            shutdown_notify.notified().await;
-        })
-        .await?;
+    serve_control_plane(listener, app, shutdown_notify).await?;
 
     engine.shutdown().await;
+
+    if let Some(plan) = handoff_plan.lock().take() {
+        spawn_handoff_successor(&plan, &config_path);
+    }
+
     info!("prometheus-daemon 已安全退出");
     Ok(())
 }
@@ -706,8 +732,239 @@ async fn post_test_rule(
 }
 
 async fn post_shutdown(State(st): State<DaemonState>) -> Json<serde_json::Value> {
-    st.shutdown_notify.notify_waiters();
+    let notify = st.shutdown_notify.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        notify.notify_waiters();
+    });
     Json(json!({ "ok": true }))
+}
+
+#[derive(Deserialize)]
+struct HandoffUpdateReq {
+    target_daemon_bin: String,
+    #[serde(default)]
+    preserve_tun: bool,
+}
+
+async fn post_handoff_update(
+    State(st): State<DaemonState>,
+    headers: HeaderMap,
+    Json(req): Json<HandoffUpdateReq>,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    // Reject cross-site browser requests (`Origin` header present and not local Tauri WebView)
+    if let Some(origin) = headers.get("origin").and_then(|v| v.to_str().ok()) {
+        let allowed = matches!(
+            origin,
+            "tauri://localhost"
+                | "https://tauri.localhost"
+                | "http://tauri.localhost"
+                | "http://localhost:1420"
+                | "http://127.0.0.1:1420"
+        );
+        if !allowed {
+            return Err(ApiError {
+                status: StatusCode::FORBIDDEN,
+                code: "FORBIDDEN_ORIGIN",
+                message: "拒绝非客户端来源的特权交接请求".to_string(),
+            });
+        }
+    }
+
+    let candidate = PathBuf::from(req.target_daemon_bin.trim());
+    let canonical_apps_bin =
+        PathBuf::from("/Applications/Prometheus.app/Contents/MacOS/prometheus-daemon");
+    let suffix_ok = candidate
+        .to_string_lossy()
+        .ends_with("/Prometheus.app/Contents/MacOS/prometheus-daemon");
+    let location_ok = candidate == st.initial_exe_path || candidate == canonical_apps_bin;
+    if !suffix_ok || !location_ok || !candidate.is_file() {
+        return Err(ApiError::bad_request(format!(
+            "非法的守护进程交接目标路径: {}",
+            candidate.display()
+        )));
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let sig_ok = Command::new("/usr/bin/codesign")
+            .args(["--verify", "--strict", &candidate.to_string_lossy()])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !sig_ok {
+            return Err(ApiError::bad_request("新版守护进程签名校验未通过，拒绝交接"));
+        }
+    }
+
+    *st.handoff_plan.lock() = Some(HandoffPlan {
+        target_daemon_bin: candidate,
+        preserve_tun: req.preserve_tun,
+    });
+
+    let notify = st.shutdown_notify.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(45)).await;
+        notify.notify_waiters();
+    });
+
+    Ok(Json(json!({
+        "ok": true,
+        "old_pid": std::process::id(),
+        "is_root": current_euid() == 0,
+    })))
+}
+
+fn current_euid() -> u32 {
+    #[cfg(unix)]
+    {
+        unsafe { libc::geteuid() }
+    }
+    #[cfg(not(unix))]
+    {
+        0
+    }
+}
+
+#[cfg(unix)]
+fn set_raw_fd_zero_linger(fd: std::os::unix::io::RawFd) {
+    let l = libc::linger {
+        l_onoff: 1,
+        l_linger: 0,
+    };
+    unsafe {
+        let _ = libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_LINGER,
+            &l as *const libc::linger as *const libc::c_void,
+            std::mem::size_of::<libc::linger>() as libc::socklen_t,
+        );
+    }
+}
+
+/// Serves the control-plane HTTP & WebSocket API and applies `SO_LINGER(0)` (`TCP RST`) to any
+/// remaining open sockets on shutdown so `:19090` NEVER enters a 30s cross-UID `TIME_WAIT` in macOS XNU!
+async fn serve_control_plane(
+    listener: tokio::net::TcpListener,
+    app: Router,
+    shutdown_notify: Arc<Notify>,
+) -> Result<()> {
+    #[cfg(unix)]
+    use std::os::unix::io::{AsRawFd, RawFd};
+
+    #[cfg(unix)]
+    let active_fds: Arc<Mutex<HashSet<RawFd>>> = Arc::new(Mutex::new(HashSet::new()));
+
+    loop {
+        tokio::select! {
+            _ = shutdown_notify.notified() => {
+                break;
+            }
+            accepted = listener.accept() => {
+                let Ok((tcp_stream, _remote_addr)) = accepted else {
+                    continue;
+                };
+                let _ = tcp_stream.set_nodelay(true);
+                #[cfg(unix)]
+                let raw_fd = tcp_stream.as_raw_fd();
+                #[cfg(unix)]
+                active_fds.lock().insert(raw_fd);
+                #[cfg(unix)]
+                let active_fds_task = active_fds.clone();
+
+                let tower_svc = app
+                    .clone()
+                    .map_request(|req: Request<hyper::body::Incoming>| req.map(Body::new));
+                let conn_shutdown = shutdown_notify.clone();
+
+                tokio::spawn(async move {
+                    let io = hyper_util::rt::TokioIo::new(tcp_stream);
+                    let hyper_svc = hyper_util::service::TowerToHyperService::new(tower_svc);
+                    let builder = hyper_util::server::conn::auto::Builder::new(
+                        hyper_util::rt::TokioExecutor::new(),
+                    );
+                    let conn = builder.serve_connection_with_upgrades(io, hyper_svc);
+                    futures::pin_mut!(conn);
+
+                    tokio::select! {
+                        _ = conn.as_mut() => {}
+                        _ = conn_shutdown.notified() => {
+                            #[cfg(unix)]
+                            set_raw_fd_zero_linger(raw_fd);
+                        }
+                    }
+
+                    #[cfg(unix)]
+                    active_fds_task.lock().remove(&raw_fd);
+                });
+            }
+        }
+    }
+
+    drop(listener);
+    #[cfg(unix)]
+    {
+        for &fd in active_fds.lock().iter() {
+            set_raw_fd_zero_linger(fd);
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    Ok(())
+}
+
+fn spawn_handoff_successor(plan: &HandoffPlan, config_path: &Path) {
+    let log_path = config_path
+        .parent()
+        .map(|p| p.join("daemon.log"))
+        .unwrap_or_else(|| std::env::temp_dir().join("prometheus-daemon.log"));
+    if let Some(parent) = log_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let (out_io, err_io) = match OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+    {
+        Ok(f1) => {
+            core_config::fix_user_ownership_if_root(&log_path);
+            match f1.try_clone() {
+                Ok(f2) => (Stdio::from(f1), Stdio::from(f2)),
+                Err(_) => (Stdio::from(f1), Stdio::null()),
+            }
+        }
+        Err(_) => (Stdio::null(), Stdio::null()),
+    };
+
+    info!(
+        "正在以当前权限 (euid={}) 平滑交接启动新版守护进程: {} (保持 TUN={})",
+        current_euid(),
+        plan.target_daemon_bin.display(),
+        plan.preserve_tun
+    );
+
+    let mut cmd = Command::new(&plan.target_daemon_bin);
+    cmd.arg("--config")
+        .arg(config_path)
+        .stdin(Stdio::null())
+        .stdout(out_io)
+        .stderr(err_io);
+    if plan.preserve_tun {
+        cmd.arg("--enable-tun");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    match cmd.spawn() {
+        Ok(child) => {
+            info!("新版守护进程已平滑拉起 (PID={})", child.id());
+        }
+        Err(e) => {
+            error!("平滑拉起新版守护进程失败: {:#}", e);
+        }
+    }
 }
 
 async fn ws_events(

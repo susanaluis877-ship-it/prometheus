@@ -924,29 +924,94 @@ pub async fn download_and_install_update_impl(app: AppHandle) -> Result<()> {
         info.asset_size,
         info.asset_size,
         96.0,
-        format!("正在停止后台守护进程并更新 {}...", target_app.display()),
+        format!("正在平滑切换守护进程并更新 {}...", target_app.display()),
     );
 
-    // Block background auto-spawners while shutting down daemon & replacing `.app`
+    // Block background auto-spawners while shutting down / handing off daemon & replacing `.app`
     let _transition_guard = crate::DaemonTransitionGuard::acquire();
 
+    #[derive(Deserialize)]
+    struct LiveDaemonStatusProbe {
+        #[serde(default)]
+        pid: u32,
+        #[serde(default)]
+        is_root: bool,
+        #[serde(default)]
+        tun_enabled: bool,
+    }
+
+    let mut live_probe: Option<LiveDaemonStatusProbe> = None;
+    if let Ok(st_resp) = crate::send_daemon_http_once("GET", "/api/status", None).await {
+        if st_resp.status == 200 {
+            live_probe = serde_json::from_str::<LiveDaemonStatusProbe>(&st_resp.body).ok();
+        }
+    }
+
     // Snapshot & atomically flush the live daemon's authoritative `AppConfig` to disk (+ `.bak`)
-    // BEFORE stopping the daemon or replacing `.app`, guaranteeing zero node/subscription loss!
-    if crate::daemon_is_alive() {
-        if let Ok(raw_cfg) =
-            http_get_bytes_inner("http://127.0.0.1:19090/api/config", "application/json", None)
-                .await
-        {
-            if let Ok(live_cfg) = serde_json::from_slice::<AppConfig>(&raw_cfg) {
+    // BEFORE stopping/handing off the daemon, guaranteeing zero node/subscription loss!
+    if let Ok(cfg_resp) = crate::send_daemon_http_once("GET", "/api/config", None).await {
+        if cfg_resp.status == 200 {
+            if let Ok(live_cfg) = serde_json::from_str::<AppConfig>(&cfg_resp.body) {
                 let _ = live_cfg.save_to_path(&AppConfig::default_config_path());
             }
         }
     }
 
-    // Cleanly stop `prometheus-daemon` (restoring TUN routes & DNS if active) before swapping `.app`
-    crate::shutdown_daemon_and_wait().await;
+    // Notify WebViews to close `/ws/events` from the client side first
+    let _ = app.emit("prometheus-daemon-closing", ());
 
-    replace_macos_app_bundle(&extracted_app, &target_app)?;
+    let was_root = live_probe.as_ref().map(|p| p.is_root).unwrap_or(false);
+    let was_tun = live_probe.as_ref().map(|p| p.tun_enabled).unwrap_or(false);
+    let old_daemon_pid = live_probe.as_ref().map(|p| p.pid).unwrap_or(0);
+
+    if was_root {
+        // Privileged TUN / root seamless handoff:
+        // 1. Atomically swap `.app` bundle on disk FIRST (macOS APFS allows replacing running bundle cleanly).
+        replace_macos_app_bundle(&extracted_app, &target_app)?;
+
+        // 2. Ask the running `root` daemon to shut down its old `utun`/ports and directly spawn
+        //    the new `prometheus-daemon` binary as `root` (with `--enable-tun` if TUN was active)!
+        //    Result: ZERO password prompt, ZERO cross-UID 30s `TIME_WAIT`, and TUN stays active!
+        let new_daemon_bin = target_app.join("Contents/MacOS/prometheus-daemon");
+        let handoff_payload = serde_json::json!({
+            "target_daemon_bin": new_daemon_bin.to_string_lossy(),
+            "preserve_tun": was_tun,
+        })
+        .to_string();
+
+        let handoff_accepted = crate::send_daemon_http_once(
+            "POST",
+            "/api/handoff-update",
+            Some(&handoff_payload),
+        )
+        .await
+        .map(|r| r.status == 200)
+        .unwrap_or(false);
+
+        if handoff_accepted {
+            // Wait up to ~6.5s for the newly handed-off `root` daemon (+ TUN interface) to come ready
+            for _ in 0..55 {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                if let Ok(r) = crate::send_daemon_http_once("GET", "/api/status", None).await {
+                    if r.status == 200 {
+                        if let Ok(np) = serde_json::from_str::<LiveDaemonStatusProbe>(&r.body) {
+                            let new_proc = old_daemon_pid == 0 || (np.pid != 0 && np.pid != old_daemon_pid);
+                            if new_proc && (!was_tun || np.tun_enabled) {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            // Fallback when upgrading from an older release that did not yet implement `/api/handoff-update`
+            crate::shutdown_daemon_and_wait().await;
+        }
+    } else {
+        // Standard unprivileged update path
+        crate::shutdown_daemon_and_wait().await;
+        replace_macos_app_bundle(&extracted_app, &target_app)?;
+    }
 
     emit_progress(
         &app,
@@ -973,6 +1038,7 @@ pub async fn download_and_install_update_impl(app: AppHandle) -> Result<()> {
         .stderr(Stdio::null())
         .spawn();
 
+    // Prevent `RunEvent::Exit` from shutting down the newly handed-off daemon!
     crate::DAEMON_SHUTDOWN_SENT.store(true, AtomicOrdering::SeqCst);
     tokio::time::sleep(Duration::from_millis(120)).await;
     app.exit(0);

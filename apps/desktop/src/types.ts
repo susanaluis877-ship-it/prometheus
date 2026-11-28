@@ -210,6 +210,8 @@ export interface TrafficSnapshot {
 
 export interface EngineStatus {
   running: boolean;
+  pid?: number;
+  version?: string;
   is_root: boolean;
   config_path: string;
   mixed_port: number;

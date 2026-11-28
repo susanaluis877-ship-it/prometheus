@@ -44,9 +44,17 @@ impl Drop for DaemonTransitionGuard {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct DaemonHttpResponse {
-    status: u16,
-    body: String,
+pub(crate) struct DaemonHttpResponse {
+    pub(crate) status: u16,
+    pub(crate) body: String,
+}
+
+fn set_std_stream_zero_linger(stream: &TcpStream) {
+    let _ = socket2::SockRef::from(stream).set_linger(Some(Duration::ZERO));
+}
+
+fn set_tokio_stream_zero_linger(stream: &tokio::net::TcpStream) {
+    let _ = socket2::SockRef::from(stream).set_linger(Some(Duration::ZERO));
 }
 
 struct TrayPopoverState {
@@ -73,13 +81,16 @@ pub(crate) fn daemon_is_alive() -> bool {
     };
     let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
     let _ = stream.write_all(
-        b"GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:19090\r\nConnection: close\r\n\r\n",
+        b"GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:19090\r\nConnection: keep-alive\r\n\r\n",
     );
-    let mut buf = [0u8; 128];
-    if let Ok(n) = stream.read(&mut buf) {
-        return String::from_utf8_lossy(&buf[..n]).contains("200 OK");
-    }
-    false
+    let mut buf = [0u8; 160];
+    let ok = if let Ok(n) = stream.read(&mut buf) {
+        String::from_utf8_lossy(&buf[..n]).contains("200 OK")
+    } else {
+        false
+    };
+    set_std_stream_zero_linger(&stream);
+    ok
 }
 
 fn daemon_post_simple(path: &str, json_body: &str) {
@@ -90,7 +101,7 @@ fn daemon_post_simple(path: &str, json_body: &str) {
         let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
         let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
         let req = format!(
-            "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
             path,
             DAEMON_ADDR,
             json_body.len(),
@@ -99,6 +110,7 @@ fn daemon_post_simple(path: &str, json_body: &str) {
         let _ = stream.write_all(req.as_bytes());
         let mut discard = [0u8; 256];
         let _ = stream.read(&mut discard);
+        set_std_stream_zero_linger(&stream);
     }
 }
 
@@ -304,7 +316,7 @@ async fn ensure_daemon_running() -> Result<String, String> {
     }
 }
 
-async fn send_daemon_http_once(
+pub(crate) async fn send_daemon_http_once(
     method: &str,
     path: &str,
     body: Option<&str>,
@@ -326,12 +338,12 @@ async fn send_daemon_http_once(
     };
     let req = if payload.is_empty() && matches!(method, "GET" | "HEAD") {
         format!(
-            "{} {} HTTP/1.0\r\nHost: {}\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
+            "{} {} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nConnection: keep-alive\r\n\r\n",
             method, norm_path, DAEMON_ADDR
         )
     } else {
         format!(
-            "{} {} HTTP/1.0\r\nHost: {}\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            "{} {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
             method,
             norm_path,
             DAEMON_ADDR,
@@ -352,6 +364,7 @@ async fn send_daemon_http_once(
     .await
     .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "等待守护进程响应超时"))??;
     if n == 0 {
+        set_tokio_stream_zero_linger(reader.get_ref());
         return Err(std::io::Error::new(
             std::io::ErrorKind::UnexpectedEof,
             "守护进程连接提前关闭",
@@ -391,6 +404,9 @@ async fn send_daemon_http_once(
             .await
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "读取响应体超时"))??;
     }
+
+    // Apply `SO_LINGER(0)` before dropping client socket so `:19090` never accumulates `TIME_WAIT` PCBs!
+    set_tokio_stream_zero_linger(reader.get_ref());
 
     Ok(DaemonHttpResponse {
         status,

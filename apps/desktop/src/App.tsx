@@ -734,6 +734,16 @@ export default function App() {
     let ws: WebSocket | null = null;
     let closedByUnmount = false;
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    let unlistenClosing: (() => void) | null = null;
+
+    listen("prometheus-daemon-closing", () => {
+      if (retryTimer) clearTimeout(retryTimer);
+      ws?.close();
+    })
+      .then((fn) => {
+        unlistenClosing = fn;
+      })
+      .catch(() => {});
 
     const connectWs = () => {
       ws = new WebSocket(DAEMON_WS);
@@ -778,6 +788,7 @@ export default function App() {
     return () => {
       closedByUnmount = true;
       if (retryTimer) clearTimeout(retryTimer);
+      if (unlistenClosing) unlistenClosing();
       ws?.close();
     };
   }, []);
@@ -5552,7 +5563,7 @@ function SettingsModal({
                     color: "var(--text-secondary)",
                   }}
                 >
-                  v{updateInfo?.current_version ?? "0.1.0-beta.8"}
+                  v{updateInfo?.current_version ?? "0.1.0-beta.9"}
                 </span>
                 {checkedUpToDate && !updateInfo?.has_update && (
                   <span className="text-[11px]" style={{ color: "var(--ok-text)" }}>

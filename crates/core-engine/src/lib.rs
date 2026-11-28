@@ -75,6 +75,10 @@ pub struct TrafficSnapshot {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineStatus {
     pub running: bool,
+    #[serde(default)]
+    pub pid: u32,
+    #[serde(default)]
+    pub version: String,
     pub is_root: bool,
     pub config_path: String,
     pub mixed_port: u16,
@@ -1505,6 +1509,8 @@ impl Engine {
 
         EngineStatus {
             running: true,
+            pid: std::process::id(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
             is_root: MacosNetManager::is_root(),
             config_path: self.config_path.display().to_string(),
             mixed_port,

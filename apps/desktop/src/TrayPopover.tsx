@@ -352,6 +352,16 @@ export default function TrayPopover() {
     let ws: WebSocket | null = null;
     let closed = false;
     let retry: ReturnType<typeof setTimeout> | null = null;
+    let unlistenClosing: (() => void) | null = null;
+
+    listen("prometheus-daemon-closing", () => {
+      if (retry) clearTimeout(retry);
+      ws?.close();
+    })
+      .then((fn) => {
+        unlistenClosing = fn;
+      })
+      .catch(() => {});
 
     const connect = () => {
       ws = new WebSocket(DAEMON_WS);
@@ -388,6 +398,7 @@ export default function TrayPopover() {
     return () => {
       closed = true;
       if (retry) clearTimeout(retry);
+      if (unlistenClosing) unlistenClosing();
       ws?.close();
     };
   }, [refreshData]);
