@@ -942,6 +942,24 @@ async fn test_e2e_proxy_chaining_direct_fallback_and_builtin_rules() {
     assert_eq!(evts2.len(), 1);
     assert_eq!(evts2[0].blocked_hits, 2);
 
+    // 6. Unmapped stale Fake-IP (`198.18.9.33:443`) MUST fast-fail immediately (`STALE-FAKEIP`)
+    //    without leaking into `FINAL,US-Landing`!
+    assert!(
+        request_via_mixed_http_proxy(mixed_addr, "198.18.9.33", 443, "/stale-fakeip")
+            .await
+            .is_err()
+    );
+    assert_eq!(landing_reality_hits.load(Ordering::SeqCst), 3); // Did NOT hit US-Landing!
+    {
+        let conns = engine.recent_connections();
+        let stale_rec = conns
+            .iter()
+            .find(|c| c.destination == "198.18.9.33:443")
+            .expect("stale fakeip connection recorded");
+        assert!(stale_rec.matched_rule.starts_with("STALE-FAKEIP"));
+        assert_eq!(stale_rec.outbound, "REJECT");
+    }
+
     engine.shutdown().await;
     let _ = std::fs::remove_dir_all(tmp_dir);
 }

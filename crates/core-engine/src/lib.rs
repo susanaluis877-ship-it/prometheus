@@ -1,4 +1,5 @@
 pub mod events;
+pub mod sniff;
 pub mod subscription;
 
 pub use crate::events::{EventKind, EventSeverity, EventStore, RouterEvent};
@@ -152,7 +153,12 @@ impl Engine {
         cfg.validate()?;
 
         let dialer = Arc::new(ProtectedDialer::new());
-        let fake_pool = Arc::new(FakeIpPool::new(cfg.inbound.tun.fake_ip_range, 8192));
+        let fakeip_cache_path = config_path.parent().map(|p| p.join("fakeip-cache.json"));
+        let fake_pool = Arc::new(FakeIpPool::new_with_persistence(
+            cfg.inbound.tun.fake_ip_range,
+            8192,
+            fakeip_cache_path,
+        ));
         let dns = Arc::new(DnsEngine::new(
             fake_pool.clone(),
             &cfg.dns.nameservers,
@@ -279,6 +285,9 @@ impl Engine {
                         .store(cur_down.saturating_sub(prev_down), Ordering::Relaxed);
                     prev_up = cur_up;
                     prev_down = cur_down;
+                }
+                if tick % 8 == 0 {
+                    eng.dns.fake_pool().flush_if_dirty();
                 }
 
                 if eng.event_tx.receiver_count() > 0 {
@@ -1521,6 +1530,7 @@ impl Engine {
 
     pub async fn shutdown(&self) {
         info!("正在执行 Prometheus Engine 安全停机与系统网络回滚...");
+        self.dns.fake_pool().flush_if_dirty();
         // Release Mixed HTTP/SOCKS5 inbound port (`7890`) FIRST so a relaunched daemon
         // never hits `Address already in use` while TUN routes/IPv6 are being restored!
         if let Some(mixed) = self.mixed_handle.lock().await.take() {
@@ -2016,7 +2026,13 @@ fn is_target_self_inbound(
 impl InboundDispatcher for Engine {
     fn allow_udp_datagram(&self, src_addr: SocketAddr, dst_addr: SocketAddr) -> bool {
         let domain = match dst_addr.ip() {
-            IpAddr::V4(v4) => self.dns.fake_pool().lookup_domain(v4),
+            IpAddr::V4(v4) => {
+                let found = self.dns.fake_pool().lookup_domain(v4);
+                if found.is_none() && self.dns.fake_pool().is_fake_ip(IpAddr::V4(v4)) {
+                    return false;
+                }
+                found
+            }
             IpAddr::V6(_) => None,
         };
         let mut ctx = RouteContext {
@@ -2039,17 +2055,56 @@ impl InboundDispatcher for Engine {
         src_addr: SocketAddr,
         mut target: TargetAddr,
     ) -> Result<()> {
+        let id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
+        let ts_ms = current_epoch_ms();
+
         if let TargetAddr::Ip(IpAddr::V4(v4), port) = target {
             if let Some(domain) = self.dns.fake_pool().lookup_domain(v4) {
                 target = TargetAddr::Domain(domain, port);
+            } else if self.dns.fake_pool().is_fake_ip(IpAddr::V4(v4)) {
+                // Unmapped Fake-IP (`198.18.0.0/15`):
+                // 1. On TUN TCP flows, peek TLS ClientHello SNI / HTTP Host to seamlessly recover
+                //    the real domain and heal the Fake-IP pool without dropping the connection!
+                if inbound_tag == "TUN" {
+                    let (sniffed, rewound) =
+                        crate::sniff::sniff_domain_and_rewind(client_stream).await;
+                    client_stream = rewound;
+                    if let Some(domain) = sniffed {
+                        self.dns.fake_pool().bind_existing_ip(v4, &domain);
+                        target = TargetAddr::Domain(domain, port);
+                    }
+                }
+
+                // 2. If still an unmapped Fake-IP, NEVER fall through to `FINAL` (`198.18.0.0/15`
+                //    is non-routable on the public Internet): fast-fail immediately so the client
+                //    triggers a fresh DNS lookup in milliseconds instead of hanging until timeout!
+                if matches!(target, TargetAddr::Ip(_, _)) {
+                    let mut ctx = RouteContext::from_target(&target, Some(src_addr));
+                    ctx.populate_process_info();
+                    self.record_connection(ConnectionRecord {
+                        id,
+                        timestamp_ms: ts_ms,
+                        inbound: inbound_tag.to_string(),
+                        source: src_addr.to_string(),
+                        process_pid: ctx.process_pid,
+                        process_name: ctx.process_name,
+                        process_path: ctx.process_path,
+                        destination: target.to_string(),
+                        resolved_ip: None,
+                        matched_rule: "STALE-FAKEIP (过期虚拟IP快速重解析)".to_string(),
+                        outbound: "REJECT".to_string(),
+                        status: "rejected".to_string(),
+                        upload_bytes: 0,
+                        download_bytes: 0,
+                    });
+                    write_inbound_connect_error(inbound_tag, &mut client_stream, true).await;
+                    bail!(
+                        "拦截未映射的残留 Fake-IP 连接 ({})，已快速断开以触发客户端立即重新解析 DNS",
+                        target
+                    );
+                }
             }
         }
-
-        let id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
-        let ts_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64;
 
         // Guard 1: Prevent inbound -> own MixedInbound (`127.0.0.1:7890` / `localhost:7890` / LAN IP:7890) infinite loop!
         let current_mixed = self.mixed_listen_addr().await;

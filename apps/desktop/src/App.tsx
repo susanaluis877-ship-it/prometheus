@@ -376,6 +376,9 @@ function formatMatchedRuleShort(rawRule: string): string {
   if (trimmed.startsWith("PROXY-SERVER-BYPASS")) {
     return "BYPASS · 节点地址保护";
   }
+  if (trimmed.startsWith("STALE-FAKEIP")) {
+    return "FAKE-IP · 快速重解析";
+  }
   if (trimmed === "MODE:GLOBAL") return "全局代理模式";
   if (trimmed === "MODE:DIRECT") return "全局直连模式";
 
@@ -5540,7 +5543,7 @@ function SettingsModal({
                     color: "var(--text-secondary)",
                   }}
                 >
-                  v{updateInfo?.current_version ?? "0.1.0-beta.6"}
+                  v{updateInfo?.current_version ?? "0.1.0-beta.7"}
                 </span>
                 {checkedUpToDate && !updateInfo?.has_update && (
                   <span className="text-[11px]" style={{ color: "var(--ok-text)" }}>
