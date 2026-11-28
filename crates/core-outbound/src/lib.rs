@@ -269,6 +269,39 @@ impl OutboundManager {
         false
     }
 
+    /// Collects all unique public IPv4 upstream proxy server addresses (from both standalone
+    /// `outbounds` and `subscriptions`) plus built-in bootstrap DNS IPs so TUN mode can install
+    /// explicit `/32` direct gateway bypass routes alongside `-ifscope` socket binding.
+    pub fn collect_upstream_ipv4_servers(&self) -> Vec<std::net::Ipv4Addr> {
+        use std::collections::HashSet;
+        use std::net::Ipv4Addr;
+
+        let mut set = HashSet::new();
+        // Built-in DoH / UDP bootstrap resolvers used to resolve domain-based proxy nodes
+        set.insert(Ipv4Addr::new(223, 5, 5, 5));
+        set.insert(Ipv4Addr::new(223, 6, 6, 6));
+        set.insert(Ipv4Addr::new(1, 12, 12, 12));
+        set.insert(Ipv4Addr::new(119, 29, 29, 29));
+
+        let guard = self.table.load();
+        for (host, _) in guard.top_server_endpoints.values() {
+            if let Ok(v4) = host.trim().parse::<Ipv4Addr>() {
+                set.insert(v4);
+            }
+        }
+        for sub in guard.subs_by_id.values() {
+            for (host, _) in &sub.server_endpoints {
+                if let Ok(v4) = host.trim().parse::<Ipv4Addr>() {
+                    set.insert(v4);
+                }
+            }
+        }
+
+        let mut out: Vec<Ipv4Addr> = set.into_iter().collect();
+        out.sort();
+        out
+    }
+
     pub fn mark_node_success(&self, key: &str) {
         let mut guard = self.telemetry.write();
         let entry = guard.entry(key.to_string()).or_default();

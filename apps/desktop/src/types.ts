@@ -225,3 +225,27 @@ export interface TelemetryEvent {
   recent_connections: ConnectionRecord[];
   events: RouterEvent[];
 }
+
+export interface UpdateCheckInfo {
+  current_version: string;
+  latest_version: string;
+  has_update: boolean;
+  release_name: string;
+  release_notes: string;
+  published_at?: string | null;
+  html_url: string;
+  asset_name?: string | null;
+  asset_url?: string | null;
+  asset_size: number;
+  sha256_url?: string | null;
+  can_auto_install: boolean;
+  install_target_path: string;
+}
+
+export interface UpdateProgressPayload {
+  stage: string;
+  downloaded_bytes: number;
+  total_bytes: number;
+  percent: number;
+  message: string;
+}

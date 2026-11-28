@@ -9,6 +9,7 @@ import type {
   SubDefaultMode,
   SubInternalRule,
   SubscriptionSyncSummary,
+  UpdateCheckInfo,
 } from "./types";
 
 export const DAEMON_HTTP = "http://127.0.0.1:19090";
@@ -52,6 +53,14 @@ export const api = {
 
   async elevateDaemonForTun(): Promise<void> {
     await invoke("elevate_daemon_for_tun");
+  },
+
+  async checkAppUpdate(): Promise<UpdateCheckInfo> {
+    return invoke<UpdateCheckInfo>("check_app_update");
+  },
+
+  async downloadAndInstallUpdate(): Promise<void> {
+    await invoke("download_and_install_update");
   },
 
   getStatus: () => request<EngineStatus>("/api/status"),

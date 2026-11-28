@@ -8,6 +8,7 @@ anyhow.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
 futures.workspace = true
+ipnet.workspace = true
 libc.workspace = true
 netstack-smoltcp.workspace = true
 parking_lot.workspace = true

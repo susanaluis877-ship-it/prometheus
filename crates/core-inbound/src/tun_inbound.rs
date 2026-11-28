@@ -27,7 +27,7 @@ impl TunHandle {
 
     pub async fn stop(mut self) {
         let _ = self.stop_tx.send(true);
-        self.net_mgr.restore_tun_dns();
+        self.net_mgr.teardown_tun_routes_and_dns();
         for task in self.tasks.drain(..) {
             task.abort();
         }
@@ -41,6 +41,7 @@ pub async fn start_tun_inbound(
     dialer: Arc<ProtectedDialer>,
     dns: Arc<DnsEngine>,
     net_mgr: Arc<MacosNetManager>,
+    bypass_ips: &[std::net::Ipv4Addr],
     dispatcher: Arc<dyn InboundDispatcher>,
 ) -> Result<TunHandle> {
     if !MacosNetManager::is_root() {
@@ -48,7 +49,8 @@ pub async fn start_tun_inbound(
     }
 
     // Crucial: Snapshot the physical egress interface (`en0`) BEFORE adding TUN split routes!
-    if let Some(phys) = dialer.refresh_physical_interface() {
+    let phys = dialer.refresh_physical_interface();
+    if let Some(ref phys) = phys {
         info!(
             "TUN 防环路保护已锁定物理出口网卡: {} (index={}, gateway={:?})",
             phys.name, phys.index, phys.gateway
@@ -76,12 +78,17 @@ pub async fn start_tun_inbound(
         .name()
         .unwrap_or_else(|_| "utun-prometheus".to_string());
 
-    // Configure macOS split routes & point DNS to Fake-IP DNS server
-    net_mgr.setup_tun_routes_and_dns(
+    // Configure macOS `-ifscope` physical routes, upstream server `/32` bypasses, TUN split routes & Fake-IP DNS
+    if let Err(e) = net_mgr.setup_tun_routes_and_dns(
         &if_name,
         &fake_pool.network().to_string(),
         &dns_ip.to_string(),
-    )?;
+        phys.as_ref(),
+        bypass_ips,
+    ) {
+        net_mgr.teardown_tun_routes_and_dns();
+        return Err(e);
+    }
 
     let (stack, runner, udp_socket, mut tcp_listener) = netstack_smoltcp::StackBuilder::default()
         .stack_buffer_size(1024)

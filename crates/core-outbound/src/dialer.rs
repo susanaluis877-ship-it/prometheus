@@ -137,21 +137,24 @@ impl ProtectedDialer {
         };
 
         match self
-            .dial_tcp_addr_with_iface(addr, iface.as_ref().map(|i| i.index))
+            .dial_tcp_addr_with_iface(addr, iface.as_ref())
             .await
         {
             Ok(s) => Ok(s),
             Err(first_err) if !is_loopback => {
                 // Physical interface may have flapped, renewed DHCP IP on the SAME `en0` index,
-                // or switched (e.g. Wi-Fi <-> Ethernet/Hotspot). Always refresh and retry once!
+                // switched (e.g. Wi-Fi <-> Ethernet/Hotspot), or lost its `-ifscope` routes after `configd` update.
                 let prev_idx = iface.take().map(|i| i.index);
                 if let Some(fresh) = self.refresh_physical_interface() {
+                    if self.is_tun_active() {
+                        ensure_macos_ifscope_routes(&fresh.name, fresh.gateway);
+                    }
                     if Some(fresh.index) == prev_idx {
                         // Brief settle pause when the same `en0` just reassociated / renewed IP
                         tokio::time::sleep(Duration::from_millis(120)).await;
                     }
                     if let Ok(s) = self
-                        .dial_tcp_addr_with_iface(addr, Some(fresh.index))
+                        .dial_tcp_addr_with_iface(addr, Some(&fresh))
                         .await
                     {
                         return Ok(s);
@@ -173,7 +176,7 @@ impl ProtectedDialer {
     async fn dial_tcp_addr_with_iface(
         &self,
         addr: SocketAddr,
-        iface_index: Option<u32>,
+        iface: Option<&PhysicalInterface>,
     ) -> Result<TcpStream> {
         let domain = if addr.is_ipv4() {
             Domain::IPV4
@@ -183,9 +186,23 @@ impl ProtectedDialer {
         let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))
             .context("创建出站 TCP Socket 失败")?;
 
+        let mut recorded_pre_connect = false;
         if !addr.ip().is_loopback() {
-            if let Some(idx) = iface_index {
-                bind_socket_to_interface(&socket, idx, addr.is_ipv6())?;
+            if let Some(phys) = iface {
+                bind_socket_to_interface(&socket, phys.index, addr.is_ipv6())?;
+                if addr.is_ipv4() {
+                    if let Some(src_v4) = detect_active_interface_ipv4(Some(&phys.name)) {
+                        let bind_sa = SocketAddr::new(IpAddr::V4(src_v4), 0);
+                        if socket.bind(&bind_sa.into()).is_ok() {
+                            if let Ok(local_sa) = socket.local_addr() {
+                                if let Some(sa) = local_sa.as_socket() {
+                                    self.record_outbound_flow(sa.port(), addr.port());
+                                    recorded_pre_connect = true;
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -216,7 +233,7 @@ impl ProtectedDialer {
             }
         }
 
-        if !addr.ip().is_loopback() {
+        if !addr.ip().is_loopback() && !recorded_pre_connect {
             if let Ok(local_sa) = socket.local_addr() {
                 if let Some(sa) = local_sa.as_socket() {
                     self.record_outbound_flow(sa.port(), addr.port());
@@ -267,6 +284,7 @@ impl ProtectedDialer {
         };
 
         let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+        let mut bound_specific_v4 = false;
         if !for_loopback {
             let iface = {
                 let cur = self.bound_iface.read().clone();
@@ -278,9 +296,19 @@ impl ProtectedDialer {
             };
             if let Some(ref iface) = iface {
                 bind_socket_to_interface(&socket, iface.index, ipv6)?;
+                if !ipv6 {
+                    if let Some(src_v4) = detect_active_interface_ipv4(Some(&iface.name)) {
+                        let bind_sa = SocketAddr::new(IpAddr::V4(src_v4), 0);
+                        if socket.bind(&bind_sa.into()).is_ok() {
+                            bound_specific_v4 = true;
+                        }
+                    }
+                }
             }
         }
-        socket.bind(&local_addr.into())?;
+        if !bound_specific_v4 {
+            socket.bind(&local_addr.into())?;
+        }
         socket.set_nonblocking(true)?;
         let std_udp: std::net::UdpSocket = socket.into();
         Ok(UdpSocket::from_std(std_udp)?)
@@ -296,8 +324,38 @@ impl Default for ProtectedDialer {
 #[async_trait]
 impl ProtectedUdpExchange for ProtectedDialer {
     async fn exchange_udp(&self, server: SocketAddr, packet: &[u8]) -> Result<Vec<u8>> {
-        let udp = self.bind_udp_socket(server.is_ipv6(), server.ip().is_loopback())?;
-        udp.send_to(packet, server).await?;
+        let udp = match self.bind_udp_socket(server.is_ipv6(), server.ip().is_loopback()) {
+            Ok(u) => u,
+            Err(e) => {
+                if !server.ip().is_loopback() {
+                    if let Some(fresh) = self.refresh_physical_interface() {
+                        if self.is_tun_active() {
+                            ensure_macos_ifscope_routes(&fresh.name, fresh.gateway);
+                        }
+                    }
+                    self.bind_udp_socket(server.is_ipv6(), false).or(Err(e))?
+                } else {
+                    return Err(e);
+                }
+            }
+        };
+        if let Err(send_err) = udp.send_to(packet, server).await {
+            if !server.ip().is_loopback() && self.is_tun_active() {
+                if let Some(fresh) = self.refresh_physical_interface() {
+                    ensure_macos_ifscope_routes(&fresh.name, fresh.gateway);
+                }
+                let retry_udp = self.bind_udp_socket(server.is_ipv6(), false)?;
+                retry_udp.send_to(packet, server).await.or(Err(send_err))?;
+                let mut buf = vec![0u8; 4096];
+                let (n, _) =
+                    tokio::time::timeout(Duration::from_millis(800), retry_udp.recv_from(&mut buf))
+                        .await
+                        .context("上游 DNS UDP 响应超时")??;
+                buf.truncate(n);
+                return Ok(buf);
+            }
+            return Err(send_err.into());
+        }
         let mut buf = vec![0u8; 4096];
         let (n, _) = tokio::time::timeout(Duration::from_millis(800), udp.recv_from(&mut buf))
             .await
@@ -472,7 +530,8 @@ pub fn detect_macos_default_interface() -> Option<PhysicalInterface> {
                 }
             }
             if let Some(name) = iface_name.filter(|n| !is_virtual_tunnel_iface(n)) {
-                if let Some(phys) = build_physical_iface(name, gateway) {
+                let gw = gateway.or_else(|| lookup_interface_gateway_v4(&name));
+                if let Some(phys) = build_physical_iface(name, gw) {
                     return Some(phys);
                 }
             }
@@ -488,7 +547,10 @@ pub fn detect_macos_default_interface() -> Option<PhysicalInterface> {
                     let flags = cols[2];
                     let netif = cols[3];
                     if flags.contains('U') && !is_virtual_tunnel_iface(netif) {
-                        let gw_ip = gw_str.parse::<IpAddr>().ok();
+                        let gw_ip = gw_str
+                            .parse::<IpAddr>()
+                            .ok()
+                            .or_else(|| lookup_interface_gateway_v4(netif));
                         if let Some(phys) = build_physical_iface(netif.to_string(), gw_ip) {
                             return Some(phys);
                         }
@@ -502,6 +564,88 @@ pub fn detect_macos_default_interface() -> Option<PhysicalInterface> {
     #[cfg(not(target_os = "macos"))]
     {
         None
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn lookup_interface_gateway_v4(iface_name: &str) -> Option<IpAddr> {
+    if let Ok(out) = Command::new("route")
+        .args(["-n", "get", "-ifscope", iface_name, "default"])
+        .output()
+    {
+        let text = String::from_utf8_lossy(&out.stdout);
+        for line in text.lines() {
+            if let Some(rest) = line.trim().strip_prefix("gateway:") {
+                if let Ok(ip) = rest.trim().parse::<IpAddr>() {
+                    return Some(ip);
+                }
+            }
+        }
+    }
+    if let Ok(ns_out) = Command::new("netstat").args(["-rn", "-f", "inet"]).output() {
+        let text = String::from_utf8_lossy(&ns_out.stdout);
+        for line in text.lines() {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() >= 4
+                && (cols[0] == "default" || cols[0] == "0.0.0.0")
+                && cols[3] == iface_name
+            {
+                if let Ok(ip) = cols[1].parse::<IpAddr>() {
+                    return Some(ip);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Ensures macOS `RTF_IFSCOPE` (`-ifscope`) routes exist on `iface_name` for `default`, `0.0.0.0/1`,
+/// and `128.0.0.0/1` so `IP_BOUND_IF` sockets never fail with `Errno 51: Network is unreachable`
+/// when unscoped `/1` TUN split routes are active in the XNU radix table.
+pub fn ensure_macos_ifscope_routes(iface_name: &str, gateway: Option<IpAddr>) {
+    #[cfg(target_os = "macos")]
+    {
+        if unsafe { libc::geteuid() } != 0 || iface_name.trim().is_empty() {
+            return;
+        }
+        let gw_v4 = gateway
+            .or_else(|| lookup_interface_gateway_v4(iface_name))
+            .and_then(|ip| match ip {
+                IpAddr::V4(v4) => Some(v4.to_string()),
+                IpAddr::V6(_) => None,
+            });
+
+        for dest in ["default", "0.0.0.0/1", "128.0.0.0/1"] {
+            if let Some(ref gw) = gw_v4 {
+                let add_ok = Command::new("route")
+                    .args(["-n", "add", "-net", "-ifscope", iface_name, dest, gw])
+                    .output()
+                    .map(|o| o.status.success())
+                    .unwrap_or(false);
+                if !add_ok {
+                    let _ = Command::new("route")
+                        .args(["-n", "change", "-net", "-ifscope", iface_name, dest, gw])
+                        .output();
+                }
+            } else {
+                let _ = Command::new("route")
+                    .args([
+                        "-n",
+                        "add",
+                        "-net",
+                        "-ifscope",
+                        iface_name,
+                        dest,
+                        "-interface",
+                        iface_name,
+                    ])
+                    .output();
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (iface_name, gateway);
     }
 }
 

@@ -10,6 +10,7 @@ import {
   Check,
   ChevronRight,
   Copy,
+  Download,
   FlaskConical,
   Layers,
   Monitor,
@@ -47,6 +48,8 @@ import type {
   SubInternalRule,
   SubscriptionConfig,
   TelemetryEvent,
+  UpdateCheckInfo,
+  UpdateProgressPayload,
   VlessTransport,
 } from "./types";
 
@@ -409,6 +412,7 @@ export default function App() {
   const [showAddModal, setShowAddModal] = useState(false);
   const [showEventsDrawer, setShowEventsDrawer] = useState(false);
   const [showSettingsModal, setShowSettingsModal] = useState(false);
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckInfo | null>(null);
 
   // Claude Projects Paradigm: Two-level full-width drill-in (`null` = overview index, non-null = focused project/node workspace)
   const [openedPeer, setOpenedPeer] = useState<SelectedPeer | null>(null);
@@ -553,6 +557,17 @@ export default function App() {
   useEffect(() => {
     refreshAll();
   }, [refreshAll]);
+
+  // Silent background check for new GitHub Releases ~2.5s after launch
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      api
+        .checkAppUpdate()
+        .then((info) => setUpdateInfo(info))
+        .catch(() => {});
+    }, 2500);
+    return () => clearTimeout(timer);
+  }, []);
 
   // Listen to deep-link navigation events triggered from the macOS Menu Bar Tray Popover
   useEffect(() => {
@@ -1300,10 +1315,23 @@ export default function App() {
           >
             <button
               onClick={() => setShowSettingsModal(true)}
-              className="cl-btn-ghost flex flex-1 items-center gap-2 px-2.5 py-2 text-xs"
+              className="cl-btn-ghost flex flex-1 items-center justify-between gap-2 px-2.5 py-2 text-xs"
             >
-              <SlidersHorizontal className="h-3.5 w-3.5" />
-              <span>偏好与配置</span>
+              <span className="flex items-center gap-2">
+                <SlidersHorizontal className="h-3.5 w-3.5" />
+                <span>偏好与配置</span>
+              </span>
+              {updateInfo?.has_update && (
+                <span
+                  className="rounded-full px-1.5 py-0.5 text-[10px] font-medium leading-none"
+                  style={{
+                    backgroundColor: "var(--accent-soft)",
+                    color: "var(--accent)",
+                  }}
+                >
+                  新版本
+                </span>
+              )}
             </button>
 
             <button
@@ -3280,6 +3308,9 @@ export default function App() {
           latencyMode={latencyMode}
           onChangeLatencyMode={updateLatencyMode}
           configPath={status?.config_path}
+          updateInfo={updateInfo}
+          onUpdateInfoChange={setUpdateInfo}
+          onNotify={notify}
           onClose={() => setShowSettingsModal(false)}
           onSavedConfig={(cfg) => {
             setConfig(cfg);
@@ -4766,6 +4797,9 @@ function SettingsModal({
   latencyMode,
   onChangeLatencyMode,
   configPath,
+  updateInfo,
+  onUpdateInfoChange,
+  onNotify,
   onClose,
   onSavedConfig,
   onError,
@@ -4775,12 +4809,19 @@ function SettingsModal({
   latencyMode: LatencyDisplayMode;
   onChangeLatencyMode: (m: LatencyDisplayMode) => void;
   configPath?: string;
+  updateInfo: UpdateCheckInfo | null;
+  onUpdateInfoChange: (info: UpdateCheckInfo) => void;
+  onNotify: (type: "ok" | "err", msg: string) => void;
   onClose: () => void;
   onSavedConfig: (cfg: AppConfig) => void;
   onError: (msg: string) => void;
 }) {
   const [rawYaml, setRawYaml] = useState("");
   const [loading, setLoading] = useState(true);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
+  const [updateProgress, setUpdateProgress] = useState<UpdateProgressPayload | null>(null);
+  const [checkedUpToDate, setCheckedUpToDate] = useState(false);
 
   useEffect(() => {
     api
@@ -4789,6 +4830,57 @@ function SettingsModal({
       .catch((e) => onError(e instanceof Error ? e.message : String(e)))
       .finally(() => setLoading(false));
   }, [onError]);
+
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    listen<UpdateProgressPayload>("updater://progress", (ev) => {
+      setUpdateProgress(ev.payload);
+    })
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      if (unlisten) unlisten();
+    };
+  }, []);
+
+  const handleCheckUpdate = async () => {
+    setCheckingUpdate(true);
+    setCheckedUpToDate(false);
+    try {
+      const info = await api.checkAppUpdate();
+      onUpdateInfoChange(info);
+      if (info.has_update) {
+        onNotify("ok", `发现新版本 v${info.latest_version}`);
+      } else {
+        setCheckedUpToDate(true);
+        onNotify("ok", `当前 v${info.current_version} 已是最新版本`);
+      }
+    } catch (e: unknown) {
+      onError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
+
+  const handleInstallUpdate = async () => {
+    setInstallingUpdate(true);
+    setUpdateProgress({
+      stage: "checking",
+      downloaded_bytes: 0,
+      total_bytes: updateInfo?.asset_size ?? 0,
+      percent: 1,
+      message: "正在准备下载并校验更新包...",
+    });
+    try {
+      await api.downloadAndInstallUpdate();
+    } catch (e: unknown) {
+      setInstallingUpdate(false);
+      setUpdateProgress(null);
+      onError(e instanceof Error ? e.message : String(e));
+    }
+  };
 
   const saveYaml = async () => {
     try {
@@ -4803,20 +4895,145 @@ function SettingsModal({
   return (
     <div
       className="fixed inset-0 z-40 flex items-center justify-center bg-black/40 p-6 backdrop-blur-[2px]"
-      onClick={onClose}
+      onClick={() => {
+        if (!installingUpdate) onClose();
+      }}
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="cl-card flex max-h-[85vh] w-full max-w-2xl flex-col p-6 text-xs shadow-2xl"
+        className="cl-card flex max-h-[88vh] w-full max-w-2xl flex-col overflow-y-auto p-6 text-xs shadow-2xl"
       >
         <div className="mb-5 flex items-center justify-between">
           <h3 className="cl-heading text-lg font-medium">偏好与高级配置</h3>
           <button
             onClick={onClose}
-            className="rounded-lg p-1 opacity-60 hover:opacity-100"
+            disabled={installingUpdate}
+            className="rounded-lg p-1 opacity-60 hover:opacity-100 disabled:opacity-30"
           >
             <X className="h-4 w-4" />
           </button>
+        </div>
+
+        {/* App Version & Self-Update Row */}
+        <div
+          className="mb-5 pb-5"
+          style={{ borderBottom: "1px solid var(--border-subtle)" }}
+        >
+          <div className="flex items-center justify-between gap-4">
+            <div>
+              <div className="flex items-center gap-2">
+                <span className="text-sm font-medium">版本与软件更新</span>
+                <span
+                  className="rounded-md px-2 py-0.5 font-mono text-[11px]"
+                  style={{
+                    backgroundColor: "var(--bg-subtle)",
+                    color: "var(--text-secondary)",
+                  }}
+                >
+                  v{updateInfo?.current_version ?? "0.1.0-beta.3"}
+                </span>
+                {checkedUpToDate && !updateInfo?.has_update && (
+                  <span className="text-[11px]" style={{ color: "var(--ok-text)" }}>
+                    已是最新
+                  </span>
+                )}
+              </div>
+              <div className="mt-0.5" style={{ color: "var(--text-secondary)" }}>
+                支持通过当前代理链路自动检测 GitHub Release、校验 SHA256 并原位替换重启
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={handleCheckUpdate}
+              disabled={checkingUpdate || installingUpdate}
+              className="cl-btn-secondary flex shrink-0 items-center gap-1.5 px-3 py-1.5"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${checkingUpdate ? "animate-spin" : ""}`} />
+              <span>{checkingUpdate ? "正在检查..." : "检查更新"}</span>
+            </button>
+          </div>
+
+          {updateInfo?.has_update && (
+            <div
+              className="mt-3.5 rounded-xl p-3.5"
+              style={{
+                backgroundColor: "var(--bg-subtle)",
+                border: "1px solid var(--border-subtle)",
+              }}
+            >
+              <div className="flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2 font-medium">
+                    <span style={{ color: "var(--accent)" }}>
+                      发现新版本 v{updateInfo.latest_version}
+                    </span>
+                    {updateInfo.asset_size > 0 && (
+                      <span
+                        className="font-mono text-[11px] font-normal"
+                        style={{ color: "var(--text-muted)" }}
+                      >
+                        {(updateInfo.asset_size / 1_048_576).toFixed(2)} MiB
+                      </span>
+                    )}
+                  </div>
+                  <div
+                    className="mt-0.5 truncate font-mono text-[11px]"
+                    style={{ color: "var(--text-muted)" }}
+                  >
+                    安装目标：{updateInfo.install_target_path}
+                  </div>
+                </div>
+
+                {updateInfo.can_auto_install && (
+                  <button
+                    type="button"
+                    onClick={handleInstallUpdate}
+                    disabled={installingUpdate}
+                    className="cl-btn-primary flex shrink-0 items-center gap-1.5 px-3.5 py-1.5"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    <span>{installingUpdate ? "正在更新..." : "下载并重启安装"}</span>
+                  </button>
+                )}
+              </div>
+
+              {installingUpdate && updateProgress && (
+                <div className="mt-3">
+                  <div
+                    className="h-1.5 w-full overflow-hidden rounded-full"
+                    style={{ backgroundColor: "var(--border-subtle)" }}
+                  >
+                    <div
+                      className="h-full rounded-full transition-all duration-150"
+                      style={{
+                        width: `${Math.max(2, Math.min(100, updateProgress.percent))}%`,
+                        backgroundColor: "var(--accent)",
+                      }}
+                    />
+                  </div>
+                  <div
+                    className="mt-1.5 flex items-center justify-between text-[11px]"
+                    style={{ color: "var(--text-secondary)" }}
+                  >
+                    <span>{updateProgress.message}</span>
+                    <span className="font-mono tabular-nums">
+                      {Math.round(updateProgress.percent)}%
+                    </span>
+                  </div>
+                </div>
+              )}
+
+              {!installingUpdate && updateInfo.release_notes.trim() && (
+                <pre
+                  className="mt-2.5 max-h-24 overflow-y-auto whitespace-pre-wrap font-sans text-[11px] leading-relaxed"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  {updateInfo.release_notes.trim()}
+                </pre>
+              )}
+            </div>
+          )}
         </div>
 
         {/* Appearance Row */}

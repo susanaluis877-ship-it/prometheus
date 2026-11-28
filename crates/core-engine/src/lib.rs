@@ -352,6 +352,8 @@ impl Engine {
         self.dns.update_policies(&merged_dns_policies(&new_cfg));
         self.outbounds
             .reload(&new_cfg.outbounds, &new_cfg.subscriptions)?;
+        self.net_mgr
+            .sync_tun_bypass_ips(&self.outbounds.collect_upstream_ipv4_servers());
         self.router.update_from_config(&new_cfg)?;
         *self.config.write() = new_cfg;
 
@@ -1051,17 +1053,27 @@ impl Engine {
                 return Ok(());
             }
             let tun_cfg = self.config.read().inbound.tun.clone();
+            let bypass_ips = self.outbounds.collect_upstream_ipv4_servers();
             let disp: Arc<dyn InboundDispatcher> = self.clone();
-            let handle = start_tun_inbound(
+            self.dialer.set_tun_active(true);
+            match start_tun_inbound(
                 &tun_cfg,
                 self.dialer.clone(),
                 self.dns.clone(),
                 self.net_mgr.clone(),
+                &bypass_ips,
                 disp,
             )
-            .await?;
-            self.dialer.set_tun_active(true);
-            *guard = Some(handle);
+            .await
+            {
+                Ok(handle) => {
+                    *guard = Some(handle);
+                }
+                Err(e) => {
+                    self.dialer.set_tun_active(false);
+                    return Err(e);
+                }
+            }
         } else if let Some(handle) = guard.take() {
             self.dialer.set_tun_active(false);
             handle.stop().await;

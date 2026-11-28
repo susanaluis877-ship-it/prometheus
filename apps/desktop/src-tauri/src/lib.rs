@@ -1,3 +1,5 @@
+mod updater;
+
 use core_config::AppConfig;
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
@@ -39,7 +41,7 @@ struct MainNavigatePayload {
     sub_tab: Option<String>,
 }
 
-fn daemon_is_alive() -> bool {
+pub(crate) fn daemon_is_alive() -> bool {
     let Ok(addr) = DAEMON_ADDR.parse::<SocketAddr>() else {
         return false;
     };
@@ -79,6 +81,31 @@ fn shutdown_daemon_once() {
     if !DAEMON_SHUTDOWN_SENT.swap(true, Ordering::SeqCst) {
         daemon_post_simple("/api/shutdown", "{}");
     }
+}
+
+pub(crate) async fn shutdown_daemon_and_wait() {
+    DAEMON_SHUTDOWN_SENT.store(true, Ordering::SeqCst);
+    daemon_post_simple("/api/shutdown", "{}");
+    for _ in 0..25 {
+        if !daemon_is_alive() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[tauri::command]
+async fn check_app_update() -> Result<updater::UpdateCheckInfo, String> {
+    updater::check_for_update_impl()
+        .await
+        .map_err(|e| format!("{:#}", e))
+}
+
+#[tauri::command]
+async fn download_and_install_update(app: tauri::AppHandle) -> Result<(), String> {
+    updater::download_and_install_update_impl(app)
+        .await
+        .map_err(|e| format!("{:#}", e))
 }
 
 fn resolve_daemon_binary() -> Result<PathBuf, String> {
@@ -316,6 +343,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             ensure_daemon_running,
             elevate_daemon_for_tun,
+            check_app_update,
+            download_and_install_update,
             set_window_theme,
             open_main_window,
             hide_tray_window,

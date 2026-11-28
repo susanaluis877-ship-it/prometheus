@@ -766,7 +766,7 @@ dependencies = [
 
 [[package]]
 name = "core-config"
-version = "0.1.0-beta.2"
+version = "0.1.0-beta.3"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -789,7 +789,7 @@ dependencies = [
 
 [[package]]
 name = "core-daemon"
-version = "0.1.0-beta.2"
+version = "0.1.0-beta.3"
 dependencies = [
  "anyhow",
  "axum",
@@ -806,7 +806,7 @@ dependencies = [
 
 [[package]]
 name = "core-dns"
-version = "0.1.0-beta.2"
+version = "0.1.0-beta.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -823,7 +823,7 @@ dependencies = [
 
 [[package]]
 name = "core-engine"
-version = "0.1.0-beta.2"
+version = "0.1.0-beta.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -894,7 +894,7 @@ dependencies = [
 
 [[package]]
 name = "core-inbound"
-version = "0.1.0-beta.2"
+version = "0.1.0-beta.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -903,6 +903,7 @@ dependencies = [
  "core-dns",
  "core-outbound",
  "futures",
+ "ipnet",
  "libc",
  "netstack-smoltcp",
  "parking_lot",
@@ -915,7 +916,7 @@ dependencies = [
 
 [[package]]
 name = "core-outbound"
-version = "0.1.0-beta.2"
+version = "0.1.0-beta.3"
 dependencies = [
  "aes-gcm 0.10.3",
  "anyhow",
@@ -956,7 +957,7 @@ dependencies = [
 
 [[package]]
 name = "core-router"
-version = "0.1.0-beta.2"
+version = "0.1.0-beta.3"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -3959,16 +3960,23 @@ dependencies = [
 
 [[package]]
 name = "prometheus-desktop"
-version = "0.1.0-beta.2"
+version = "0.1.0-beta.3"
 dependencies = [
  "anyhow",
  "core-config",
+ "hex",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tauri",
  "tauri-build",
  "tokio",
+ "tokio-rustls",
  "tracing",
+ "url",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]
