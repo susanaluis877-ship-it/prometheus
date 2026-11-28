@@ -379,6 +379,8 @@ impl Engine {
         if !parsed.outbounds.is_empty() || !parsed.subscriptions.is_empty() {
             let bak = AppConfig::backup_config_path(&self.config_path);
             let _ = core_config::write_file_atomic_preserving_user(&bak, raw_text.as_bytes());
+        } else {
+            AppConfig::clear_backup_for_path(&self.config_path);
         }
         self.last_self_save_ms
             .store(current_epoch_ms(), Ordering::Relaxed);
@@ -454,6 +456,9 @@ impl Engine {
         self.events
             .resolve_relay_events_for_owner(&OutboundManager::top_node_key(name));
         sanitize_top_level_rules(&mut cfg);
+        if cfg.outbounds.is_empty() && cfg.subscriptions.is_empty() {
+            AppConfig::clear_backup_for_path(&self.config_path);
+        }
         self.update_config(cfg.clone()).await?;
         Ok(cfg)
     }
@@ -841,6 +846,9 @@ impl Engine {
         }
         self.events.remove_by_subscription(sub_id);
         sanitize_top_level_rules(&mut cfg);
+        if cfg.outbounds.is_empty() && cfg.subscriptions.is_empty() {
+            AppConfig::clear_backup_for_path(&self.config_path);
+        }
         self.update_config(cfg.clone()).await?;
         Ok(cfg)
     }

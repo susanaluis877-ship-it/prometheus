@@ -665,6 +665,297 @@ impl AppConfig {
         PathBuf::from(os)
     }
 
+    /// Removes `<path>.bak` when the user explicitly deletes their last node/subscription,
+    /// so intentional empty states are respected while accidental empty overwrites still auto-recover.
+    pub fn clear_backup_for_path(path: &Path) {
+        let bak = Self::backup_config_path(path);
+        let _ = fs::remove_file(bak);
+    }
+
+    /// Parses raw YAML/TOML and runs legacy flat-node migration WITHOUT strict validation,
+    /// allowing `load_from_path` to self-heal stale rule/detour references on daemon startup.
+    fn parse_str_unvalidated(content: &str, is_toml: bool) -> Result<Self> {
+        let mut cfg: AppConfig = if is_toml {
+            toml::from_str(content).context("TOML 配置解析失败")?
+        } else {
+            serde_yaml::from_str(content).context("YAML 配置解析失败")?
+        };
+        cfg.migrate_legacy_flat_nodes();
+        Ok(cfg)
+    }
+
+    /// Repairs dangling rule targets, duplicate node names, broken `detour` chains, or offline
+    /// subscription internal targets on startup so a stale reference NEVER prevents `prometheus-daemon`
+    /// from starting and loading the user's nodes & subscriptions.
+    pub fn sanitize_for_startup(&mut self) -> bool {
+        let mut modified = false;
+
+        if self.inbound.mixed_port == 0 {
+            self.inbound.mixed_port = default_mixed_port();
+            modified = true;
+        }
+
+        // 1. Filter out structurally broken or self-loop standalone nodes & deduplicate names
+        let inbound_snapshot = self.inbound.clone();
+        let mut used_top_names = HashSet::new();
+        used_top_names.insert("DIRECT".to_string());
+        used_top_names.insert("REJECT".to_string());
+        used_top_names.insert(SUB_AUTO_FASTEST.to_string());
+
+        let mut valid_outbounds = Vec::with_capacity(self.outbounds.len());
+        for mut ob in self.outbounds.drain(..) {
+            if validate_single_outbound(&ob).is_err()
+                || is_self_inbound_loop(ob.server_host(), ob.server_port(), &inbound_snapshot)
+            {
+                modified = true;
+                continue;
+            }
+            let base = ob.name().trim().to_string();
+            let mut candidate = base.clone();
+            let mut idx = 2usize;
+            while used_top_names.contains(&candidate) {
+                candidate = format!("{}-{}", base, idx);
+                idx += 1;
+            }
+            if candidate != ob.name() {
+                ob.set_name(candidate.clone());
+                modified = true;
+            }
+            used_top_names.insert(candidate);
+            valid_outbounds.push(ob);
+        }
+        self.outbounds = valid_outbounds;
+
+        // 2. Deduplicate subscription names & sanitize private node pools + internal rules
+        for sub in &mut self.subscriptions {
+            let base_sub = if sub.name.trim().is_empty() {
+                "Subscription".to_string()
+            } else {
+                sub.name.trim().to_string()
+            };
+            let mut cand_sub = base_sub.clone();
+            let mut idx = 2usize;
+            while used_top_names.contains(&cand_sub) {
+                cand_sub = format!("{}-{}", base_sub, idx);
+                idx += 1;
+            }
+            if cand_sub != sub.name {
+                sub.name = cand_sub.clone();
+                modified = true;
+            }
+            used_top_names.insert(cand_sub);
+
+            let mut sub_node_names = HashSet::new();
+            let mut valid_nodes = Vec::with_capacity(sub.nodes.len());
+            for mut node in sub.nodes.drain(..) {
+                if validate_single_outbound(&node).is_err()
+                    || is_self_inbound_loop(
+                        node.server_host(),
+                        node.server_port(),
+                        &inbound_snapshot,
+                    )
+                {
+                    modified = true;
+                    continue;
+                }
+                let raw_n = node.name().trim();
+                let base_n = if matches!(raw_n, "" | "DIRECT" | "REJECT" | SUB_AUTO_FASTEST) {
+                    "Node".to_string()
+                } else {
+                    raw_n.to_string()
+                };
+                let mut cand_n = base_n.clone();
+                let mut n_idx = 2usize;
+                while sub_node_names.contains(&cand_n) {
+                    cand_n = format!("{}-{}", base_n, n_idx);
+                    n_idx += 1;
+                }
+                if cand_n != node.name() {
+                    node.set_name(cand_n.clone());
+                    modified = true;
+                }
+                sub_node_names.insert(cand_n);
+                valid_nodes.push(node);
+            }
+            sub.nodes = valid_nodes;
+
+            if let Some(ref sel) = sub.selected_node {
+                if !sub.nodes.is_empty() && !sub_node_names.contains(sel.as_str()) {
+                    sub.selected_node = None;
+                    if sub.default_mode == SubDefaultMode::Manual {
+                        sub.default_mode = SubDefaultMode::AutoFastest;
+                    }
+                    modified = true;
+                }
+            }
+
+            let prev_ir_len = sub.internal_rules.len();
+            sub.internal_rules.retain_mut(|ir| {
+                let kind = ir.kind.trim();
+                let pat = ir.pattern.trim();
+                let tgt = ir.target.trim();
+                if pat.is_empty()
+                    || !matches!(
+                        kind,
+                        "DOMAIN"
+                            | "DOMAIN-SUFFIX"
+                            | "DOMAIN-KEYWORD"
+                            | "IP-CIDR"
+                            | "IP-CIDR6"
+                            | "PROCESS-NAME"
+                            | "PROCESS-PATH"
+                    )
+                    || (matches!(kind, "IP-CIDR" | "IP-CIDR6")
+                        && pat.parse::<ipnet::IpNet>().is_err())
+                    || tgt.eq_ignore_ascii_case("DIRECT")
+                    || tgt.eq_ignore_ascii_case("REJECT")
+                {
+                    return false;
+                }
+                if tgt != SUB_AUTO_FASTEST
+                    && parse_region_target(tgt).is_none()
+                    && !sub_node_names.contains(tgt)
+                    && !ir.target_offline
+                {
+                    ir.target_offline = true;
+                    modified = true;
+                }
+                true
+            });
+            if sub.internal_rules.len() != prev_ir_len {
+                modified = true;
+            }
+        }
+
+        // Valid routing targets (excluding reserved `AUTO`)
+        used_top_names.remove(SUB_AUTO_FASTEST);
+        let mut relay_peers = used_top_names.clone();
+        relay_peers.remove("DIRECT");
+        relay_peers.remove("REJECT");
+
+        // 3. Sanitize `detour` references & break any directed cycle / >4 hop chain
+        for ob in &mut self.outbounds {
+            let own = ob.name().trim().to_string();
+            if let Some(d) = ob.detour() {
+                if !relay_peers.contains(d) || d == own {
+                    ob.set_detour(None);
+                    modified = true;
+                }
+            }
+        }
+        for sub in &mut self.subscriptions {
+            let own = sub.name.trim().to_string();
+            if let Some(d) = sub.detour.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if !relay_peers.contains(d) || d == own {
+                    sub.detour = None;
+                    modified = true;
+                }
+            }
+        }
+        loop {
+            let mut edges: HashMap<String, String> = HashMap::new();
+            for ob in &self.outbounds {
+                if let Some(d) = ob.detour() {
+                    edges.insert(ob.name().trim().to_string(), d.to_string());
+                }
+            }
+            for sub in &self.subscriptions {
+                if let Some(d) = sub.detour.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    edges.insert(sub.name.trim().to_string(), d.to_string());
+                }
+            }
+            let mut bad_owner: Option<String> = None;
+            for start in edges.keys() {
+                let mut visited = vec![start.as_str()];
+                let mut cur = start.as_str();
+                while let Some(next) = edges.get(cur) {
+                    if visited.contains(&next.as_str()) || visited.len() >= 5 {
+                        bad_owner = Some(start.clone());
+                        break;
+                    }
+                    visited.push(next.as_str());
+                    cur = next.as_str();
+                }
+                if bad_owner.is_some() {
+                    break;
+                }
+            }
+            let Some(owner_to_clear) = bad_owner else {
+                break;
+            };
+            modified = true;
+            for ob in &mut self.outbounds {
+                if ob.name().trim() == owner_to_clear {
+                    ob.set_detour(None);
+                }
+            }
+            for sub in &mut self.subscriptions {
+                if sub.name.trim() == owner_to_clear {
+                    sub.detour = None;
+                }
+            }
+        }
+
+        // 4. Sanitize `selected_global` & top-level `rules`
+        if let Some(ref sel) = self.selected_global {
+            if !used_top_names.contains(sel.as_str()) {
+                self.selected_global = None;
+                modified = true;
+            }
+        }
+
+        let mut cleaned_rules = Vec::with_capacity(self.rules.len() + 1);
+        for rule in &self.rules {
+            let trimmed = rule.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                cleaned_rules.push(rule.clone());
+                continue;
+            }
+            let parts: Vec<&str> = trimmed.split(',').map(str::trim).collect();
+            match parts.as_slice() {
+                ["FINAL" | "MATCH", target, ..] => {
+                    if used_top_names.contains(*target) {
+                        cleaned_rules.push(rule.clone());
+                    } else {
+                        cleaned_rules.push("FINAL,DIRECT".to_string());
+                        modified = true;
+                    }
+                }
+                [kind, pat, target, ..] => {
+                    let kind_ok = matches!(
+                        *kind,
+                        "DOMAIN"
+                            | "DOMAIN-SUFFIX"
+                            | "DOMAIN-KEYWORD"
+                            | "IP-CIDR"
+                            | "IP-CIDR6"
+                            | "PROCESS-NAME"
+                            | "PROCESS-PATH"
+                    );
+                    if !pat.is_empty() && kind_ok && used_top_names.contains(*target) {
+                        cleaned_rules.push(rule.clone());
+                    } else {
+                        cleaned_rules.push(format!("# [自动跳过失效规则] {}", trimmed));
+                        modified = true;
+                    }
+                }
+                _ => {
+                    modified = true;
+                }
+            }
+        }
+        if !cleaned_rules
+            .iter()
+            .any(|r| r.trim().starts_with("FINAL,") || r.trim().starts_with("MATCH,"))
+        {
+            cleaned_rules.push("FINAL,DIRECT".to_string());
+            modified = true;
+        }
+        self.rules = cleaned_rules;
+
+        modified
+    }
+
     /// Transparently migrates any flat `subscription_id`-tagged outbounds from older configs
     /// into their owning `SubscriptionConfig.nodes` private pool, and folds the 5 legacy
     /// boilerplate LAN rules into Built-in Rule #1 (`private_direct`).
@@ -724,10 +1015,23 @@ impl AppConfig {
             .unwrap_or(false);
         let bak_path = Self::backup_config_path(path);
 
+        let load_valid_or_healed = |text: &str| -> Result<(Self, bool)> {
+            match Self::parse_str(text, is_toml) {
+                Ok(cfg) => Ok((cfg, false)),
+                Err(strict_err) => {
+                    let mut unval = Self::parse_str_unvalidated(text, is_toml)
+                        .with_context(|| format!("{:#}", strict_err))?;
+                    let healed = unval.sanitize_for_startup();
+                    unval.validate()?;
+                    Ok((unval, healed || true))
+                }
+            }
+        };
+
         if !path.exists() {
             if bak_path.exists() {
                 if let Ok(bak_raw) = fs::read_to_string(&bak_path) {
-                    if let Ok(recovered) = Self::parse_str(&bak_raw, is_toml) {
+                    if let Ok((recovered, _)) = load_valid_or_healed(&bak_raw) {
                         warn!(
                             "主配置文件缺失，已自动从备份恢复节点与分流配置: {}",
                             bak_path.display()
@@ -750,22 +1054,80 @@ impl AppConfig {
             .with_context(|| format!("无法读取配置文件: {}", path.display()))?;
 
         match Self::parse_str(&raw, is_toml) {
-            Ok(cfg) => Ok(cfg),
-            Err(primary_err) => {
-                if bak_path.exists() {
+            Ok(mut cfg) => {
+                // Guard against accidental empty-node overwrites when an un-deleted `.bak` has nodes
+                if cfg.outbounds.is_empty() && cfg.subscriptions.is_empty() && bak_path.exists() {
                     if let Ok(bak_raw) = fs::read_to_string(&bak_path) {
-                        if let Ok(recovered) = Self::parse_str(&bak_raw, is_toml) {
-                            warn!(
-                                "主配置文件解析异常 ({:#})，已自动从最近有效备份恢复: {}",
-                                primary_err,
-                                bak_path.display()
-                            );
-                            let _ = recovered.save_to_path(path);
-                            return Ok(recovered);
+                        if let Ok((bak_cfg, _)) = load_valid_or_healed(&bak_raw) {
+                            if !bak_cfg.outbounds.is_empty() || !bak_cfg.subscriptions.is_empty() {
+                                warn!(
+                                    "检测到主配置文件无任何节点/订阅记录，已自动从有效备份恢复节点配置: {}",
+                                    bak_path.display()
+                                );
+                                cfg.outbounds = bak_cfg.outbounds;
+                                cfg.subscriptions = bak_cfg.subscriptions;
+                                if cfg.selected_global.is_none() {
+                                    cfg.selected_global = bak_cfg.selected_global;
+                                }
+                                if cfg.rules.len() <= 1 && bak_cfg.rules.len() > 1 {
+                                    cfg.rules = bak_cfg.rules;
+                                }
+                                cfg.sanitize_for_startup();
+                                let _ = cfg.save_to_path(path);
+                            }
                         }
                     }
                 }
-                Err(primary_err)
+                Ok(cfg)
+            }
+            Err(primary_err) => {
+                // 1. Prefer clean `.bak` snapshot if it parses & has at least as many nodes
+                let primary_healed = Self::parse_str_unvalidated(&raw, is_toml)
+                    .ok()
+                    .and_then(|mut c| {
+                        c.sanitize_for_startup();
+                        c.validate().ok().map(|()| c)
+                    });
+
+                let bak_healed = if bak_path.exists() {
+                    fs::read_to_string(&bak_path)
+                        .ok()
+                        .and_then(|bak_raw| load_valid_or_healed(&bak_raw).ok().map(|(c, _)| c))
+                } else {
+                    None
+                };
+
+                match (primary_healed, bak_healed) {
+                    (Some(p_cfg), Some(b_cfg)) => {
+                        let p_total = p_cfg.outbounds.len() + p_cfg.subscriptions.len();
+                        let b_total = b_cfg.outbounds.len() + b_cfg.subscriptions.len();
+                        let chosen = if b_total > p_total { b_cfg } else { p_cfg };
+                        warn!(
+                            "主配置校验异常 ({:#})，已完成启动自愈并恢复有效节点配置",
+                            primary_err
+                        );
+                        let _ = chosen.save_to_path(path);
+                        Ok(chosen)
+                    }
+                    (Some(p_cfg), None) => {
+                        warn!(
+                            "主配置存在失效规则/跳板引用 ({:#})，已自动修复并保留全部有效节点",
+                            primary_err
+                        );
+                        let _ = p_cfg.save_to_path(path);
+                        Ok(p_cfg)
+                    }
+                    (None, Some(b_cfg)) => {
+                        warn!(
+                            "主配置文件解析异常 ({:#})，已自动从最近有效备份恢复: {}",
+                            primary_err,
+                            bak_path.display()
+                        );
+                        let _ = b_cfg.save_to_path(path);
+                        Ok(b_cfg)
+                    }
+                    (None, None) => Err(primary_err),
+                }
             }
         }
     }
@@ -1358,6 +1720,37 @@ mod tests {
         let recovered2 = AppConfig::load_from_path(&cfg_path).unwrap();
         assert_eq!(recovered2.outbounds.len(), 1);
         assert_eq!(recovered2.outbounds[0].name(), "KeepMe-Node");
+
+        // Simulate accidental empty `AppConfig::default()` overwrite while `.bak` exists -> recovers `KeepMe-Node`!
+        let empty_yaml = serde_yaml::to_string(&AppConfig::default()).unwrap();
+        fs::write(&cfg_path, empty_yaml).unwrap();
+        let recovered3 = AppConfig::load_from_path(&cfg_path).unwrap();
+        assert_eq!(recovered3.outbounds.len(), 1);
+        assert_eq!(recovered3.outbounds[0].name(), "KeepMe-Node");
+
+        // Simulate dangling custom rule referencing a deleted node with NO `.bak` -> self-heals instead of crashing daemon!
+        AppConfig::clear_backup_for_path(&cfg_path);
+        let dangling_yaml = r#"
+inbound:
+  mixed_port: 7890
+outbounds:
+  - type: socks5
+    name: Alive-Node
+    server: 198.51.100.12
+    port: 1080
+    detour: Ghost-Relay
+rules:
+  - DOMAIN-SUFFIX,openai.com,Ghost-Node
+  - DOMAIN-SUFFIX,claude.ai,Alive-Node
+  - FINAL,Ghost-Final
+"#;
+        fs::write(&cfg_path, dangling_yaml).unwrap();
+        let healed = AppConfig::load_from_path(&cfg_path).unwrap();
+        assert_eq!(healed.outbounds.len(), 1);
+        assert_eq!(healed.outbounds[0].name(), "Alive-Node");
+        assert_eq!(healed.outbounds[0].detour(), None);
+        assert!(healed.rules.iter().any(|r| r == "DOMAIN-SUFFIX,claude.ai,Alive-Node"));
+        assert!(healed.rules.iter().any(|r| r == "FINAL,DIRECT"));
 
         let _ = fs::remove_dir_all(&dir);
     }

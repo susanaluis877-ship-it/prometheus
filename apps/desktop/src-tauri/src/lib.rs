@@ -2,6 +2,7 @@ mod updater;
 
 use core_config::AppConfig;
 use serde::{Deserialize, Serialize};
+use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
@@ -14,6 +15,7 @@ use tauri::{
     Emitter, LogicalPosition, Manager, Rect, RunEvent, WebviewUrl, WebviewWindowBuilder,
     WindowEvent,
 };
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 const DAEMON_ADDR: &str = "127.0.0.1:19090";
 const DAEMON_BIN_NAME: &str = if cfg!(windows) {
@@ -24,8 +26,28 @@ const DAEMON_BIN_NAME: &str = if cfg!(windows) {
 const TRAY_WIDTH: f64 = 340.0;
 const TRAY_HEIGHT: f64 = 492.0;
 
-static DAEMON_SHUTDOWN_SENT: AtomicBool = AtomicBool::new(false);
+pub(crate) static DAEMON_SHUTDOWN_SENT: AtomicBool = AtomicBool::new(false);
+pub(crate) static DAEMON_TRANSITION_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 static DAEMON_SPAWN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+pub(crate) struct DaemonTransitionGuard;
+impl DaemonTransitionGuard {
+    pub(crate) fn acquire() -> Self {
+        DAEMON_TRANSITION_IN_PROGRESS.store(true, Ordering::SeqCst);
+        Self
+    }
+}
+impl Drop for DaemonTransitionGuard {
+    fn drop(&mut self) {
+        DAEMON_TRANSITION_IN_PROGRESS.store(false, Ordering::SeqCst);
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DaemonHttpResponse {
+    status: u16,
+    body: String,
+}
 
 struct TrayPopoverState {
     /// Records the moment the tray popover auto-hid on focus loss so clicking
@@ -146,30 +168,122 @@ fn resolve_daemon_binary() -> Result<PathBuf, String> {
     ))
 }
 
+fn daemon_log_path() -> PathBuf {
+    AppConfig::default_config_path()
+        .parent()
+        .map(|p| p.join("daemon.log"))
+        .unwrap_or_else(|| std::env::temp_dir().join("prometheus-daemon.log"))
+}
+
+fn open_daemon_log_stdio() -> (Stdio, Stdio) {
+    let log_path = daemon_log_path();
+    if let Some(parent) = log_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let truncate = fs::metadata(&log_path)
+        .map(|m| m.len() > 512 * 1024)
+        .unwrap_or(false);
+    let mut file_res = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(truncate)
+        .append(!truncate)
+        .open(&log_path);
+    if file_res.is_err() {
+        let _ = fs::remove_file(&log_path);
+        file_res = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path);
+    }
+    match file_res {
+        Ok(f1) => match f1.try_clone() {
+            Ok(f2) => (Stdio::from(f1), Stdio::from(f2)),
+            Err(_) => (Stdio::from(f1), Stdio::null()),
+        },
+        Err(_) => (Stdio::null(), Stdio::null()),
+    }
+}
+
+fn read_last_daemon_error() -> Option<String> {
+    let raw = fs::read_to_string(daemon_log_path()).ok()?;
+    raw.lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| {
+            !l.is_empty()
+                && (l.contains("ERROR")
+                    || l.contains("Error:")
+                    || l.contains("失败")
+                    || l.contains("Address already in use")
+                    || l.contains("panicked"))
+        })
+        .map(|l| {
+            let chars: Vec<char> = l.chars().collect();
+            if chars.len() > 160 {
+                format!("{}…", chars[..160].iter().collect::<String>())
+            } else {
+                l.to_string()
+            }
+        })
+}
+
 #[tauri::command]
 async fn ensure_daemon_running() -> Result<String, String> {
+    if daemon_is_alive() {
+        DAEMON_SHUTDOWN_SENT.store(false, Ordering::SeqCst);
+        return Ok(format!("http://{}", DAEMON_ADDR));
+    }
+    if DAEMON_TRANSITION_IN_PROGRESS.load(Ordering::SeqCst) {
+        return Err("正在切换守护进程状态，请稍候...".to_string());
+    }
+
     let _guard = DAEMON_SPAWN_LOCK.lock().await;
     if daemon_is_alive() {
         DAEMON_SHUTDOWN_SENT.store(false, Ordering::SeqCst);
         return Ok(format!("http://{}", DAEMON_ADDR));
     }
+    if DAEMON_TRANSITION_IN_PROGRESS.load(Ordering::SeqCst) {
+        return Err("正在切换守护进程状态，请稍候...".to_string());
+    }
 
     let bin = resolve_daemon_binary()?;
     let cfg_path = AppConfig::default_config_path();
+    let mixed_port = AppConfig::load_from_path(&cfg_path)
+        .map(|c| c.inbound.mixed_port)
+        .unwrap_or(7890);
+    let mixed_addr = SocketAddr::from(([127, 0, 0, 1], mixed_port));
 
-    // Retry up to 2 attempts in case a previous daemon is finishing releasing port 7890
-    for attempt in 0..2 {
+    // If a previous daemon (e.g. root TUN daemon during self-update relaunch) is still finishing
+    // releasing `:7890`, wait up to 2.5s before spawning so we don't immediately hit EADDRINUSE.
+    for _ in 0..10 {
+        if daemon_is_alive() {
+            DAEMON_SHUTDOWN_SENT.store(false, Ordering::SeqCst);
+            return Ok(format!("http://{}", DAEMON_ADDR));
+        }
+        if TcpStream::connect_timeout(&mixed_addr, Duration::from_millis(60)).is_err() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+
+    // Retry up to 6 attempts (~6s total window) with persistent stderr logging
+    for attempt in 0..6 {
+        if DAEMON_TRANSITION_IN_PROGRESS.load(Ordering::SeqCst) {
+            return Err("正在切换守护进程状态，请稍候...".to_string());
+        }
+        let (out_io, err_io) = open_daemon_log_stdio();
         let mut child = Command::new(&bin)
             .arg("--config")
             .arg(&cfg_path)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stdout(out_io)
+            .stderr(err_io)
             .spawn()
             .map_err(|e| format!("启动守护进程失败: {}", e))?;
 
-        for _ in 0..25 {
-            tokio::time::sleep(Duration::from_millis(120)).await;
+        for _ in 0..30 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
             if daemon_is_alive() {
                 DAEMON_SHUTDOWN_SENT.store(false, Ordering::SeqCst);
                 return Ok(format!("http://{}", DAEMON_ADDR));
@@ -178,11 +292,134 @@ async fn ensure_daemon_running() -> Result<String, String> {
                 break;
             }
         }
-        if attempt == 0 {
-            tokio::time::sleep(Duration::from_millis(500)).await;
+        if attempt < 5 {
+            tokio::time::sleep(Duration::from_millis(600)).await;
         }
     }
-    Err("守护进程启动超时".to_string())
+
+    if let Some(detail) = read_last_daemon_error() {
+        Err(format!("守护进程启动失败: {}", detail))
+    } else {
+        Err("守护进程启动超时，请检查端口 19090 / 7890 是否被其他程序占用".to_string())
+    }
+}
+
+async fn send_daemon_http_once(
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> Result<DaemonHttpResponse, std::io::Error> {
+    let addr: SocketAddr = DAEMON_ADDR.parse().unwrap();
+    let mut stream = tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::net::TcpStream::connect(addr),
+    )
+    .await
+    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "连接守护进程超时"))??;
+    let _ = stream.set_nodelay(true);
+
+    let payload = body.unwrap_or("");
+    let norm_path = if path.starts_with('/') {
+        path.to_string()
+    } else {
+        format!("/{}", path)
+    };
+    let req = if payload.is_empty() && matches!(method, "GET" | "HEAD") {
+        format!(
+            "{} {} HTTP/1.0\r\nHost: {}\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
+            method, norm_path, DAEMON_ADDR
+        )
+    } else {
+        format!(
+            "{} {} HTTP/1.0\r\nHost: {}\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            method,
+            norm_path,
+            DAEMON_ADDR,
+            payload.len(),
+            payload
+        )
+    };
+
+    stream.write_all(req.as_bytes()).await?;
+    stream.flush().await?;
+
+    let mut reader = BufReader::new(stream);
+    let mut status_line = String::new();
+    let n = tokio::time::timeout(
+        Duration::from_secs(60),
+        reader.read_line(&mut status_line),
+    )
+    .await
+    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "等待守护进程响应超时"))??;
+    if n == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "守护进程连接提前关闭",
+        ));
+    }
+
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(502);
+
+    let mut content_length: Option<usize> = None;
+    loop {
+        let mut line = String::new();
+        let hn = tokio::time::timeout(Duration::from_secs(15), reader.read_line(&mut line))
+            .await
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "读取响应头超时"))??;
+        if hn == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                content_length = v.trim().parse::<usize>().ok();
+            }
+        }
+    }
+
+    let mut raw_body = Vec::with_capacity(content_length.unwrap_or(1024));
+    if let Some(exact_len) = content_length {
+        raw_body.resize(exact_len, 0);
+        tokio::time::timeout(Duration::from_secs(60), reader.read_exact(&mut raw_body))
+            .await
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "读取响应体超时"))??;
+    } else {
+        tokio::time::timeout(Duration::from_secs(60), reader.read_to_end(&mut raw_body))
+            .await
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "读取响应体超时"))??;
+    }
+
+    Ok(DaemonHttpResponse {
+        status,
+        body: String::from_utf8_lossy(&raw_body).into_owned(),
+    })
+}
+
+/// Native Rust IPC control-plane bridge (`UI -> Tauri IPC -> 127.0.0.1:19090`).
+/// Completely bypasses `WKWebView` `fetch` (`TypeError: Load failed`, System Proxy / TUN transitions),
+/// and automatically launches/heals `prometheus-daemon` if it is not yet running!
+#[tauri::command]
+async fn daemon_request(
+    method: String,
+    path: String,
+    body: Option<String>,
+) -> Result<DaemonHttpResponse, String> {
+    let upper_method = method.trim().to_ascii_uppercase();
+    match send_daemon_http_once(&upper_method, &path, body.as_deref()).await {
+        Ok(resp) => Ok(resp),
+        Err(first_err) => {
+            if path == "/api/shutdown" || DAEMON_TRANSITION_IN_PROGRESS.load(Ordering::SeqCst) {
+                return Err(format!("引擎正在重启或切换中: {}", first_err));
+            }
+            ensure_daemon_running().await?;
+            send_daemon_http_once(&upper_method, &path, body.as_deref())
+                .await
+                .map_err(|e| format!("无法连接本地路由引擎: {}", e))
+        }
+    }
 }
 
 /// Elevates `prometheus-daemon` via native macOS Administrator authorization prompt so `utun` can be created.
@@ -190,14 +427,18 @@ async fn ensure_daemon_running() -> Result<String, String> {
 async fn elevate_daemon_for_tun() -> Result<(), String> {
     let bin = resolve_daemon_binary()?;
     let cfg_path = AppConfig::default_config_path();
+    let log_path = daemon_log_path();
+
+    let transition_guard = DaemonTransitionGuard::acquire();
 
     // Stop unprivileged daemon cleanly first so BOTH port 19090 & 7890 are completely released
     shutdown_daemon_and_wait().await;
 
     let shell_cmd = format!(
-        "'{}' --config '{}' --enable-tun >/tmp/prometheus-daemon.log 2>&1 &",
+        "'{}' --config '{}' --enable-tun >>'{}' 2>&1 &",
         bin.display().to_string().replace('\'', "'\\''"),
-        cfg_path.display().to_string().replace('\'', "'\\''")
+        cfg_path.display().to_string().replace('\'', "'\\''"),
+        log_path.display().to_string().replace('\'', "'\\''")
     );
     let apple_script = format!(
         "do shell script \"{}\" with administrator privileges",
@@ -207,15 +448,24 @@ async fn elevate_daemon_for_tun() -> Result<(), String> {
     let status = Command::new("/usr/bin/osascript")
         .arg("-e")
         .arg(&apple_script)
-        .status()
-        .map_err(|e| format!("调用 macOS 提权授权框失败: {}", e))?;
+        .status();
+
+    let status = match status {
+        Ok(s) => s,
+        Err(e) => {
+            drop(transition_guard);
+            let _ = ensure_daemon_running().await;
+            return Err(format!("调用 macOS 提权授权框失败: {}", e));
+        }
+    };
 
     if !status.success() {
+        drop(transition_guard);
         let _ = ensure_daemon_running().await;
         return Err("已取消管理员授权，TUN 模式未开启".to_string());
     }
 
-    for _ in 0..40 {
+    for _ in 0..45 {
         tokio::time::sleep(Duration::from_millis(150)).await;
         if daemon_is_alive() {
             DAEMON_SHUTDOWN_SENT.store(false, Ordering::SeqCst);
@@ -223,7 +473,15 @@ async fn elevate_daemon_for_tun() -> Result<(), String> {
         }
     }
 
-    Err("特权守护进程启动超时，请检查 /tmp/prometheus-daemon.log".to_string())
+    drop(transition_guard);
+    if let Some(detail) = read_last_daemon_error() {
+        Err(format!("特权守护进程启动失败: {}", detail))
+    } else {
+        Err(format!(
+            "特权守护进程启动超时，请检查 {}",
+            log_path.display()
+        ))
+    }
 }
 
 #[tauri::command]
@@ -361,6 +619,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             ensure_daemon_running,
+            daemon_request,
             elevate_daemon_for_tun,
             check_app_update,
             download_and_install_update,

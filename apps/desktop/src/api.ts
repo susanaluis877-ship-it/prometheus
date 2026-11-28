@@ -25,7 +25,39 @@ export class ApiClientError extends Error {
   }
 }
 
+function isTauriRuntime(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+interface DaemonIpcResponse {
+  status: number;
+  body: string;
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  if (isTauriRuntime()) {
+    const method = init?.method ?? "GET";
+    const body = typeof init?.body === "string" ? init.body : null;
+    const ipcRes = await invoke<DaemonIpcResponse>("daemon_request", {
+      method,
+      path,
+      body,
+    });
+    if (ipcRes.status < 200 || ipcRes.status >= 300) {
+      let payload = { error: `HTTP ${ipcRes.status}`, code: "HTTP_ERROR" };
+      try {
+        payload = JSON.parse(ipcRes.body);
+      } catch {
+        // ignore
+      }
+      throw new ApiClientError(
+        payload.error || `请求失败 (${ipcRes.status})`,
+        payload.code
+      );
+    }
+    return JSON.parse(ipcRes.body) as T;
+  }
+
   const res = await fetch(`${DAEMON_HTTP}${path}`, {
     headers: {
       "Content-Type": "application/json",
@@ -46,11 +78,8 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   async ensureDaemon(): Promise<void> {
-    try {
-      await invoke("ensure_daemon_running");
-    } catch {
-      // Browser preview fallback
-    }
+    if (!isTauriRuntime()) return;
+    await invoke("ensure_daemon_running");
   },
 
   async elevateDaemonForTun(): Promise<void> {

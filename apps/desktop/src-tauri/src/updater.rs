@@ -927,6 +927,9 @@ pub async fn download_and_install_update_impl(app: AppHandle) -> Result<()> {
         format!("正在停止后台守护进程并更新 {}...", target_app.display()),
     );
 
+    // Block background auto-spawners while shutting down daemon & replacing `.app`
+    let _transition_guard = crate::DaemonTransitionGuard::acquire();
+
     // Snapshot & atomically flush the live daemon's authoritative `AppConfig` to disk (+ `.bak`)
     // BEFORE stopping the daemon or replacing `.app`, guaranteeing zero node/subscription loss!
     if crate::daemon_is_alive() {
@@ -954,16 +957,24 @@ pub async fn download_and_install_update_impl(app: AppHandle) -> Result<()> {
         format!("已更新至 v{}，正在自动重启...", info.latest_version),
     );
 
-    // Spawn detached relauncher so new `.app` starts cleanly right after current process exits
+    // Spawn detached relauncher that waits for THIS old process PID to completely exit
+    // before launching the new `.app`, preventing LaunchServices / `RunEvent::Exit` races!
+    let old_pid = std::process::id();
     let escaped_target = target_app.to_string_lossy().replace('\'', "'\\''");
+    let relaunch_script = format!(
+        "for i in $(seq 1 40); do kill -0 {pid} 2>/dev/null || break; sleep 0.1; done; sleep 0.25; open '{target}'",
+        pid = old_pid,
+        target = escaped_target
+    );
     let _ = Command::new("/bin/sh")
-        .args(["-c", &format!("sleep 0.7; open '{}'", escaped_target)])
+        .args(["-c", &relaunch_script])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn();
 
-    tokio::time::sleep(Duration::from_millis(180)).await;
+    crate::DAEMON_SHUTDOWN_SENT.store(true, AtomicOrdering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(120)).await;
     app.exit(0);
     Ok(())
 }

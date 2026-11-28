@@ -370,7 +370,16 @@ export default function TrayPopover() {
       };
       ws.onclose = () => {
         setWsConnected(false);
-        if (!closed) retry = setTimeout(connect, 1500);
+        if (!closed) {
+          retry = setTimeout(() => {
+            api
+              .ensureDaemon()
+              .catch(() => {})
+              .finally(() => {
+                if (!closed) connect();
+              });
+          }, 1500);
+        }
       };
       ws.onerror = () => ws?.close();
     };
