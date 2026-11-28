@@ -25,6 +25,24 @@ struct SavedDnsState {
     servers: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PreviousIpv6Mode {
+    Automatic,
+    LinkLocal,
+    Manual {
+        address: String,
+        prefix_len: String,
+        router: String,
+    },
+    Off,
+}
+
+#[derive(Debug, Clone)]
+struct SavedIpv6Entry {
+    service: String,
+    mode: PreviousIpv6Mode,
+}
+
 #[derive(Debug, Clone)]
 struct ActiveTunRouteState {
     tun_if_name: String,
@@ -38,6 +56,7 @@ struct ActiveTunRouteState {
 pub struct MacosNetManager {
     active_proxy_service: Mutex<Option<String>>,
     saved_dns: Mutex<Option<SavedDnsState>>,
+    saved_ipv6: Mutex<Vec<SavedIpv6Entry>>,
     tun_routes: Mutex<Option<ActiveTunRouteState>>,
 }
 
@@ -46,6 +65,7 @@ impl MacosNetManager {
         Self {
             active_proxy_service: Mutex::new(None),
             saved_dns: Mutex::new(None),
+            saved_ipv6: Mutex::new(Vec::new()),
             tun_routes: Mutex::new(None),
         }
     }
@@ -55,16 +75,17 @@ impl MacosNetManager {
     }
 
     /// Crash-recovery guard: if a previous run crashed (`kill -9`) leaving macOS DNS pointed
-    /// at our Fake-IP DNS server (`198.18.0.2`), automatically restore DHCP DNS (`Empty`).
+    /// at our Fake-IP DNS server (`198.18.0.2`), automatically restore DHCP DNS (`Empty`) and IPv6.
     pub fn recover_stale_dns(&self, fake_dns_ip: &str) {
         if let Ok((service, _)) = detect_active_network_service() {
             if let Ok(current) = get_current_dns_servers(&service) {
                 if current.len() == 1 && current[0] == fake_dns_ip {
                     warn!(
-                        "检测到上次异常退出的残留 DNS ({})，正在恢复 '{}' 为自动获取...",
+                        "检测到上次异常退出的残留 DNS ({})，正在恢复 '{}' 的 DNS 与 IPv6 为自动获取...",
                         fake_dns_ip, service
                     );
                     let _ = run_cmd("networksetup", &["-setdnsservers", &service, "Empty"]);
+                    let _ = run_cmd("networksetup", &["-setv6automatic", &service]);
                     flush_macos_dns_cache();
                 }
             }
@@ -155,8 +176,13 @@ impl MacosNetManager {
             servers: prev_servers,
         });
 
-        // 1. Update SystemConfiguration DNS FIRST so `configd` finishes touching `<service>`
-        //    before we attach `-ifscope` and split-tunnel kernel routes!
+        // 1. Disable IPv6 on active network service(s) & update SystemConfiguration DNS FIRST
+        //    so `configd` finishes all service reconfigurations before we attach kernel routes,
+        //    preventing native ISP IPv6 from bypassing the IPv4 Fake-IP TUN stack!
+        let disabled_v6 = disable_ipv6_for_tun(&service);
+        let disabled_v6_count = disabled_v6.len();
+        *self.saved_ipv6.lock() = disabled_v6;
+
         run_cmd("networksetup", &["-setdnsservers", &service, fake_dns_ip])?;
 
         // 2. Ensure `RTF_IFSCOPE` (`-ifscope`) routes exist on the physical interface (`default`,
@@ -214,12 +240,13 @@ impl MacosNetManager {
         flush_macos_dns_cache();
 
         info!(
-            "TUN 路由与 Fake-IP DNS ({}) 已就绪: TUN={}, 物理出口={} (网关={:?}, 节点直连旁路={} 条, 网络服务='{}')",
+            "TUN 路由与 Fake-IP DNS ({}) 已就绪: TUN={}, 物理出口={} (网关={:?}, 节点直连旁路={} 条, 已关闭 IPv6 服务={} 个, 主服务='{}')",
             fake_dns_ip,
             tun_if_name,
             phys_name,
             phys_gw_v4,
             added_bypass_ips.len(),
+            disabled_v6_count,
             service
         );
 
@@ -318,6 +345,44 @@ impl MacosNetManager {
         }
 
         self.restore_tun_dns();
+        self.restore_tun_ipv6();
+    }
+
+    pub fn restore_tun_ipv6(&self) {
+        let entries: Vec<SavedIpv6Entry> = self.saved_ipv6.lock().drain(..).collect();
+        for entry in entries {
+            let res = match entry.mode {
+                PreviousIpv6Mode::Automatic => {
+                    run_cmd("networksetup", &["-setv6automatic", &entry.service])
+                }
+                PreviousIpv6Mode::LinkLocal => {
+                    run_cmd("networksetup", &["-setv6LinkLocal", &entry.service])
+                }
+                PreviousIpv6Mode::Manual {
+                    ref address,
+                    ref prefix_len,
+                    ref router,
+                } => run_cmd(
+                    "networksetup",
+                    &[
+                        "-setv6manual",
+                        &entry.service,
+                        address,
+                        prefix_len,
+                        router,
+                    ],
+                ),
+                PreviousIpv6Mode::Off => Ok(()),
+            };
+            if let Err(e) = res {
+                warn!("恢复网络服务 '{}' 的 IPv6 配置失败: {:#}", entry.service, e);
+            } else {
+                info!(
+                    "已恢复 macOS 网络服务 '{}' 的原始 IPv6 模式 ({:?})",
+                    entry.service, entry.mode
+                );
+            }
+        }
     }
 
     pub fn restore_tun_dns(&self) {
@@ -486,6 +551,126 @@ fn detect_service_router_ipv4(service: &str) -> Option<Ipv4Addr> {
     None
 }
 
+fn parse_networksetup_ipv6_mode(info_text: &str) -> (PreviousIpv6Mode, bool) {
+    let mut mode_label: Option<String> = None;
+    let mut v6_addr: Option<String> = None;
+    let mut v6_prefix: Option<String> = None;
+    let mut v6_router: Option<String> = None;
+
+    for line in info_text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("IPv6:") {
+            mode_label = Some(rest.trim().to_string());
+        } else if let Some(rest) = trimmed.strip_prefix("IPv6 IP address:") {
+            let v = rest.trim();
+            if !v.is_empty() && !v.eq_ignore_ascii_case("none") {
+                v6_addr = Some(v.to_string());
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("IPv6 Prefix Length:") {
+            let v = rest.trim();
+            if !v.is_empty() && !v.eq_ignore_ascii_case("none") {
+                v6_prefix = Some(v.to_string());
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("IPv6 Router:") {
+            let v = rest.trim();
+            if !v.is_empty() && !v.eq_ignore_ascii_case("none") {
+                v6_router = Some(v.to_string());
+            }
+        }
+    }
+
+    let has_active_v6 = v6_addr.is_some() || v6_router.is_some();
+    let mode = match mode_label.as_deref().map(|s| s.to_ascii_lowercase()) {
+        Some(ref s) if s == "off" => PreviousIpv6Mode::Off,
+        Some(ref s) if s.contains("link") => PreviousIpv6Mode::LinkLocal,
+        Some(ref s) if s.contains("manual") => {
+            if let (Some(address), Some(prefix_len), Some(router)) = (v6_addr, v6_prefix, v6_router)
+            {
+                PreviousIpv6Mode::Manual {
+                    address,
+                    prefix_len,
+                    router,
+                }
+            } else {
+                PreviousIpv6Mode::Automatic
+            }
+        }
+        None => {
+            if let (Some(address), Some(prefix_len), Some(router)) = (v6_addr, v6_prefix, v6_router)
+            {
+                PreviousIpv6Mode::Manual {
+                    address,
+                    prefix_len,
+                    router,
+                }
+            } else {
+                PreviousIpv6Mode::Automatic
+            }
+        }
+        _ => PreviousIpv6Mode::Automatic,
+    };
+
+    (mode, has_active_v6)
+}
+
+/// Disables IPv6 on `primary_service` (and any secondary enabled service that currently holds an
+/// active IPv6 address/router) and returns their previous modes so `restore_tun_ipv6` restores
+/// only the services Prometheus actually modified.
+fn disable_ipv6_for_tun(primary_service: &str) -> Vec<SavedIpv6Entry> {
+    let mut candidate_services = vec![primary_service.to_string()];
+    if let Ok(out) = Command::new("networksetup")
+        .arg("-listallnetworkservices")
+        .output()
+    {
+        let text = String::from_utf8_lossy(&out.stdout);
+        for line in text.lines() {
+            let s = line.trim();
+            if s.is_empty()
+                || s.starts_with('*')
+                || s.starts_with("An asterisk")
+                || s == primary_service
+            {
+                continue;
+            }
+            candidate_services.push(s.to_string());
+        }
+    }
+
+    let mut saved = Vec::new();
+    for svc in candidate_services {
+        let Ok(info_out) = Command::new("networksetup")
+            .args(["-getinfo", &svc])
+            .output()
+        else {
+            continue;
+        };
+        if !info_out.status.success() {
+            continue;
+        }
+        let info_txt = String::from_utf8_lossy(&info_out.stdout);
+        let (prev_mode, has_active_v6) = parse_networksetup_ipv6_mode(&info_txt);
+        if prev_mode == PreviousIpv6Mode::Off {
+            continue;
+        }
+        if svc != primary_service && !has_active_v6 {
+            continue;
+        }
+        match run_cmd("networksetup", &["-setv6off", &svc]) {
+            Ok(()) => {
+                info!("TUN 模式已临时关闭网络服务 '{}' 的 IPv6 (原模式: {:?})", svc, prev_mode);
+                saved.push(SavedIpv6Entry {
+                    service: svc,
+                    mode: prev_mode,
+                });
+            }
+            Err(e) => {
+                warn!("关闭网络服务 '{}' 的 IPv6 失败: {:#}", svc, e);
+            }
+        }
+    }
+    saved
+}
+
 fn is_eligible_public_bypass_ipv4(ip: Ipv4Addr, fake_net: Option<Ipv4Net>) -> bool {
     if ip.is_loopback()
         || ip.is_private()
@@ -580,5 +765,53 @@ mod tests {
             Ipv4Addr::new(198, 19, 12, 34),
             fake_net
         ));
+    }
+
+    #[test]
+    fn test_parse_networksetup_ipv6_modes() {
+        let auto_txt = "\
+DHCP Configuration
+IP address: 192.168.1.30
+Subnet mask: 255.255.255.0
+Router: 192.168.1.1
+IPv6: Automatic
+IPv6 IP address: 240e:3b0:1234::5
+IPv6 Router: fe80::1
+";
+        assert_eq!(
+            parse_networksetup_ipv6_mode(auto_txt),
+            (PreviousIpv6Mode::Automatic, true)
+        );
+
+        let off_txt = "DHCP Configuration\nIP address: 192.168.1.30\nIPv6: Off\n";
+        assert_eq!(
+            parse_networksetup_ipv6_mode(off_txt),
+            (PreviousIpv6Mode::Off, false)
+        );
+
+        let ll_txt = "DHCP Configuration\nIPv6: LinkLocal\nIPv6 IP address: none\n";
+        assert_eq!(
+            parse_networksetup_ipv6_mode(ll_txt),
+            (PreviousIpv6Mode::LinkLocal, false)
+        );
+
+        let manual_txt = "\
+Manual Configuration
+IPv6: Manual
+IPv6 IP address: 2001:db8::10
+IPv6 Prefix Length: 64
+IPv6 Router: 2001:db8::1
+";
+        assert_eq!(
+            parse_networksetup_ipv6_mode(manual_txt),
+            (
+                PreviousIpv6Mode::Manual {
+                    address: "2001:db8::10".to_string(),
+                    prefix_len: "64".to_string(),
+                    router: "2001:db8::1".to_string(),
+                },
+                true
+            )
+        );
     }
 }

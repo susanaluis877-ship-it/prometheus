@@ -1595,7 +1595,7 @@ export default function App() {
                       className="mt-0.5 text-xs"
                       style={{ color: "var(--text-secondary)" }}
                     >
-                      通过 utun 与 Fake-IP 透明接管命令行与全部应用流量
+                      通过 utun 与 Fake-IP 透明接管全局流量（开启时自动关闭 IPv6 防绕流，关闭时自动恢复）
                     </div>
                   </div>
                   <ClaudeSwitch
@@ -4930,7 +4930,7 @@ function SettingsModal({
                     color: "var(--text-secondary)",
                   }}
                 >
-                  v{updateInfo?.current_version ?? "0.1.0-beta.3"}
+                  v{updateInfo?.current_version ?? "0.1.0-beta.4"}
                 </span>
                 {checkedUpToDate && !updateInfo?.has_update && (
                   <span className="text-[11px]" style={{ color: "var(--ok-text)" }}>
