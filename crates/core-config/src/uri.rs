@@ -128,6 +128,7 @@ fn parse_vless_uri(uri: &str) -> Result<OutboundConfig> {
         exit_ip: None,
         country_code: None,
         subscription_id: None,
+        detour: None,
     })
 }
 
@@ -200,6 +201,7 @@ fn parse_trojan_uri(uri: &str) -> Result<OutboundConfig> {
         exit_ip: None,
         country_code: None,
         subscription_id: None,
+        detour: None,
     })
 }
 
@@ -274,6 +276,7 @@ fn parse_ss_uri(uri: &str) -> Result<OutboundConfig> {
         exit_ip: None,
         country_code: None,
         subscription_id: None,
+        detour: None,
     })
 }
 
@@ -304,6 +307,7 @@ fn parse_socks5_uri(uri: &str) -> Result<OutboundConfig> {
         exit_ip: None,
         country_code: None,
         subscription_id: None,
+        detour: None,
     })
 }
 
@@ -334,6 +338,7 @@ fn parse_http_uri(uri: &str) -> Result<OutboundConfig> {
         exit_ip: None,
         country_code: None,
         subscription_id: None,
+        detour: None,
     })
 }
 

@@ -61,13 +61,25 @@ impl OutboundHandler for ShadowsocksOutbound {
         "shadowsocks"
     }
 
+    fn server_addr(&self) -> Option<&TargetAddr> {
+        Some(&self.server)
+    }
+
     async fn connect_tcp(&self, target: &TargetAddr) -> Result<BoxedStream> {
         let tcp_stream = self
             .dialer
             .dial_tcp_target(&self.server, &self.dns)
             .await
             .with_context(|| format!("连接 Shadowsocks 节点 '{}' 失败", self.name))?;
+        self.connect_tcp_over_stream(Box::new(tcp_stream), target)
+            .await
+    }
 
+    async fn connect_tcp_over_stream(
+        &self,
+        stream: BoxedStream,
+        target: &TargetAddr,
+    ) -> Result<BoxedStream> {
         let svr_addr = match &self.server {
             TargetAddr::Ip(ip, p) => ServerAddr::SocketAddr(SocketAddr::new(*ip, *p)),
             TargetAddr::Domain(d, p) => ServerAddr::DomainName(d.clone(), *p),
@@ -80,12 +92,8 @@ impl OutboundHandler for ShadowsocksOutbound {
             TargetAddr::Domain(domain, port) => SsAddress::DomainNameAddress(domain.clone(), *port),
         };
 
-        let proxy_stream = ProxyClientStream::from_stream(
-            self.ss_ctx.clone(),
-            tcp_stream,
-            &svr_cfg,
-            ss_target,
-        );
+        let proxy_stream =
+            ProxyClientStream::from_stream(self.ss_ctx.clone(), stream, &svr_cfg, ss_target);
 
         Ok(Box::new(proxy_stream))
     }

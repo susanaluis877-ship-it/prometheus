@@ -7,11 +7,12 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use core_config::uri::parse_proxy_uri;
 use core_config::{
-    AppConfig, OutboundConfig, RoutingMode, SubDefaultMode, SubInternalRule, SUB_AUTO_FASTEST,
+    AppConfig, BuiltinRulesConfig, OutboundConfig, RoutingMode, SubDefaultMode, SubInternalRule,
+    SUB_AUTO_FASTEST,
 };
 use core_engine::{
-    ConnectionRecord, Engine, EngineStatus, NodeProbeResult, RouterEvent, SubscriptionSyncSummary,
-    TelemetryEvent,
+    BuiltinRulesetStatus, ConnectionRecord, Engine, EngineStatus, NodeProbeResult, RouterEvent,
+    SubscriptionSyncSummary, TelemetryEvent,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -101,6 +102,7 @@ async fn main() -> Result<()> {
             post(post_sub_default_exit),
         )
         .route("/api/subscriptions/rules", post(post_sub_internal_rules))
+        .route("/api/subscriptions/detour", post(post_sub_detour))
         // Event Center APIs
         .route("/api/events", get(get_events))
         .route("/api/events/resolve-rebind", post(post_event_rebind))
@@ -108,8 +110,14 @@ async fn main() -> Result<()> {
             "/api/events/resolve-same-region",
             post(post_event_same_region),
         )
+        .route("/api/events/retry-relay", post(post_event_retry_relay))
         .route("/api/events/dismiss", post(post_event_dismiss))
         .route("/api/events/clear-resolved", post(post_events_clear))
+        .route("/api/rules/builtin", post(post_builtin_rules))
+        .route(
+            "/api/rules/builtin/refresh",
+            post(post_refresh_builtin_rulesets),
+        )
         .route("/api/rules/test", post(post_test_rule))
         .route("/api/shutdown", post(post_shutdown))
         .route("/ws/events", get(ws_events))
@@ -513,6 +521,25 @@ async fn post_sub_internal_rules(
 }
 
 #[derive(Deserialize)]
+struct SubDetourReq {
+    id: String,
+    #[serde(default)]
+    detour: Option<String>,
+}
+
+async fn post_sub_detour(
+    State(st): State<DaemonState>,
+    Json(req): Json<SubDetourReq>,
+) -> std::result::Result<Json<AppConfig>, ApiError> {
+    let cfg = st
+        .engine
+        .set_subscription_detour(&req.id, req.detour)
+        .await
+        .map_err(ApiError::from_anyhow)?;
+    Ok(Json(cfg))
+}
+
+#[derive(Deserialize)]
 struct ResolveRebindReq {
     event_id: String,
     new_target: String,
@@ -570,8 +597,43 @@ async fn post_event_dismiss(
     Json(st.engine.dismiss_event(&req.event_id))
 }
 
+async fn post_event_retry_relay(
+    State(st): State<DaemonState>,
+    Json(req): Json<EventIdReq>,
+) -> std::result::Result<Json<Vec<RouterEvent>>, ApiError> {
+    let events = st
+        .engine
+        .retry_relay_event(&req.event_id)
+        .await
+        .map_err(ApiError::from_anyhow)?;
+    Ok(Json(events))
+}
+
 async fn post_events_clear(State(st): State<DaemonState>) -> Json<Vec<RouterEvent>> {
     Json(st.engine.clear_resolved_events())
+}
+
+async fn post_builtin_rules(
+    State(st): State<DaemonState>,
+    Json(req): Json<BuiltinRulesConfig>,
+) -> std::result::Result<Json<AppConfig>, ApiError> {
+    let cfg = st
+        .engine
+        .set_builtin_rules(req)
+        .await
+        .map_err(ApiError::from_anyhow)?;
+    Ok(Json(cfg))
+}
+
+async fn post_refresh_builtin_rulesets(
+    State(st): State<DaemonState>,
+) -> std::result::Result<Json<BuiltinRulesetStatus>, ApiError> {
+    let st_info = st
+        .engine
+        .refresh_builtin_rulesets()
+        .await
+        .map_err(ApiError::from_anyhow)?;
+    Ok(Json(st_info))
 }
 
 #[derive(Deserialize)]

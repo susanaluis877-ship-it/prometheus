@@ -209,6 +209,7 @@ pub async fn start_tun_inbound(
         let udp_tx = Arc::new(tokio::sync::Mutex::new(udp_tx));
         let dns_udp = dns.clone();
         let dialer_udp = dialer.clone();
+        let disp_udp = dispatcher.clone();
 
         tasks.push(tokio::spawn(async move {
             loop {
@@ -226,7 +227,9 @@ pub async fn start_tun_inbound(
                                     let _ = tx_handle.lock().await.send((reply, dst_addr, src_addr)).await;
                                 }
                             });
-                        } else if !dns_udp.fake_pool().is_fake_ip(dst_addr.ip()) {
+                        } else if !dns_udp.fake_pool().is_fake_ip(dst_addr.ip())
+                            && disp_udp.allow_udp_datagram(src_addr, dst_addr)
+                        {
                             let d_ref = dialer_udp.clone();
                             tokio::spawn(async move {
                                 if let Ok(out_sock) = d_ref.bind_udp_socket(dst_addr.is_ipv6(), dst_addr.ip().is_loopback()) {

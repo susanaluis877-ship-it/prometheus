@@ -5,6 +5,7 @@ use core_config::clash::{parse_disposition_filename, parse_subscription_userinfo
 use core_config::{SubscriptionUserInfo, TargetAddr};
 use core_dns::DnsEngine;
 use core_outbound::dialer::ProtectedDialer;
+use core_outbound::{BoxedStream, OutboundManager};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
 use std::collections::HashMap;
@@ -149,6 +150,169 @@ pub async fn fetch_subscription_url(
     }
 
     bail!("订阅 URL 重定向次数超过上限 ({})", MAX_REDIRECTS)
+}
+
+/// Downloads a plain UTF-8 text resource (such as authoritative `Loyalsoldier` GeoIP/GeoSite files),
+/// attempting via `preferred_proxy` first (when configured) and seamlessly falling back to
+/// `ProtectedDialer` direct connection.
+pub async fn fetch_text_url_via_proxy_or_direct(
+    raw_url: &str,
+    preferred_proxy: Option<&str>,
+    outbounds: &OutboundManager,
+    dialer: &ProtectedDialer,
+    dns: &DnsEngine,
+) -> Result<String> {
+    let mut current_url = Url::parse(raw_url.trim()).context("无效的规则库 URL 格式")?;
+
+    for _ in 0..=MAX_REDIRECTS {
+        let scheme = current_url.scheme().to_ascii_lowercase();
+        let is_https = match scheme.as_str() {
+            "https" => true,
+            "http" => false,
+            other => bail!("不支持的 URL 协议: {}", other),
+        };
+
+        let host = current_url
+            .host_str()
+            .ok_or_else(|| anyhow!("URL 缺少主机名"))?
+            .trim_matches(|c| c == '[' || c == ']')
+            .to_string();
+        let port = current_url.port().unwrap_or(if is_https { 443 } else { 80 });
+
+        let target = match host.parse::<IpAddr>() {
+            Ok(ip) => TargetAddr::Ip(ip, port),
+            Err(_) => TargetAddr::Domain(host.clone(), port),
+        };
+
+        let mut transport: Option<BoxedStream> = None;
+        if let Some(proxy_name) = preferred_proxy
+            .map(str::trim)
+            .filter(|p| !p.is_empty() && !matches!(*p, "DIRECT" | "REJECT"))
+        {
+            if let Some(sub_rt) = outbounds.get_subscription_by_name(proxy_name) {
+                if let Ok((h, desc)) = outbounds.pick_sub_default_node(&sub_rt) {
+                    if let Ok(Ok((s, _))) = tokio::time::timeout(
+                        Duration::from_secs(6),
+                        outbounds.connect_handler_with_detour(
+                            true,
+                            &sub_rt.config.id,
+                            &sub_rt.config.name,
+                            &desc,
+                            &h,
+                            sub_rt.config.detour.as_deref(),
+                            &target,
+                            0,
+                        ),
+                    )
+                    .await
+                    {
+                        transport = Some(s);
+                    }
+                }
+            } else if let Some(top_h) = outbounds.get_top_node(proxy_name) {
+                let top_detour = outbounds.get_top_detour(proxy_name);
+                let top_id = OutboundManager::top_node_key(proxy_name);
+                if let Ok(Ok((s, _))) = tokio::time::timeout(
+                    Duration::from_secs(6),
+                    outbounds.connect_handler_with_detour(
+                        false,
+                        &top_id,
+                        proxy_name,
+                        proxy_name,
+                        &top_h,
+                        top_detour.as_deref(),
+                        &target,
+                        0,
+                    ),
+                )
+                .await
+                {
+                    transport = Some(s);
+                }
+            }
+        }
+
+        let stream: BoxedStream = match transport {
+            Some(s) => s,
+            None => {
+                let tcp = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    dialer.dial_tcp_target(&target, dns),
+                )
+                .await
+                .map_err(|_| anyhow!("连接规则库服务器超时: {}", host))??;
+                Box::new(tcp)
+            }
+        };
+
+        let mut path_and_query = current_url.path().to_string();
+        if path_and_query.is_empty() {
+            path_and_query.push('/');
+        }
+        if let Some(q) = current_url.query() {
+            path_and_query.push('?');
+            path_and_query.push_str(q);
+        }
+
+        let host_header = match (is_https, port) {
+            (true, 443) | (false, 80) => host.clone(),
+            _ => format!("{}:{}", host, port),
+        };
+
+        let raw_resp = if is_https {
+            let mut root_store = RootCertStore::empty();
+            root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            let mut tls_cfg = ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()?
+            .with_root_certificates(root_store)
+            .with_no_client_auth();
+            tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+
+            let connector = TlsConnector::from(Arc::new(tls_cfg));
+            let sni = ServerName::try_from(host.clone())
+                .map_err(|_| anyhow!("无效的 TLS SNI: {}", host))?;
+            let tls_stream =
+                tokio::time::timeout(Duration::from_secs(10), connector.connect(sni, stream))
+                    .await
+                    .map_err(|_| anyhow!("规则库服务器 TLS 握手超时: {}", host))??;
+            send_and_read_http11(tls_stream, &path_and_query, &host_header).await?
+        } else {
+            send_and_read_http11(stream, &path_and_query, &host_header).await?
+        };
+
+        let parsed = parse_http11_response(&raw_resp)?;
+        if matches!(parsed.status, 301 | 302 | 303 | 307 | 308) {
+            let loc = parsed
+                .headers
+                .get("location")
+                .ok_or_else(|| anyhow!("规则库重定向缺少 Location 响应头"))?;
+            current_url = current_url
+                .join(loc.trim())
+                .with_context(|| format!("无效的重定向地址: {}", loc))?;
+            continue;
+        }
+
+        if !(200..300).contains(&parsed.status) {
+            bail!("下载规则库失败 ({}): HTTP {}", host, parsed.status);
+        }
+
+        let body_bytes = if parsed
+            .headers
+            .get("transfer-encoding")
+            .map(|v| v.to_ascii_lowercase().contains("chunked"))
+            .unwrap_or(false)
+        {
+            decode_chunked_body(&parsed.body)?
+        } else {
+            parsed.body
+        };
+
+        return String::from_utf8(body_bytes).context("规则库响应不是有效的 UTF-8 文本");
+    }
+
+    bail!("规则库 URL 重定向次数超过上限 ({})", MAX_REDIRECTS)
 }
 
 async fn send_and_read_http11<S>(mut stream: S, path_query: &str, host_hdr: &str) -> Result<Vec<u8>>

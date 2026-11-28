@@ -36,6 +36,7 @@ import {
 } from "./latency";
 import type {
   AppConfig,
+  BuiltinRulesConfig,
   ConnectionRecord,
   EngineStatus,
   LatencyDisplayMode,
@@ -356,6 +357,15 @@ function formatCompactProcessPath(procPath?: string | null): string {
 
 function formatMatchedRuleShort(rawRule: string): string {
   const trimmed = rawRule.trim();
+  if (trimmed.startsWith("[内置]")) {
+    if (trimmed.includes("PRIVATE-NET")) return "内置 · 局域网直连";
+    if (trimmed.includes("CATEGORY-ADS")) return "内置 · 广告拦截";
+    if (trimmed.includes("APPLE-CN")) return "内置 · Apple大陆直连";
+    if (trimmed.includes("GEOSITE,CN")) return "内置 · 大陆域名直连";
+    if (trimmed.includes("GEOIP,CN")) return "内置 · 大陆IP直连";
+    if (trimmed.includes("PROTOCOL,QUIC")) return "内置 · QUIC阻断";
+    return trimmed;
+  }
   if (trimmed.startsWith("FINAL,") || trimmed.startsWith("MATCH,")) {
     return "FINAL · 默认兜底";
   }
@@ -373,6 +383,122 @@ function formatMatchedRuleShort(rawRule: string): string {
     return `${parts[0]} · ${parts[1]}`;
   }
   return trimmed;
+}
+
+export interface DetourCandidate {
+  name: string;
+  kind: "node" | "sub";
+}
+
+const DEFAULT_BUILTIN_RULES: BuiltinRulesConfig = {
+  private_direct: true,
+  reject_ads: false,
+  apple_cn_direct: true,
+  geosite_cn_direct: true,
+  geoip_cn_direct: true,
+  block_quic: false,
+};
+
+const BUILTIN_RULE_ITEMS: ReadonlyArray<{
+  key: keyof BuiltinRulesConfig;
+  priority: number;
+  title: string;
+  expr: string;
+  target: "DIRECT" | "REJECT";
+  description: string;
+}> = [
+  {
+    key: "private_direct",
+    priority: 1,
+    title: "局域网与私有地址直连",
+    expr: "PRIVATE-NET",
+    target: "DIRECT",
+    description:
+      "覆盖 RFC1918 (10/8、172.16/12、192.168/16)、CGNAT (100.64/10)、链路本地与 .local / .lan 域名，保障内网设备、NAS 与路由器管理页直连互通。",
+  },
+  {
+    key: "reject_ads",
+    priority: 2,
+    title: "广告与追踪域名拦截",
+    expr: "GEOSITE,CATEGORY-ADS",
+    target: "REJECT",
+    description:
+      "基于权威广告规则集在建连前直接拦截常见网页广告、移动 SDK 埋点与遥测追踪域名。",
+  },
+  {
+    key: "apple_cn_direct",
+    priority: 3,
+    title: "Apple 大陆 CDN 服务直连",
+    expr: "GEOSITE,APPLE-CN",
+    target: "DIRECT",
+    description:
+      "仅精确匹配 Apple 中国大陆镜像与软件更新 CDN 域名，加速 App Store 与系统更新下载，不影响 Apple Intelligence 等海外服务。",
+  },
+  {
+    key: "geosite_cn_direct",
+    priority: 4,
+    title: "中国大陆常见域名直连",
+    expr: "GEOSITE,CN",
+    target: "DIRECT",
+    description:
+      "覆盖 .cn 顶级域及 Loyalsoldier 大陆权威域名白名单（纯域名匹配、零 DNS 查询）；归属不明或海外域名直接交由自定义规则处理。",
+  },
+  {
+    key: "geoip_cn_direct",
+    priority: 5,
+    title: "中国大陆 IP 网段直连",
+    expr: "GEOIP,CN,no-resolve",
+    target: "DIRECT",
+    description:
+      "仅当连接目标本身已是纯 IP 且命中大陆权威 CIDR 网段时直连；对域名请求严格启用 no-resolve，绝不触发本地 DNS 解析以防泄漏。",
+  },
+  {
+    key: "block_quic",
+    priority: 6,
+    title: "QUIC (UDP 443) 阻断降级",
+    expr: "PROTOCOL,QUIC",
+    target: "REJECT",
+    description:
+      "在 TUN 模式下拦截 UDP 443 端口的 HTTP/3 (QUIC) 流量，促使浏览器平滑回退至受完整分流规则精准接管的 TCP HTTPS。",
+  },
+];
+
+/// Returns all valid first-class upstream jump candidates for `ownerName`, filtering out self-loops,
+/// directed cycles (`A -> B -> A`), and chains that would exceed the 4-hop engine limit.
+function computeValidDetourTargets(
+  ownerName: string | null,
+  outbounds: OutboundConfig[],
+  subscriptions: SubscriptionConfig[]
+): DetourCandidate[] {
+  const detourMap = new Map<string, string>();
+  const all: DetourCandidate[] = [];
+
+  for (const s of subscriptions) {
+    all.push({ name: s.name, kind: "sub" });
+    if (s.detour?.trim()) detourMap.set(s.name, s.detour.trim());
+  }
+  for (const o of outbounds) {
+    all.push({ name: o.name, kind: "node" });
+    if (o.detour?.trim()) detourMap.set(o.name, o.detour.trim());
+  }
+
+  return all.filter((cand) => {
+    if (ownerName && cand.name === ownerName) return false;
+    let cur: string | undefined = cand.name;
+    let hops = 1;
+    const seen = new Set<string>();
+    if (ownerName) seen.add(ownerName);
+
+    while (cur) {
+      if (seen.has(cur) || hops > 4) return false;
+      seen.add(cur);
+      const next = detourMap.get(cur);
+      if (!next) break;
+      hops += 1;
+      cur = next;
+    }
+    return true;
+  });
 }
 
 function applyResolvedDomTheme(isDark: boolean) {
@@ -428,7 +554,8 @@ export default function App() {
   const [subRuleTarget, setSubRuleTarget] = useState("AUTO");
   const [subRuleFailover, setSubRuleFailover] = useState<RuleFailoverPolicy>("reject");
 
-  // Top-Level Rules Composer & Collapsible Tester
+  // Top-Level Rules Sub-Tab (`custom` vs `builtin`), Composer & Collapsible Tester
+  const [rulesSubTab, setRulesSubTab] = useState<"custom" | "builtin">("custom");
   const [showRuleTester, setShowRuleTester] = useState(false);
   const [simTarget, setSimTarget] = useState("https://claude.ai");
   const [simProcess, setSimProcess] = useState("");
@@ -667,6 +794,23 @@ export default function App() {
     [events]
   );
 
+  const effectiveBuiltinRules: BuiltinRulesConfig = useMemo(
+    () => ({
+      ...DEFAULT_BUILTIN_RULES,
+      ...(config?.builtin_rules ?? {}),
+    }),
+    [config]
+  );
+
+  const enabledBuiltinCount = useMemo(
+    () =>
+      BUILTIN_RULE_ITEMS.reduce(
+        (acc, item) => acc + (effectiveBuiltinRules[item.key] ? 1 : 0),
+        0
+      ),
+    [effectiveBuiltinRules]
+  );
+
   const filteredConnections = useMemo(() => {
     const q = connFilter.trim().toLowerCase();
     if (!q) return connections;
@@ -823,7 +967,12 @@ export default function App() {
     });
     const nextCfg: AppConfig = {
       ...config,
-      outbounds: config.outbounds.filter((o) => o.name !== name),
+      outbounds: config.outbounds
+        .filter((o) => o.name !== name)
+        .map((o) => (o.detour === name ? { ...o, detour: undefined } : o)),
+      subscriptions: (config.subscriptions ?? []).map((s) =>
+        s.detour === name ? { ...s, detour: undefined } : s
+      ),
       rules: updatedRules,
     };
     try {
@@ -847,9 +996,19 @@ export default function App() {
       notify("err", "节点名称不能为空");
       return;
     }
-    const nextOutbounds = config.outbounds.map((o) =>
-      o.name === originalName ? updatedNode : o
-    );
+    const nextOutbounds = config.outbounds.map((o) => {
+      if (o.name === originalName) return updatedNode;
+      if (newName !== originalName && o.detour === originalName) {
+        return { ...o, detour: newName };
+      }
+      return o;
+    });
+    const nextSubscriptions =
+      newName === originalName
+        ? config.subscriptions
+        : (config.subscriptions ?? []).map((s) =>
+            s.detour === originalName ? { ...s, detour: newName } : s
+          );
     const nextRules =
       newName === originalName
         ? config.rules
@@ -865,11 +1024,84 @@ export default function App() {
       ...config,
       selected_global: nextGlobal,
       outbounds: nextOutbounds,
+      subscriptions: nextSubscriptions,
       rules: nextRules,
     });
     setConfig(saved);
+    setEvents(await api.getEvents());
     setOpenedPeer({ kind: "node", name: newName });
     notify("ok", `已保存节点「${newName}」配置`);
+  };
+
+  const handleSubDetourChange = async (subId: string, detour: string | null) => {
+    try {
+      setConfig(await api.setSubscriptionDetour(subId, detour));
+      setEvents(await api.getEvents());
+      notify(
+        "ok",
+        detour ? `已设置前置跳板为「${detour}」` : "已关闭前置跳板（恢复本地直连）"
+      );
+    } catch (err: unknown) {
+      notify("err", err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleToggleBuiltinRule = async (key: keyof BuiltinRulesConfig) => {
+    const next: BuiltinRulesConfig = {
+      ...effectiveBuiltinRules,
+      [key]: !effectiveBuiltinRules[key],
+    };
+    setBusyAction(`builtin-${key}`);
+    try {
+      setConfig(await api.saveBuiltinRules(next));
+      const item = BUILTIN_RULE_ITEMS.find((x) => x.key === key);
+      if (item) {
+        notify("ok", `${next[key] ? "已开启" : "已关闭"}内置规则「${item.title}」`);
+      }
+    } catch (err: unknown) {
+      notify("err", err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleRefreshBuiltinRulesets = async () => {
+    setBusyAction("refresh-builtin-db");
+    try {
+      const dbStatus = await api.refreshBuiltinRulesets();
+      setStatus((prev) => (prev ? { ...prev, builtin_ruleset: dbStatus } : prev));
+      notify(
+        "ok",
+        `权威规则库已更新并校验通过（大陆域名 ${dbStatus.geosite_cn_count.toLocaleString()} 条 · 大陆网段 ${dbStatus.geoip_cn_count.toLocaleString()} 条）`
+      );
+    } catch (err: unknown) {
+      notify("err", err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleRetryRelayEvent = async (evt: RouterEvent) => {
+    setBusyAction(`evt-${evt.id}`);
+    try {
+      const nextEvents = await api.retryRelayEvent(evt.id);
+      setEvents(nextEvents);
+      setStatus(await api.getStatus());
+      notify("ok", `前置跳板「${evt.failed_node}」已恢复连通，熔断冷却已解除`);
+    } catch (err: unknown) {
+      notify("err", err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleDismissEvent = async (eventId: string) => {
+    try {
+      setEvents(await api.dismissEvent(eventId));
+      setStatus(await api.getStatus());
+    } catch (err: unknown) {
+      notify("err", err instanceof Error ? err.message : String(err));
+    }
   };
 
   const handleRefreshSubscription = async (subId: string) => {
@@ -1404,8 +1636,68 @@ export default function App() {
                 )}
               </header>
 
-              {/* Contextual Actionable Alert: ONLY surfaces when an internal rule actually needs user decision! */}
+              {/* Contextual Actionable Alert: ONLY surfaces when a relay fallback or internal rule needs attention! */}
               {unresolvedEvents.map((evt) => {
+                if (evt.kind === "relay-fallback-direct") {
+                  return (
+                    <div
+                      key={evt.id}
+                      className="cl-card p-4 text-xs"
+                      style={{ borderColor: "rgba(217, 119, 6, 0.42)" }}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 font-medium">
+                          <AlertCircle
+                            className="h-4 w-4 shrink-0"
+                            style={{ color: "#d97706" }}
+                          />
+                          <span>
+                            链式代理跳板降级告警 ·{" "}
+                            <code className="font-mono">{evt.rule_expr}</code>
+                          </span>
+                        </div>
+                        {evt.blocked_hits > 0 && (
+                          <span
+                            className="cl-pill shrink-0 whitespace-nowrap px-2 py-0.5 font-mono text-[10px]"
+                            style={{
+                              color: "#b45309",
+                              backgroundColor: "rgba(217, 119, 6, 0.12)",
+                              borderColor: "rgba(217, 119, 6, 0.28)",
+                            }}
+                          >
+                            已降级直连 {evt.blocked_hits} 次
+                          </span>
+                        )}
+                      </div>
+
+                      <p
+                        className="mt-1.5 leading-relaxed"
+                        style={{ color: "var(--text-secondary)" }}
+                      >
+                        {evt.message}
+                      </p>
+
+                      <div className="mt-3 flex flex-wrap items-center gap-2">
+                        <button
+                          disabled={busyAction === `evt-${evt.id}`}
+                          onClick={() => handleRetryRelayEvent(evt)}
+                          className="cl-btn-primary whitespace-nowrap px-3 py-1.5"
+                        >
+                          {busyAction === `evt-${evt.id}`
+                            ? "正在探测跳板..."
+                            : `探测并恢复跳板 (${evt.failed_node})`}
+                        </button>
+                        <button
+                          onClick={() => handleDismissEvent(evt.id)}
+                          className="cl-btn-secondary whitespace-nowrap px-3 py-1.5"
+                        >
+                          已知晓
+                        </button>
+                      </div>
+                    </div>
+                  );
+                }
+
                 const sub = subscriptions.find((s) => s.id === evt.subscription_id);
                 const evtGroups = sub
                   ? groupSubNodesByRegion(sub, status?.node_telemetry, latencyMode)
@@ -1709,6 +2001,11 @@ export default function App() {
                 /* LEVEL 2B: FULL-WIDTH STANDALONE NODE WORKSPACE */
                 <StandaloneNodeDetailPane
                   node={activeStandaloneNode}
+                  detourOptions={computeValidDetourTargets(
+                    activeStandaloneNode.name,
+                    outbounds,
+                    subscriptions
+                  )}
                   telemetry={status?.node_telemetry?.[`top::${activeStandaloneNode.name}`]}
                   latencyMode={latencyMode}
                   isTesting={!!testingKeys[`top::${activeStandaloneNode.name}`]}
@@ -1765,6 +2062,11 @@ export default function App() {
                     (activeSub.user_info?.upload_bytes ?? 0) +
                     (activeSub.user_info?.download_bytes ?? 0);
                   const totalBytes = activeSub.user_info?.total_bytes ?? 0;
+                  const validSubDetours = computeValidDetourTargets(
+                    activeSub.name,
+                    outbounds,
+                    subscriptions
+                  );
 
                   return (
                     <div className="flex min-h-0 flex-1 flex-col space-y-4">
@@ -1858,57 +2160,86 @@ export default function App() {
                           </p>
                         </div>
 
-                        <div className="flex items-center gap-2 text-xs">
-                          <span
-                            className="shrink-0 whitespace-nowrap"
-                            style={{ color: "var(--text-secondary)" }}
-                          >
-                            默认出口
-                          </span>
-                          <select
-                            value={
-                              activeSub.default_mode === "auto-fastest"
-                                ? "__AUTO__"
-                                : activeSub.selected_node ??
-                                  activeSub.nodes[0]?.name ??
-                                  "__AUTO__"
-                            }
-                            onChange={(e) => {
-                              if (e.target.value === "__AUTO__") {
-                                handleSubDefaultChange(
+                        <div className="flex flex-wrap items-center gap-3 text-xs">
+                          <div className="flex items-center gap-2">
+                            <span
+                              className="shrink-0 whitespace-nowrap"
+                              style={{ color: "var(--text-secondary)" }}
+                            >
+                              前置跳板
+                            </span>
+                            <select
+                              value={activeSub.detour ?? ""}
+                              onChange={(e) =>
+                                handleSubDetourChange(
                                   activeSub.id,
-                                  "auto-fastest",
-                                  null
-                                );
-                              } else {
-                                handleSubDefaultChange(
-                                  activeSub.id,
-                                  "manual",
-                                  e.target.value
-                                );
+                                  e.target.value || null
+                                )
                               }
-                            }}
-                            className="cl-select max-w-[280px] truncate px-3 py-1.5 text-xs font-medium"
-                          >
-                            <option value="__AUTO__">
-                              自动最快 (
-                              {status?.sub_active_defaults?.[activeSub.id] ?? "URL-Test"}
-                              )
-                            </option>
-                            {regionGroups.map((rg) => (
-                              <optgroup
-                                key={rg.code}
-                                label={`${rg.label} (${rg.nodes.length})`}
-                              >
-                                {rg.nodes.map((it) => (
-                                  <option key={it.node.name} value={it.node.name}>
-                                    {it.node.name}
-                                    {it.latencyMs != null ? ` (${it.latencyMs}ms)` : ""}
-                                  </option>
-                                ))}
-                              </optgroup>
-                            ))}
-                          </select>
+                              title="链式代理：先通过所选一等公民节点或订阅建立前置隧道，跳板不可达时自动降级直连并告警"
+                              className="cl-select max-w-[200px] truncate px-2.5 py-1.5 text-xs font-medium"
+                            >
+                              <option value="">无（本地直连）</option>
+                              {validSubDetours.map((cand) => (
+                                <option key={cand.name} value={cand.name}>
+                                  {cand.name} ({cand.kind === "sub" ? "订阅" : "节点"})
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+
+                          <div className="flex items-center gap-2">
+                            <span
+                              className="shrink-0 whitespace-nowrap"
+                              style={{ color: "var(--text-secondary)" }}
+                            >
+                              默认出口
+                            </span>
+                            <select
+                              value={
+                                activeSub.default_mode === "auto-fastest"
+                                  ? "__AUTO__"
+                                  : activeSub.selected_node ??
+                                    activeSub.nodes[0]?.name ??
+                                    "__AUTO__"
+                              }
+                              onChange={(e) => {
+                                if (e.target.value === "__AUTO__") {
+                                  handleSubDefaultChange(
+                                    activeSub.id,
+                                    "auto-fastest",
+                                    null
+                                  );
+                                } else {
+                                  handleSubDefaultChange(
+                                    activeSub.id,
+                                    "manual",
+                                    e.target.value
+                                  );
+                                }
+                              }}
+                              className="cl-select max-w-[240px] truncate px-3 py-1.5 text-xs font-medium"
+                            >
+                              <option value="__AUTO__">
+                                自动最快 (
+                                {status?.sub_active_defaults?.[activeSub.id] ?? "URL-Test"}
+                                )
+                              </option>
+                              {regionGroups.map((rg) => (
+                                <optgroup
+                                  key={rg.code}
+                                  label={`${rg.label} (${rg.nodes.length})`}
+                                >
+                                  {rg.nodes.map((it) => (
+                                    <option key={it.node.name} value={it.node.name}>
+                                      {it.node.name}
+                                      {it.latencyMs != null ? ` (${it.latencyMs}ms)` : ""}
+                                    </option>
+                                  ))}
+                                </optgroup>
+                              ))}
+                            </select>
+                          </div>
                         </div>
                       </header>
 
@@ -2353,6 +2684,11 @@ export default function App() {
                                             {ruleCount} 条二次规则
                                           </span>
                                         )}
+                                        {sub.detour && (
+                                          <span className="cl-pill-accent whitespace-nowrap px-2 py-0.5 font-mono text-[10.5px]">
+                                            前置跳板 · {sub.detour}
+                                          </span>
+                                        )}
                                       </div>
 
                                       <div
@@ -2502,6 +2838,11 @@ export default function App() {
                                           {formatCountry(cc)}
                                         </span>
                                       )}
+                                      {node.detour && (
+                                        <span className="cl-pill-accent whitespace-nowrap px-2 py-0.5 font-mono text-[10.5px]">
+                                          前置跳板 · {node.detour}
+                                        </span>
+                                      )}
                                     </div>
 
                                     <div
@@ -2568,24 +2909,47 @@ export default function App() {
           )}
 
           {/* ==============================================================
-              VIEW 3: TOP-LEVEL ROUTING RULES (Aligned Grid + Inline Editing + Composer)
+              VIEW 3: TOP-LEVEL ROUTING RULES (Custom Rules | Built-in Rules)
              ============================================================== */}
           {tab === "rules" && (
             <div className="mx-auto w-full max-w-4xl space-y-5 pt-2">
-              <header className="flex items-center justify-between">
+              <header className="flex flex-wrap items-center justify-between gap-3">
                 <div>
                   <h2 className="cl-heading text-2xl font-medium">分流规则</h2>
                   <p className="mt-1 text-xs" style={{ color: "var(--text-secondary)" }}>
-                    一级路由按顺序匹配，点击任意规则右侧的编辑图标或出站标签即可修改（含 FINAL 兜底出站）
+                    执行优先级：本机回环保护 → 已开启的内置规则 → 自定义规则 → FINAL 兜底
                   </p>
                 </div>
-                <button
-                  onClick={() => setShowRuleTester((v) => !v)}
-                  className="cl-btn-secondary flex items-center gap-1.5 px-3 py-1.5 text-xs"
-                >
-                  <FlaskConical className="h-3.5 w-3.5" />
-                  <span>{showRuleTester ? "收起模拟" : "模拟测试"}</span>
-                </button>
+
+                <div className="flex items-center gap-2">
+                  <div className="cl-segmented inline-flex text-xs">
+                    <button
+                      type="button"
+                      data-active={rulesSubTab === "custom"}
+                      onClick={() => setRulesSubTab("custom")}
+                      className="cl-segmented-item whitespace-nowrap px-3.5 py-1.5 font-medium"
+                    >
+                      自定义规则 ({config?.rules.length ?? 0})
+                    </button>
+                    <button
+                      type="button"
+                      data-active={rulesSubTab === "builtin"}
+                      onClick={() => setRulesSubTab("builtin")}
+                      className="cl-segmented-item whitespace-nowrap px-3.5 py-1.5 font-medium"
+                    >
+                      内置规则 ({enabledBuiltinCount}/{BUILTIN_RULE_ITEMS.length})
+                    </button>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => setShowRuleTester((v) => !v)}
+                    className="cl-btn-secondary flex items-center gap-1.5 whitespace-nowrap px-3 py-1.5 text-xs"
+                  >
+                    <FlaskConical className="h-3.5 w-3.5" />
+                    <span>{showRuleTester ? "收起模拟" : "模拟测试"}</span>
+                  </button>
+                </div>
               </header>
 
               {showRuleTester && (
@@ -2594,7 +2958,7 @@ export default function App() {
                     <input
                       value={simTarget}
                       onChange={(e) => setSimTarget(e.target.value)}
-                      placeholder="输入测试域名或 URL (如 https://claude.ai)"
+                      placeholder="输入测试域名、IP 或 URL (如 https://www.qq.com 或 https://claude.ai)"
                       className="cl-input min-w-[220px] flex-1 px-3 py-1.5 font-mono"
                     />
                     <input
@@ -2608,11 +2972,19 @@ export default function App() {
                     </button>
                   </div>
                   {simResult && (
-                    <div className="flex items-center gap-2 font-mono text-xs">
+                    <div className="flex flex-wrap items-center gap-2 font-mono text-xs">
                       <span style={{ color: "var(--text-secondary)" }}>
                         命中 {simResult.matched_rule} →
                       </span>
-                      <span className="cl-pill-ok px-2 py-0.5 font-medium">
+                      <span
+                        className={`px-2 py-0.5 font-medium ${
+                          simResult.target === "REJECT"
+                            ? "cl-pill-danger"
+                            : simResult.target === "DIRECT"
+                            ? "cl-pill-ok"
+                            : "cl-pill-accent"
+                        }`}
+                      >
                         {simResult.target}
                       </span>
                     </div>
@@ -2620,11 +2992,182 @@ export default function App() {
                 </form>
               )}
 
-              {/* Claude Composer-Style Single Rule Bar */}
-              <form
-                onSubmit={handleAddTopRule}
-                className="cl-composer grid grid-cols-[152px_minmax(0,1fr)_172px_72px] items-center gap-2 p-2 text-xs"
-              >
+              {rulesSubTab === "builtin" ? (
+                <div className="space-y-4">
+                  {/* Priority, Immutability & Zero-DNS-Leak Notice Banner */}
+                  <div
+                    className="cl-card space-y-1.5 p-4 text-xs leading-relaxed"
+                    style={{
+                      backgroundColor: "var(--bg-subtle)",
+                      borderColor: "var(--border-strong)",
+                    }}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-semibold" style={{ color: "var(--text-primary)" }}>
+                        内置分流规则说明（高优先级 · 零 DNS 泄漏保护）
+                      </span>
+                      <span className="cl-pill-accent whitespace-nowrap px-2 py-0.5 font-mono text-[10.5px]">
+                        优先级高于自定义规则 · 仅可开关不可删除
+                      </span>
+                    </div>
+                    <p style={{ color: "var(--text-secondary)" }}>
+                      1. <strong>执行优先级</strong>：已开启的内置规则会在「自定义规则」之前按下方 #1 → #6 顺序优先匹配；内置规则为系统预置项，<strong>不可删除</strong>，目标出口严格限定为 <code className="font-mono">DIRECT</code> 或 <code className="font-mono">REJECT</code>。
+                    </p>
+                    <p style={{ color: "var(--text-secondary)" }}>
+                      2. <strong>防污染与零 DNS 泄漏 (<code className="font-mono">no-resolve</code>)</strong>：仅对明确属于中国大陆的域名及纯 IP 请求执行直连；对于归属不明确的域名与 IP <strong>绝不自行发起本地 DNS 解析</strong>，直接交由「自定义规则」处理。
+                    </p>
+                  </div>
+
+                  {/* Authoritative Ruleset Telemetry & Hot-Reload Bar */}
+                  <div className="cl-card flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-xs">
+                    <div className="space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-medium">
+                          数据源：{status?.builtin_ruleset?.source_label ?? "内置权威基准库 (Loyalsoldier)"}
+                        </span>
+                        <span
+                          className="font-mono text-[11px]"
+                          style={{ color: "var(--text-muted)" }}
+                        >
+                          {status?.builtin_ruleset?.updated_at_ms
+                            ? `更新于 ${new Date(
+                                status.builtin_ruleset.updated_at_ms
+                              ).toLocaleString("zh-CN", { hour12: false })}`
+                            : "编译期内嵌离线基准（含海外哨兵防污染校验）"}
+                        </span>
+                      </div>
+
+                      {status?.builtin_ruleset && (
+                        <div
+                          className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] tabular-nums"
+                          style={{ color: "var(--text-secondary)" }}
+                        >
+                          <span>
+                            大陆域名{" "}
+                            {status.builtin_ruleset.geosite_cn_count.toLocaleString()}
+                          </span>
+                          <span>·</span>
+                          <span>
+                            大陆网段{" "}
+                            {status.builtin_ruleset.geoip_cn_count.toLocaleString()}
+                          </span>
+                          <span>·</span>
+                          <span>
+                            Apple CN{" "}
+                            {status.builtin_ruleset.apple_cn_count.toLocaleString()}
+                          </span>
+                          <span>·</span>
+                          <span>
+                            广告规则{" "}
+                            {status.builtin_ruleset.ads_count.toLocaleString()}
+                          </span>
+                        </div>
+                      )}
+                    </div>
+
+                    <button
+                      type="button"
+                      disabled={busyAction === "refresh-builtin-db"}
+                      onClick={handleRefreshBuiltinRulesets}
+                      className="cl-btn-secondary flex shrink-0 items-center gap-1.5 whitespace-nowrap px-3 py-1.5 text-xs disabled:opacity-50"
+                    >
+                      <RefreshCw
+                        className={`h-3.5 w-3.5 ${
+                          busyAction === "refresh-builtin-db" ? "animate-spin" : ""
+                        }`}
+                      />
+                      <span>
+                        {busyAction === "refresh-builtin-db"
+                          ? "正在拉取并校验..."
+                          : "更新规则库"}
+                      </span>
+                    </button>
+                  </div>
+
+                  {/* Non-Deletable Built-in Rule Switches */}
+                  <div className="cl-card divide-y overflow-hidden">
+                    {BUILTIN_RULE_ITEMS.map((item) => {
+                      const enabled = effectiveBuiltinRules[item.key];
+                      const busy = busyAction === `builtin-${item.key}`;
+                      return (
+                        <div
+                          key={item.key}
+                          className="flex items-center justify-between gap-4 px-5 py-4 text-xs transition-colors"
+                          style={{
+                            borderColor: "var(--border-subtle)",
+                            opacity: enabled ? 1 : 0.72,
+                          }}
+                        >
+                          <div className="min-w-0 flex-1 space-y-1">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span
+                                className="font-mono text-[11px] tabular-nums"
+                                style={{ color: "var(--text-muted)" }}
+                              >
+                                #{item.priority}
+                              </span>
+                              <span className="text-[13.5px] font-semibold">
+                                {item.title}
+                              </span>
+                              <span className="cl-pill whitespace-nowrap px-2 py-0.5 font-mono text-[10px]">
+                                {item.expr}
+                              </span>
+                              <span
+                                className={`whitespace-nowrap px-2 py-0.5 font-mono text-[10.5px] font-medium ${
+                                  item.target === "DIRECT"
+                                    ? "cl-pill-ok"
+                                    : "cl-pill-danger"
+                                }`}
+                              >
+                                → {item.target}
+                              </span>
+                            </div>
+                            <p
+                              className="leading-relaxed"
+                              style={{ color: "var(--text-secondary)" }}
+                            >
+                              {item.description}
+                            </p>
+                          </div>
+
+                          <div className="flex shrink-0 items-center gap-2">
+                            <ClaudeSwitch
+                              checked={enabled}
+                              disabled={busy}
+                              onChange={() => handleToggleBuiltinRule(item.key)}
+                            />
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              ) : (
+                <>
+                  {enabledBuiltinCount > 0 && (
+                    <div
+                      className="cl-well flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 text-xs"
+                      style={{ color: "var(--text-secondary)" }}
+                    >
+                      <span>
+                        已启用 <strong>{enabledBuiltinCount}</strong> 条高优先级内置规则（优先于下方自定义规则执行，归属不明的域名与 IP 自动进入下方列表）。
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setRulesSubTab("builtin")}
+                        className="shrink-0 font-medium transition hover:opacity-80"
+                        style={{ color: "var(--accent-text)" }}
+                      >
+                        查看内置规则 →
+                      </button>
+                    </div>
+                  )}
+
+                  {/* Claude Composer-Style Single Rule Bar */}
+                  <form
+                    onSubmit={handleAddTopRule}
+                    className="cl-composer grid grid-cols-[152px_minmax(0,1fr)_172px_72px] items-center gap-2 p-2 text-xs"
+                  >
                 <select
                   value={newRuleKind}
                   onChange={(e) => setNewRuleKind(e.target.value)}
@@ -2928,6 +3471,8 @@ export default function App() {
                   </p>
                 );
               })()}
+                </>
+              )}
             </div>
           )}
 
@@ -3061,8 +3606,19 @@ export default function App() {
                                   ? "cl-pill-danger"
                                   : c.outbound === "DIRECT"
                                   ? "cl-pill-ok"
+                                  : c.outbound.startsWith("DIRECT (跳板降级)")
+                                  ? "cl-pill"
                                   : "cl-pill-accent"
                               }`}
+                              style={
+                                c.outbound.startsWith("DIRECT (跳板降级)")
+                                  ? {
+                                      color: "#b45309",
+                                      backgroundColor: "rgba(217, 119, 6, 0.12)",
+                                      borderColor: "rgba(217, 119, 6, 0.28)",
+                                    }
+                                  : undefined
+                              }
                             >
                               {c.outbound}
                             </span>
@@ -3170,7 +3726,7 @@ export default function App() {
               <div>
                 <h3 className="cl-heading text-lg font-medium">容灾事件记录</h3>
                 <p className="text-xs" style={{ color: "var(--text-secondary)" }}>
-                  订阅内部节点下线阻断与同国家自动切换审计
+                  链式代理跳板降级告警、订阅节点下线阻断与同国家自动切换审计
                 </p>
               </div>
               <div className="flex items-center gap-2">
@@ -3239,7 +3795,38 @@ export default function App() {
                         {evt.message}
                       </p>
 
-                      {!evt.resolved && sub && (
+                      {!evt.resolved && evt.kind === "relay-fallback-direct" && (
+                        <div
+                          className="mt-3 flex items-center justify-between gap-2 pt-2.5"
+                          style={{ borderTop: "1px solid var(--border-subtle)" }}
+                        >
+                          <span
+                            className="font-mono text-[10.5px]"
+                            style={{ color: "#b45309" }}
+                          >
+                            已降级直连 {evt.blocked_hits} 次
+                          </span>
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              disabled={busyAction === `evt-${evt.id}`}
+                              onClick={() => handleRetryRelayEvent(evt)}
+                              className="cl-btn-primary px-2.5 py-1 text-[11px]"
+                            >
+                              {busyAction === `evt-${evt.id}`
+                                ? "探测中..."
+                                : "重试跳板"}
+                            </button>
+                            <button
+                              onClick={() => handleDismissEvent(evt.id)}
+                              className="cl-btn-secondary px-2.5 py-1 text-[11px]"
+                            >
+                              已知晓
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      {!evt.resolved && evt.kind !== "relay-fallback-direct" && sub && (
                         <div
                           className="mt-3 space-y-2 pt-2.5"
                           style={{ borderTop: "1px solid var(--border-subtle)" }}
@@ -3325,14 +3912,22 @@ export default function App() {
          ================================================================ */}
       {showAddModal && config && (
         <AddPeerModal
+          detourOptions={computeValidDetourTargets(null, outbounds, subscriptions)}
           onClose={() => setShowAddModal(false)}
-          onImportSmart={async (rawLink, subName) => {
+          onImportSmart={async (rawLink, subName, detour) => {
             if (
               rawLink.startsWith("https://") ||
               (rawLink.startsWith("http://") && !rawLink.includes("@"))
             ) {
               const summary = await api.importSubscription(rawLink, subName);
-              setConfig(summary.config);
+              let finalCfg = summary.config;
+              if (detour) {
+                finalCfg = await api.setSubscriptionDetour(
+                  summary.subscription.id,
+                  detour
+                );
+              }
+              setConfig(finalCfg);
               setOpenedPeer({ kind: "sub", id: summary.subscription.id });
               notify(
                 "ok",
@@ -3340,7 +3935,16 @@ export default function App() {
               );
             } else {
               const added = await api.importUri(rawLink);
-              setConfig(await api.getConfig());
+              let latestCfg = await api.getConfig();
+              if (detour) {
+                latestCfg = await api.saveConfig({
+                  ...latestCfg,
+                  outbounds: latestCfg.outbounds.map((o) =>
+                    o.name === added.name ? { ...o, detour } : o
+                  ),
+                });
+              }
+              setConfig(latestCfg);
               setOpenedPeer({ kind: "node", name: added.name });
               notify("ok", `已添加节点「${added.name}」`);
             }
@@ -3401,6 +4005,7 @@ interface QuickRulePreset {
 
 function StandaloneNodeDetailPane({
   node,
+  detourOptions,
   telemetry,
   latencyMode,
   isTesting,
@@ -3412,6 +4017,7 @@ function StandaloneNodeDetailPane({
   onError,
 }: {
   node: OutboundConfig;
+  detourOptions: DetourCandidate[];
   telemetry?: NodeRuntimeTelemetry;
   latencyMode: LatencyDisplayMode;
   isTesting: boolean;
@@ -3425,6 +4031,7 @@ function StandaloneNodeDetailPane({
   const [name, setName] = useState(node.name);
   const [server, setServer] = useState(node.server);
   const [port, setPort] = useState(String(node.port));
+  const [detour, setDetour] = useState(node.detour ?? "");
   const [uuid, setUuid] = useState(node.type === "vless" ? node.uuid : "");
   const [transport, setTransport] = useState<VlessTransport>(
     node.type === "vless" ? node.transport : "reality"
@@ -3476,6 +4083,7 @@ function StandaloneNodeDetailPane({
     setName(node.name);
     setServer(node.server);
     setPort(String(node.port));
+    setDetour(node.detour ?? "");
     setUuid(node.type === "vless" ? node.uuid : "");
     setTransport(node.type === "vless" ? node.transport : "reality");
     setFlow(node.type === "vless" ? node.flow ?? "" : "");
@@ -3523,6 +4131,7 @@ function StandaloneNodeDetailPane({
     }
     setSaving(true);
     try {
+      const cleanDetour = detour.trim() || undefined;
       let updated: OutboundConfig;
       if (node.type === "vless") {
         updated = {
@@ -3542,6 +4151,7 @@ function StandaloneNodeDetailPane({
           skip_cert_verify: skipCertVerify,
           exit_ip: node.exit_ip,
           country_code: node.country_code,
+          detour: cleanDetour,
         };
       } else if (node.type === "trojan") {
         updated = {
@@ -3556,6 +4166,7 @@ function StandaloneNodeDetailPane({
           skip_cert_verify: skipCertVerify,
           exit_ip: node.exit_ip,
           country_code: node.country_code,
+          detour: cleanDetour,
         };
       } else if (node.type === "shadowsocks") {
         updated = {
@@ -3567,6 +4178,7 @@ function StandaloneNodeDetailPane({
           password,
           exit_ip: node.exit_ip,
           country_code: node.country_code,
+          detour: cleanDetour,
         };
       } else if (node.type === "socks5") {
         updated = {
@@ -3578,6 +4190,7 @@ function StandaloneNodeDetailPane({
           password: password || undefined,
           exit_ip: node.exit_ip,
           country_code: node.country_code,
+          detour: cleanDetour,
         };
       } else {
         updated = {
@@ -3589,6 +4202,7 @@ function StandaloneNodeDetailPane({
           password: password || undefined,
           exit_ip: node.exit_ip,
           country_code: node.country_code,
+          detour: cleanDetour,
         };
       }
       await onSave(updated);
@@ -3660,6 +4274,12 @@ function StandaloneNodeDetailPane({
           <span className="cl-pill whitespace-nowrap px-2 py-0.5 font-mono text-[10.5px] font-medium">
             {protoBadge}
           </span>
+
+          {node.detour && (
+            <span className="cl-pill-accent whitespace-nowrap px-2 py-0.5 font-mono text-[10.5px] font-medium">
+              前置跳板 · {node.detour}
+            </span>
+          )}
 
           <div className="flex items-center gap-1.5 font-mono">
             <span style={{ color: "var(--text-muted)" }}>入口</span>
@@ -4049,6 +4669,38 @@ function StandaloneNodeDetailPane({
             </div>
           </div>
         )}
+
+        {/* Chained Upstream Jump Proxy (`detour`) */}
+        <div
+          className="space-y-2 pt-4"
+          style={{ borderTop: "1px solid var(--border-subtle)" }}
+        >
+          <div className="grid grid-cols-1 items-center gap-4 sm:grid-cols-12">
+            <div className="sm:col-span-6">
+              <div className="text-xs font-medium">前置代理（链式跳板）</div>
+              <p
+                className="mt-0.5 leading-relaxed"
+                style={{ color: "var(--text-secondary)" }}
+              >
+                可选指定另一顶层节点或订阅作为前置中转；若前置跳板不可用或握手超时，自动降级为本地直连并在容灾事件中心告警
+              </p>
+            </div>
+            <div className="sm:col-span-6">
+              <select
+                value={detour}
+                onChange={(e) => setDetour(e.target.value)}
+                className="cl-select w-full px-3 py-2 font-mono text-xs"
+              >
+                <option value="">无（本地直连入口服务器）</option>
+                {detourOptions.map((cand) => (
+                  <option key={cand.name} value={cand.name}>
+                    {cand.name} ({cand.kind === "sub" ? "Clash 订阅" : "独立节点"})
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+        </div>
 
         <div
           className="flex flex-wrap items-center justify-between gap-3 pt-4"
@@ -4930,7 +5582,7 @@ function SettingsModal({
                     color: "var(--text-secondary)",
                   }}
                 >
-                  v{updateInfo?.current_version ?? "0.1.0-beta.4"}
+                  v{updateInfo?.current_version ?? "0.1.0-beta.5"}
                 </span>
                 {checkedUpToDate && !updateInfo?.has_update && (
                   <span className="text-[11px]" style={{ color: "var(--ok-text)" }}>
@@ -5137,13 +5789,15 @@ function SettingsModal({
 }
 
 function AddPeerModal({
+  detourOptions,
   onClose,
   onImportSmart,
   onCreateManual,
   onError,
 }: {
+  detourOptions: DetourCandidate[];
   onClose: () => void;
-  onImportSmart: (link: string, subName?: string) => Promise<void>;
+  onImportSmart: (link: string, subName?: string, detour?: string) => Promise<void>;
   onCreateManual: (node: OutboundConfig) => Promise<void>;
   onError: (msg: string) => void;
 }) {
@@ -5152,6 +5806,7 @@ function AddPeerModal({
 
   const [linkText, setLinkText] = useState("");
   const [subTitle, setSubTitle] = useState("");
+  const [detour, setDetour] = useState("");
 
   const [proto, setProto] = useState<"vless" | "trojan" | "shadowsocks" | "socks5" | "http">(
     "vless"
@@ -5174,7 +5829,11 @@ function AddPeerModal({
     if (!linkText.trim()) return;
     setBusy(true);
     try {
-      await onImportSmart(linkText.trim(), subTitle.trim() || undefined);
+      await onImportSmart(
+        linkText.trim(),
+        subTitle.trim() || undefined,
+        detour.trim() || undefined
+      );
     } catch (err: unknown) {
       onError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -5191,6 +5850,7 @@ function AddPeerModal({
     }
     setBusy(true);
     try {
+      const cleanDetour = detour.trim() || undefined;
       let cfg: OutboundConfig;
       if (proto === "vless") {
         cfg = {
@@ -5205,6 +5865,7 @@ function AddPeerModal({
           reality_public_key: pbk.trim() || undefined,
           reality_short_id: sid.trim() || undefined,
           fingerprint: "chrome",
+          detour: cleanDetour,
         };
       } else if (proto === "trojan") {
         cfg = {
@@ -5214,6 +5875,7 @@ function AddPeerModal({
           port: p,
           password,
           sni: sni.trim() || undefined,
+          detour: cleanDetour,
         };
       } else if (proto === "shadowsocks") {
         cfg = {
@@ -5223,6 +5885,7 @@ function AddPeerModal({
           port: p,
           cipher,
           password,
+          detour: cleanDetour,
         };
       } else if (proto === "socks5") {
         cfg = {
@@ -5232,6 +5895,7 @@ function AddPeerModal({
           port: p,
           username: username.trim() || undefined,
           password: password || undefined,
+          detour: cleanDetour,
         };
       } else {
         cfg = {
@@ -5241,6 +5905,7 @@ function AddPeerModal({
           port: p,
           username: username.trim() || undefined,
           password: password || undefined,
+          detour: cleanDetour,
         };
       }
       await onCreateManual(cfg);
@@ -5320,6 +5985,28 @@ function AddPeerModal({
                 className="cl-input w-full px-3 py-2"
               />
             </div>
+            {detourOptions.length > 0 && (
+              <div>
+                <label
+                  className="mb-1.5 block font-medium"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  前置代理 / 链式跳板 (可选)
+                </label>
+                <select
+                  value={detour}
+                  onChange={(e) => setDetour(e.target.value)}
+                  className="cl-select w-full px-3 py-2 font-mono text-xs"
+                >
+                  <option value="">无（本地直连）</option>
+                  {detourOptions.map((cand) => (
+                    <option key={cand.name} value={cand.name}>
+                      {cand.name} ({cand.kind === "sub" ? "Clash 订阅" : "独立节点"})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
             <div className="flex justify-end gap-2 pt-2">
               <button
                 type="button"
@@ -5608,6 +6295,28 @@ function AddPeerModal({
               </div>
             )}
 
+            {detourOptions.length > 0 && (
+              <div>
+                <label
+                  className="mb-1.5 block font-medium"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  前置代理 / 链式跳板 (可选)
+                </label>
+                <select
+                  value={detour}
+                  onChange={(e) => setDetour(e.target.value)}
+                  className="cl-select w-full px-3 py-2 font-mono text-xs"
+                >
+                  <option value="">无（本地直连）</option>
+                  {detourOptions.map((cand) => (
+                    <option key={cand.name} value={cand.name}>
+                      {cand.name} ({cand.kind === "sub" ? "Clash 订阅" : "独立节点"})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
             <div className="flex justify-end gap-2 pt-2">
               <button
                 type="button"

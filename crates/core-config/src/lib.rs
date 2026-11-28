@@ -156,6 +156,50 @@ pub struct SubscriptionConfig {
     pub selected_node: Option<String>,
     #[serde(default = "default_sub_tolerance")]
     pub tolerance_ms: u64,
+    /// Optional upstream first-class proxy (`outbounds` or `subscriptions`) used as jump/front relay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detour: Option<String>,
+}
+
+/// Built-in high-priority routing rules (evaluated strictly BEFORE user custom `rules` in `Rule` mode).
+/// Targets are fixed (`DIRECT` or `REJECT`); rules can only be toggled ON/OFF and never deleted.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BuiltinRulesConfig {
+    /// 1. 局域网与私有地址直连 (`PRIVATE-NET -> DIRECT`)
+    #[serde(default = "default_true")]
+    pub private_direct: bool,
+    /// 2. 广告与追踪域名拦截 (`GEOSITE,CATEGORY-ADS -> REJECT`)
+    #[serde(default)]
+    pub reject_ads: bool,
+    /// 3. Apple 大陆 CDN 服务直连 (`GEOSITE,APPLE-CN -> DIRECT`)
+    #[serde(default = "default_true")]
+    pub apple_cn_direct: bool,
+    /// 4. 中国大陆常见域名直连 (`GEOSITE,CN -> DIRECT`)
+    #[serde(default = "default_true")]
+    pub geosite_cn_direct: bool,
+    /// 5. 中国大陆 IP 网段直连 (`GEOIP,CN,no-resolve -> DIRECT`, strict zero-DNS-leak)
+    #[serde(default = "default_true")]
+    pub geoip_cn_direct: bool,
+    /// 6. QUIC (UDP 443) 阻断降级 (`PROTOCOL,QUIC -> REJECT`)
+    #[serde(default)]
+    pub block_quic: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for BuiltinRulesConfig {
+    fn default() -> Self {
+        Self {
+            private_direct: true,
+            reject_ads: false,
+            apple_cn_direct: true,
+            geosite_cn_direct: true,
+            geoip_cn_direct: true,
+            block_quic: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -174,6 +218,9 @@ pub struct AppConfig {
     /// Top-level encapsulated subscription entities (First-class citizens, peer to `outbounds`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub subscriptions: Vec<SubscriptionConfig>,
+    /// High-priority toggleable built-in routing rules (`DIRECT` / `REJECT` only).
+    #[serde(default)]
+    pub builtin_rules: BuiltinRulesConfig,
     /// Top-level routing rules (can ONLY target `DIRECT`, `REJECT`, `outbounds`, or `subscriptions`).
     #[serde(default = "default_rules")]
     pub rules: Vec<String>,
@@ -293,6 +340,8 @@ pub enum OutboundConfig {
         country_code: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         subscription_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detour: Option<String>,
     },
     Socks5 {
         name: String,
@@ -308,6 +357,8 @@ pub enum OutboundConfig {
         country_code: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         subscription_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detour: Option<String>,
     },
     Shadowsocks {
         name: String,
@@ -321,6 +372,8 @@ pub enum OutboundConfig {
         country_code: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         subscription_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detour: Option<String>,
     },
     Trojan {
         name: String,
@@ -341,6 +394,8 @@ pub enum OutboundConfig {
         country_code: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         subscription_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detour: Option<String>,
     },
     Vless {
         name: String,
@@ -371,6 +426,8 @@ pub enum OutboundConfig {
         country_code: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         subscription_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detour: Option<String>,
     },
 }
 
@@ -508,6 +565,31 @@ impl OutboundConfig {
             | OutboundConfig::Vless { port, .. } => *port,
         }
     }
+
+    pub fn detour(&self) -> Option<&str> {
+        match self {
+            OutboundConfig::Http { detour, .. }
+            | OutboundConfig::Socks5 { detour, .. }
+            | OutboundConfig::Shadowsocks { detour, .. }
+            | OutboundConfig::Trojan { detour, .. }
+            | OutboundConfig::Vless { detour, .. } => {
+                detour.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            }
+        }
+    }
+
+    pub fn set_detour(&mut self, new_detour: Option<String>) {
+        let cleaned = new_detour
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        match self {
+            OutboundConfig::Http { detour, .. }
+            | OutboundConfig::Socks5 { detour, .. }
+            | OutboundConfig::Shadowsocks { detour, .. }
+            | OutboundConfig::Trojan { detour, .. }
+            | OutboundConfig::Vless { detour, .. } => *detour = cleaned,
+        }
+    }
 }
 
 fn default_sub_tolerance() -> u64 {
@@ -539,14 +621,18 @@ fn default_nameservers() -> Vec<String> {
 }
 
 fn default_rules() -> Vec<String> {
-    vec![
-        "IP-CIDR,127.0.0.0/8,DIRECT".to_string(),
-        "IP-CIDR,192.168.0.0/16,DIRECT".to_string(),
-        "IP-CIDR,10.0.0.0/8,DIRECT".to_string(),
-        "IP-CIDR,172.16.0.0/12,DIRECT".to_string(),
-        "DOMAIN-SUFFIX,local,DIRECT".to_string(),
-        "FINAL,DIRECT".to_string(),
-    ]
+    vec!["FINAL,DIRECT".to_string()]
+}
+
+fn is_legacy_default_lan_rule(rule_line: &str) -> bool {
+    matches!(
+        rule_line.trim(),
+        "IP-CIDR,127.0.0.0/8,DIRECT"
+            | "IP-CIDR,192.168.0.0/16,DIRECT"
+            | "IP-CIDR,10.0.0.0/8,DIRECT"
+            | "IP-CIDR,172.16.0.0/12,DIRECT"
+            | "DOMAIN-SUFFIX,local,DIRECT"
+    )
 }
 
 impl Default for AppConfig {
@@ -558,6 +644,7 @@ impl Default for AppConfig {
             dns: DnsConfig::default(),
             outbounds: Vec::new(),
             subscriptions: Vec::new(),
+            builtin_rules: BuiltinRulesConfig::default(),
             rules: default_rules(),
         }
     }
@@ -573,8 +660,15 @@ impl AppConfig {
     }
 
     /// Transparently migrates any flat `subscription_id`-tagged outbounds from older configs
-    /// into their owning `SubscriptionConfig.nodes` private pool.
+    /// into their owning `SubscriptionConfig.nodes` private pool, and folds the 5 legacy
+    /// boilerplate LAN rules into Built-in Rule #1 (`private_direct`).
     pub fn migrate_legacy_flat_nodes(&mut self) {
+        if self.builtin_rules.private_direct {
+            self.rules.retain(|r| !is_legacy_default_lan_rule(r));
+            if self.rules.is_empty() {
+                self.rules = default_rules();
+            }
+        }
         if self.subscriptions.is_empty() {
             for ob in &mut self.outbounds {
                 let _ = ob.take_legacy_subscription_id();
@@ -585,6 +679,7 @@ impl AppConfig {
         for mut ob in self.outbounds.drain(..) {
             if let Some(sub_id) = ob.take_legacy_subscription_id() {
                 if let Some(sub) = self.subscriptions.iter_mut().find(|s| s.id == sub_id) {
+                    ob.set_detour(None);
                     if !sub.nodes.iter().any(|n| n.name() == ob.name()) {
                         sub.nodes.push(ob);
                     }
@@ -763,6 +858,64 @@ impl AppConfig {
                         tgt
                     );
                 }
+            }
+        }
+
+        // Validate `detour` (proxy chaining) references & ensure zero directed cycles (`A -> B -> A`)!
+        let mut detour_edges: HashMap<String, String> = HashMap::new();
+        for ob in &self.outbounds {
+            if let Some(d) = ob.detour() {
+                if matches!(d, "DIRECT" | "REJECT" | SUB_AUTO_FASTEST) || !top_names.contains(d) {
+                    bail!(
+                        "节点 '{}' 的前置跳板 '{}' 无效（只能指定其他顶层自建节点或顶层订阅）",
+                        ob.name().trim(),
+                        d
+                    );
+                }
+                if d == ob.name().trim() {
+                    bail!("节点 '{}' 的前置跳板不能指向自身", ob.name().trim());
+                }
+                detour_edges.insert(ob.name().trim().to_string(), d.to_string());
+            }
+        }
+        for sub in &self.subscriptions {
+            if let Some(d) = sub.detour.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let sname = sub.name.trim();
+                if matches!(d, "DIRECT" | "REJECT" | SUB_AUTO_FASTEST) || !top_names.contains(d) {
+                    bail!(
+                        "订阅 '{}' 的前置跳板 '{}' 无效（只能指定其他顶层自建节点或顶层订阅）",
+                        sname,
+                        d
+                    );
+                }
+                if d == sname {
+                    bail!("订阅 '{}' 的前置跳板不能指向自身", sname);
+                }
+                detour_edges.insert(sname.to_string(), d.to_string());
+            }
+        }
+        const MAX_DETOUR_HOPS: usize = 4;
+        for start in detour_edges.keys() {
+            let mut visited = Vec::with_capacity(MAX_DETOUR_HOPS + 2);
+            visited.push(start.as_str());
+            let mut cur = start.as_str();
+            while let Some(next) = detour_edges.get(cur) {
+                if visited.contains(&next.as_str()) {
+                    visited.push(next.as_str());
+                    bail!(
+                        "检测到链式代理跳板死循环: {}",
+                        visited.join(" → ")
+                    );
+                }
+                visited.push(next.as_str());
+                if visited.len() > MAX_DETOUR_HOPS + 1 {
+                    bail!(
+                        "链式代理跳板层级过深 (最多支持 {} 跳): {}",
+                        MAX_DETOUR_HOPS,
+                        visited.join(" → ")
+                    );
+                }
+                cur = next.as_str();
             }
         }
 
@@ -956,6 +1109,7 @@ mod tests {
             exit_ip: Some("1.2.3.4".to_string()),
             country_code: Some("HK".to_string()),
             subscription_id: None,
+            detour: None,
         });
         cfg.subscriptions.push(SubscriptionConfig {
             id: "sub-1".to_string(),
@@ -977,6 +1131,7 @@ mod tests {
                 exit_ip: None,
                 country_code: Some("US".to_string()),
                 subscription_id: None,
+                detour: None,
             }],
             internal_rules: vec![SubInternalRule {
                 id: "ir-1".to_string(),
@@ -990,6 +1145,7 @@ mod tests {
             default_mode: SubDefaultMode::AutoFastest,
             selected_node: None,
             tolerance_ms: 50,
+            detour: None,
         });
 
         // Valid: top-level rule targets `FlyintPro` (the subscription entity) and `Self-Reality`
@@ -1006,6 +1162,15 @@ mod tests {
         let mut bad_sub = cfg.clone();
         bad_sub.subscriptions[0].internal_rules[0].target = "DIRECT".to_string();
         assert!(bad_sub.validate().is_err());
+
+        // Valid proxy chain: `Self-Reality` detours via `FlyintPro`
+        let mut chained = cfg.clone();
+        chained.outbounds[0].set_detour(Some("FlyintPro".to_string()));
+        assert!(chained.validate().is_ok());
+
+        // Invalid cycle: `Self-Reality -> FlyintPro -> Self-Reality`
+        chained.subscriptions[0].detour = Some("Self-Reality".to_string());
+        assert!(chained.validate().is_err());
     }
 
     #[test]

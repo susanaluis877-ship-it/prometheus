@@ -2,14 +2,15 @@ pub mod events;
 pub mod subscription;
 
 pub use crate::events::{EventKind, EventSeverity, EventStore, RouterEvent};
-use crate::subscription::fetch_subscription_url;
+use crate::subscription::{fetch_subscription_url, fetch_text_url_via_proxy_or_direct};
 use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
 use core_config::clash::parse_clash_subscription;
 use core_config::region::country_display_name;
 use core_config::{
-    parse_region_target, spawn_config_watcher, AppConfig, RoutingMode, RuleFailoverPolicy,
-    SubDefaultMode, SubInternalRule, SubscriptionConfig, TargetAddr, SUB_AUTO_FASTEST,
+    parse_region_target, spawn_config_watcher, AppConfig, BuiltinRulesConfig, RoutingMode,
+    RuleFailoverPolicy, SubDefaultMode, SubInternalRule, SubscriptionConfig, TargetAddr,
+    SUB_AUTO_FASTEST,
 };
 use core_dns::{DnsEngine, FakeIpPool};
 use core_inbound::macos_net::{detect_lan_ipv4, MacosNetManager};
@@ -19,10 +20,10 @@ use core_inbound::InboundDispatcher;
 use core_outbound::dialer::{as_udp_exchange, host_still_owns_ipv4, ProtectedDialer};
 pub use core_outbound::NodeProbeResult;
 use core_outbound::{
-    BoxedStream, NodeRuntimeTelemetry, OutboundManager, SubscriptionRuntime,
+    BoxedStream, NodeRuntimeTelemetry, OutboundHandler, OutboundManager, SubscriptionRuntime,
 };
-pub use core_router::RouteDecision;
-use core_router::{match_sub_rules, RouteContext, Router};
+pub use core_router::{BuiltinRulesetStatus, RouteDecision};
+use core_router::{match_sub_rules, BuiltinRulesetDb, RouteContext, Router};
 use notify::RecommendedWatcher;
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
@@ -92,6 +93,7 @@ pub struct EngineStatus {
     /// Live telemetry keyed by `top::<name>` or `sub::<sub_id>::<node_name>`.
     pub node_telemetry: HashMap<String, NodeRuntimeTelemetry>,
     pub unresolved_events: usize,
+    pub builtin_ruleset: BuiltinRulesetStatus,
     pub traffic: TrafficSnapshot,
 }
 
@@ -157,7 +159,11 @@ impl Engine {
         ));
         dns.update_policies(&merged_dns_policies(&cfg));
 
-        let router = Arc::new(Router::from_config(&cfg)?);
+        let ruleset_dir = config_path.parent().map(|p| p.join("rulesets"));
+        let router = Arc::new(Router::from_config_with_ruleset_dir(
+            &cfg,
+            ruleset_dir.as_deref(),
+        )?);
         let outbounds = Arc::new(OutboundManager::new(
             &cfg.outbounds,
             &cfg.subscriptions,
@@ -165,6 +171,19 @@ impl Engine {
             dns.clone(),
         )?);
         let events = Arc::new(EventStore::load_for_config_path(&config_path));
+        {
+            let events_for_hook = events.clone();
+            outbounds.set_relay_fallback_hook(Arc::new(move |notice| {
+                events_for_hook.upsert_relay_fallback_event(
+                    notice.owner_is_sub,
+                    &notice.owner_id,
+                    &notice.owner_name,
+                    &notice.detour_name,
+                    &notice.error_summary,
+                    true,
+                );
+            }));
+        }
         let net_mgr = Arc::new(MacosNetManager::new());
 
         net_mgr.recover_stale_dns(&fake_pool.dns_server_ip().to_string());
@@ -671,6 +690,7 @@ impl Engine {
         let imported_nodes = parsed.nodes.len();
         let skipped_proxies = parsed.skipped_proxies;
 
+        let prev_detour = old_sub.as_ref().and_then(|s| s.detour.clone());
         let sub_record = SubscriptionConfig {
             id: sub_id.to_string(),
             name: sub_name,
@@ -684,6 +704,7 @@ impl Engine {
             default_mode,
             selected_node: prev_selected,
             tolerance_ms: old_sub.map(|s| s.tolerance_ms).unwrap_or(50),
+            detour: prev_detour,
         };
 
         if let Some(slot) = cfg.subscriptions.iter_mut().find(|s| s.id == sub_id) {
@@ -788,6 +809,134 @@ impl Engine {
         cfg.validate()?;
         self.update_config(cfg.clone()).await?;
         Ok(cfg)
+    }
+
+    pub async fn set_subscription_detour(
+        self: &Arc<Self>,
+        sub_id: &str,
+        detour: Option<String>,
+    ) -> Result<AppConfig> {
+        let mut cfg = self.get_config();
+        let sub = cfg
+            .subscriptions
+            .iter_mut()
+            .find(|s| s.id == sub_id)
+            .ok_or_else(|| anyhow!("未找到订阅 ID: '{}'", sub_id))?;
+
+        sub.detour = detour
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        cfg.validate()?;
+        self.events.resolve_relay_events_for_owner(sub_id);
+        self.update_config(cfg.clone()).await?;
+        Ok(cfg)
+    }
+
+    pub async fn set_builtin_rules(
+        self: &Arc<Self>,
+        builtin: BuiltinRulesConfig,
+    ) -> Result<AppConfig> {
+        let mut cfg = self.get_config();
+        cfg.builtin_rules = builtin;
+        self.update_config(cfg.clone()).await?;
+        Ok(cfg)
+    }
+
+    pub fn builtin_ruleset_status(&self) -> BuiltinRulesetStatus {
+        self.router.builtin_ruleset_status()
+    }
+
+    /// Downloads fresh authoritative `Loyalsoldier` GeoIP & GeoSite rulesets, runs anti-pollution
+    /// canary + entry-count checks, persists compressed snapshots to `<config_dir>/rulesets/`,
+    /// and atomically swaps the in-memory `Router` database.
+    pub async fn refresh_builtin_rulesets(self: &Arc<Self>) -> Result<BuiltinRulesetStatus> {
+        const GEOIP_CN_URL: &str =
+            "https://raw.githubusercontent.com/Loyalsoldier/geoip/release/text/cn.txt";
+        const GEOSITE_CN_URL: &str =
+            "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/direct-list.txt";
+        const APPLE_CN_URL: &str =
+            "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/apple-cn.txt";
+        const ADS_URL: &str =
+            "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/reject-list.txt";
+
+        let preferred_proxy = self.pick_preferred_download_proxy();
+        let pref = preferred_proxy.as_deref();
+
+        let (geoip_txt, cn_txt, apple_txt, ads_txt) = tokio::try_join!(
+            fetch_text_url_via_proxy_or_direct(
+                GEOIP_CN_URL,
+                pref,
+                &self.outbounds,
+                &self.dialer,
+                &self.dns
+            ),
+            fetch_text_url_via_proxy_or_direct(
+                GEOSITE_CN_URL,
+                pref,
+                &self.outbounds,
+                &self.dialer,
+                &self.dns
+            ),
+            fetch_text_url_via_proxy_or_direct(
+                APPLE_CN_URL,
+                pref,
+                &self.outbounds,
+                &self.dialer,
+                &self.dns
+            ),
+            fetch_text_url_via_proxy_or_direct(
+                ADS_URL,
+                pref,
+                &self.outbounds,
+                &self.dialer,
+                &self.dns
+            ),
+        )?;
+
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let ruleset_dir = self
+            .config_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("rulesets");
+
+        let db = BuiltinRulesetDb::compile_verify_and_persist(
+            &geoip_txt,
+            &cn_txt,
+            &apple_txt,
+            &ads_txt,
+            "Loyalsoldier 在线权威库".to_string(),
+            now_ms,
+            &ruleset_dir,
+        )?;
+
+        Ok(self.router.swap_builtin_ruleset(Arc::new(db)))
+    }
+
+    fn pick_preferred_download_proxy(&self) -> Option<String> {
+        let cfg = self.config.read();
+        if let Some(ref g) = cfg.selected_global {
+            if !matches!(g.as_str(), "DIRECT" | "REJECT") {
+                return Some(g.clone());
+            }
+        }
+        for r in cfg.rules.iter().rev() {
+            let t = r.trim();
+            if let Some(rest) = t.strip_prefix("FINAL,").or_else(|| t.strip_prefix("MATCH,")) {
+                let target = rest.trim();
+                if !matches!(target, "DIRECT" | "REJECT") {
+                    return Some(target.to_string());
+                }
+            }
+        }
+        cfg.subscriptions
+            .first()
+            .map(|s| s.name.clone())
+            .or_else(|| cfg.outbounds.first().map(|o| o.name().to_string()))
     }
 
     /// Probes all nodes inside `sub_id` via `/cdn-cgi/trace` and persists `(exit_ip, country_code)` to disk.
@@ -992,6 +1141,26 @@ impl Engine {
         Ok((cfg, self.events.list(), chosen_backup))
     }
 
+    /// User action 3 in Event Center: Clear cooldown for a degraded relay jump host and probe it immediately.
+    pub async fn retry_relay_event(self: &Arc<Self>, event_id: &str) -> Result<Vec<RouterEvent>> {
+        let evt = self
+            .events
+            .get(event_id)
+            .ok_or_else(|| anyhow!("未找到事件 ID: '{}'", event_id))?;
+
+        self.outbounds
+            .clear_relay_cooldown_for_pair(&evt.subscription_name, &evt.failed_node);
+
+        match self.outbounds.probe_top_target(&evt.failed_node).await {
+            Ok(_) => {
+                self.events
+                    .resolve_relay_events_for_pair(&evt.subscription_id, &evt.failed_node);
+                Ok(self.events.list())
+            }
+            Err(e) => bail!("前置跳板「{}」探测仍不可达: {:#}", evt.failed_node, e),
+        }
+    }
+
     // ========================================================================
     // System Network Controls & Top-Level Probes
     // ========================================================================
@@ -1118,6 +1287,7 @@ impl Engine {
                 domain: None,
                 dst_ip: Some(ip),
                 dst_port: 443,
+                is_udp: false,
                 process_pid: None,
                 process_name: proc_name,
                 process_path: proc_path,
@@ -1128,6 +1298,7 @@ impl Engine {
                 domain: Some(host),
                 dst_ip: None,
                 dst_port: 443,
+                is_udp: false,
                 process_pid: None,
                 process_name: proc_name,
                 process_path: proc_path,
@@ -1136,9 +1307,11 @@ impl Engine {
         };
 
         let mut dec = self.router.route(&mut ctx);
-        // If top-level routes to a Subscription, also preview its Stage-2 internal resolution!
+        // If top-level routes to a Subscription, also preview its Stage-2 internal resolution (& optional jump chain)!
         if let Some(sub_rt) = self.outbounds.get_subscription_by_name(&dec.target) {
-            if let Some(ir) = match_sub_rules(&sub_rt.compiled_rules, sub_rt.has_process_rules, &mut ctx) {
+            if let Some(ir) =
+                match_sub_rules(&sub_rt.compiled_rules, sub_rt.has_process_rules, &mut ctx)
+            {
                 if let Some(rcc) = parse_region_target(&ir.target) {
                     let chosen = self
                         .outbounds
@@ -1159,6 +1332,11 @@ impl Engine {
             } else if let Ok((_, desc)) = self.outbounds.pick_sub_default_node(&sub_rt) {
                 dec.target = format!("{} → {}", sub_rt.config.name, desc);
             }
+            if let Some(ref detour_name) = sub_rt.config.detour {
+                dec.target = format!("{} (前置跳板) → {}", detour_name, dec.target);
+            }
+        } else if let Some(detour_name) = self.outbounds.get_top_detour(&dec.target) {
+            dec.target = format!("{} (前置跳板) → {}", detour_name, dec.target);
         }
         dec
     }
@@ -1227,6 +1405,7 @@ impl Engine {
             sub_active_defaults: self.outbounds.subscription_active_defaults(),
             node_telemetry: self.outbounds.telemetry_snapshot(),
             unresolved_events: self.events.unresolved_count(),
+            builtin_ruleset: self.router.builtin_ruleset_status(),
             traffic: TrafficSnapshot {
                 upload_total: self.upload_total.load(Ordering::Relaxed),
                 download_total: self.download_total.load(Ordering::Relaxed),
@@ -1281,7 +1460,40 @@ impl Engine {
         }
     }
 
-    /// Stage-2 Subscription Sub-Router execution (with Fail-Closed `REJECT` + Same-Region Failover + Event Center).
+    async fn dial_sub_member_node(
+        &self,
+        sub: &SubscriptionRuntime,
+        handler: &Arc<dyn OutboundHandler>,
+        leaf_desc: String,
+        target: &TargetAddr,
+        timeout_secs: u64,
+    ) -> Result<(BoxedStream, String)> {
+        let res = tokio::time::timeout(
+            Duration::from_secs(timeout_secs),
+            self.outbounds.connect_handler_with_detour(
+                true,
+                &sub.config.id,
+                &sub.config.name,
+                &leaf_desc,
+                handler,
+                sub.config.detour.as_deref(),
+                target,
+                0,
+            ),
+        )
+        .await
+        .map_err(|_| anyhow!("连接订阅节点 '{}' 握手超时", leaf_desc))??;
+
+        if let Some(ref dname) = sub.config.detour {
+            if !res.1.starts_with("DIRECT (跳板降级)") {
+                self.events
+                    .resolve_relay_events_for_pair(&sub.config.id, dname);
+            }
+        }
+        Ok(res)
+    }
+
+    /// Stage-2 Subscription Sub-Router execution (with Fail-Closed `REJECT` + Same-Region Failover + Chained Relay + Event Center).
     async fn connect_via_subscription(
         &self,
         sub: &SubscriptionRuntime,
@@ -1307,28 +1519,21 @@ impl Engine {
                 let mut last_chosen = String::new();
                 for (handler, chosen) in cands {
                     let key = OutboundManager::sub_node_key(sub_id, &chosen);
-                    match tokio::time::timeout(Duration::from_secs(6), handler.connect_tcp(target))
+                    let leaf_desc = format!("{} [规则 {}] → 自动最快 ({})", sub_name, expr, chosen);
+                    match self
+                        .dial_sub_member_node(sub, &handler, leaf_desc, target, 8)
                         .await
                     {
-                        Ok(Ok(s)) => {
+                        Ok((s, chain_label)) => {
                             self.outbounds.mark_node_success(&key);
                             self.outbounds.set_sub_sticky_winner(sub_id, &chosen);
-                            return Ok((
-                                s,
-                                format!("{} [规则 {}] → 自动最快 ({})", sub_name, expr, chosen),
-                            ));
+                            return Ok((s, chain_label));
                         }
-                        Ok(Err(e)) => {
+                        Err(e) => {
                             self.outbounds.mark_node_failure(&key);
                             self.outbounds.mark_node_failure(&key);
                             last_chosen = chosen;
                             last_err = Some(e);
-                        }
-                        Err(_) => {
-                            self.outbounds.mark_node_failure(&key);
-                            self.outbounds.mark_node_failure(&key);
-                            last_chosen = chosen.clone();
-                            last_err = Some(anyhow!("连接订阅节点 '{}' 超时", chosen));
                         }
                     }
                 }
@@ -1347,23 +1552,19 @@ impl Engine {
                     .pick_sub_region_candidates(sub, &region_cc, 3);
                 for (handler, chosen) in cands {
                     let key = OutboundManager::sub_node_key(sub_id, &chosen);
-                    match tokio::time::timeout(Duration::from_secs(6), handler.connect_tcp(target))
+                    let leaf_desc = format!("{} [{}自动] → {}", sub_name, cc_label, chosen);
+                    if let Ok((stream, chain_label)) = self
+                        .dial_sub_member_node(sub, &handler, leaf_desc, target, 8)
                         .await
                     {
-                        Ok(Ok(stream)) => {
-                            self.outbounds.mark_node_success(&key);
-                            self.outbounds
-                                .set_sub_region_sticky_winner(sub_id, &region_cc, &chosen);
-                            self.events.resolve_by_rule(sub_id, &ir.id);
-                            return Ok((
-                                stream,
-                                format!("{} [{}自动] → {}", sub_name, cc_label, chosen),
-                            ));
-                        }
-                        Ok(Err(_)) | Err(_) => {
-                            self.outbounds.mark_node_failure(&key);
-                            self.outbounds.mark_node_failure(&key);
-                        }
+                        self.outbounds.mark_node_success(&key);
+                        self.outbounds
+                            .set_sub_region_sticky_winner(sub_id, &region_cc, &chosen);
+                        self.events.resolve_by_rule(sub_id, &ir.id);
+                        return Ok((stream, chain_label));
+                    } else {
+                        self.outbounds.mark_node_failure(&key);
+                        self.outbounds.mark_node_failure(&key);
                     }
                 }
 
@@ -1396,23 +1597,16 @@ impl Engine {
             if primary_healthy {
                 if let Some(primary_handler) = sub.nodes.get(&ir.target) {
                     let key = OutboundManager::sub_node_key(sub_id, &ir.target);
-                    match tokio::time::timeout(
-                        Duration::from_secs(6),
-                        primary_handler.connect_tcp(target),
-                    )
-                    .await
+                    let leaf_desc = format!("{} [规则 {}] → {}", sub_name, expr, ir.target);
+                    if let Ok((stream, chain_label)) = self
+                        .dial_sub_member_node(sub, primary_handler, leaf_desc, target, 8)
+                        .await
                     {
-                        Ok(Ok(stream)) => {
-                            self.outbounds.mark_node_success(&key);
-                            return Ok((
-                                stream,
-                                format!("{} [规则 {}] → {}", sub_name, expr, ir.target),
-                            ));
-                        }
-                        Ok(Err(_)) | Err(_) => {
-                            self.outbounds.mark_node_failure(&key);
-                            self.outbounds.mark_node_failure(&key); // Mark immediately down for failover
-                        }
+                        self.outbounds.mark_node_success(&key);
+                        return Ok((stream, chain_label));
+                    } else {
+                        self.outbounds.mark_node_failure(&key);
+                        self.outbounds.mark_node_failure(&key); // Mark immediately down for failover
                     }
                 }
             }
@@ -1457,11 +1651,13 @@ impl Engine {
                         let cands = self.outbounds.same_region_candidates(sub, &ir.target, cc);
                         for (cand_name, cand_handler) in cands.into_iter().take(3) {
                             let ckey = OutboundManager::sub_node_key(sub_id, &cand_name);
-                            if let Ok(Ok(stream)) = tokio::time::timeout(
-                                Duration::from_secs(6),
-                                cand_handler.connect_tcp(target),
-                            )
-                            .await
+                            let leaf_desc = format!(
+                                "{} [同国容灾 {}: {} → {}]",
+                                sub_name, cc, ir.target, cand_name
+                            );
+                            if let Ok((stream, chain_label)) = self
+                                .dial_sub_member_node(sub, &cand_handler, leaf_desc, target, 8)
+                                .await
                             {
                                 self.outbounds.mark_node_success(&ckey);
                                 self.events.upsert_rule_event(
@@ -1484,13 +1680,7 @@ impl Engine {
                                         cand_name
                                     ),
                                 );
-                                return Ok((
-                                    stream,
-                                    format!(
-                                        "{} [同国容灾 {}: {} → {}]",
-                                        sub_name, cc, ir.target, cand_name
-                                    ),
-                                ));
+                                return Ok((stream, chain_label));
                             } else {
                                 self.outbounds.mark_node_failure(&ckey);
                             }
@@ -1543,25 +1733,21 @@ impl Engine {
             let mut last_chosen = String::new();
             for (handler, chosen) in cands {
                 let node_key = OutboundManager::sub_node_key(sub_id, &chosen);
-                match tokio::time::timeout(Duration::from_secs(6), handler.connect_tcp(target))
+                let leaf_desc = format!("{} → 自动最快 ({})", sub_name, chosen);
+                match self
+                    .dial_sub_member_node(sub, &handler, leaf_desc, target, 8)
                     .await
                 {
-                    Ok(Ok(s)) => {
+                    Ok((s, chain_label)) => {
                         self.outbounds.mark_node_success(&node_key);
                         self.outbounds.set_sub_sticky_winner(sub_id, &chosen);
-                        return Ok((s, format!("{} → 自动最快 ({})", sub_name, chosen)));
+                        return Ok((s, chain_label));
                     }
-                    Ok(Err(e)) => {
+                    Err(e) => {
                         self.outbounds.mark_node_failure(&node_key);
                         self.outbounds.mark_node_failure(&node_key);
                         last_chosen = chosen;
                         last_err = Some(e);
-                    }
-                    Err(_) => {
-                        self.outbounds.mark_node_failure(&node_key);
-                        self.outbounds.mark_node_failure(&node_key);
-                        last_chosen = chosen.clone();
-                        last_err = Some(anyhow!("连接订阅节点 '{}' 超时", chosen));
                     }
                 }
             }
@@ -1572,26 +1758,23 @@ impl Engine {
             ));
         }
 
-        let (handler, desc) = self.outbounds.pick_sub_default_node(sub).map_err(|e| {
-            (e, format!("{} → 无可用节点", sub_name), "error")
-        })?;
+        let (handler, desc) = self
+            .outbounds
+            .pick_sub_default_node(sub)
+            .map_err(|e| (e, format!("{} → 无可用节点", sub_name), "error"))?;
         let node_key = OutboundManager::sub_node_key(sub_id, handler.name());
-        match tokio::time::timeout(Duration::from_secs(10), handler.connect_tcp(target)).await {
-            Ok(Ok(s)) => {
+        let leaf_desc = format!("{} → {}", sub_name, desc);
+        match self
+            .dial_sub_member_node(sub, &handler, leaf_desc.clone(), target, 12)
+            .await
+        {
+            Ok((s, chain_label)) => {
                 self.outbounds.mark_node_success(&node_key);
-                Ok((s, format!("{} → {}", sub_name, desc)))
+                Ok((s, chain_label))
             }
-            Ok(Err(e)) => {
+            Err(e) => {
                 self.outbounds.mark_node_failure(&node_key);
-                Err((e, format!("{} → {}", sub_name, desc), "error"))
-            }
-            Err(_) => {
-                self.outbounds.mark_node_failure(&node_key);
-                Err((
-                    anyhow!("连接订阅节点 '{}' 握手超时", desc),
-                    format!("{} → {}", sub_name, desc),
-                    "error",
-                ))
+                Err((e, leaf_desc, "error"))
             }
         }
     }
@@ -1612,13 +1795,33 @@ fn merged_dns_policies(cfg: &AppConfig) -> HashMap<String, String> {
 
 fn sanitize_top_level_rules(cfg: &mut AppConfig) {
     let mut valid_top = HashSet::new();
+    let mut valid_relay_peers = HashSet::new();
     valid_top.insert("DIRECT".to_string());
     valid_top.insert("REJECT".to_string());
     for ob in &cfg.outbounds {
         valid_top.insert(ob.name().to_string());
+        valid_relay_peers.insert(ob.name().to_string());
     }
     for sub in &cfg.subscriptions {
         valid_top.insert(sub.name.clone());
+        valid_relay_peers.insert(sub.name.clone());
+    }
+
+    // Clear dangling `detour` references if a jump peer was deleted
+    for ob in &mut cfg.outbounds {
+        let self_name = ob.name().to_string();
+        if let Some(d) = ob.detour() {
+            if !valid_relay_peers.contains(d) || d == self_name {
+                ob.set_detour(None);
+            }
+        }
+    }
+    for sub in &mut cfg.subscriptions {
+        if let Some(ref d) = sub.detour {
+            if !valid_relay_peers.contains(d) || d == &sub.name {
+                sub.detour = None;
+            }
+        }
     }
 
     if let Some(ref g) = cfg.selected_global {
@@ -1687,6 +1890,24 @@ fn is_target_self_inbound(
 
 #[async_trait]
 impl InboundDispatcher for Engine {
+    fn allow_udp_datagram(&self, src_addr: SocketAddr, dst_addr: SocketAddr) -> bool {
+        let domain = match dst_addr.ip() {
+            IpAddr::V4(v4) => self.dns.fake_pool().lookup_domain(v4),
+            IpAddr::V6(_) => None,
+        };
+        let mut ctx = RouteContext {
+            domain,
+            dst_ip: Some(dst_addr.ip()),
+            dst_port: dst_addr.port(),
+            is_udp: true,
+            process_pid: None,
+            process_name: None,
+            process_path: None,
+            src_addr: Some(src_addr),
+        };
+        self.router.route(&mut ctx).target != "REJECT"
+    }
+
     async fn dispatch_tcp(
         &self,
         inbound_tag: &'static str,
@@ -1766,11 +1987,16 @@ impl InboundDispatcher for Engine {
             );
         }
 
-        // Stage 1: Top-Level Router (always attribute local client process via zero-subprocess `pcblist_n` + `proc_pidpath`)
+        // Stage 1: Top-Level Router (always attribute local client process via zero-subprocess `pcblist_n` + `proc_pidpath`).
+        // Built-in rules are evaluated strictly WITHOUT local DNS resolution (`no-resolve` invariant)
+        // so uncertain domains never leak DNS queries locally!
         let mut ctx = RouteContext::from_target(&target, Some(src_addr));
         ctx.populate_process_info();
 
-        if ctx.dst_ip.is_none() && self.router.has_resolvable_public_cidr_rules() {
+        if ctx.dst_ip.is_none()
+            && self.router.has_resolvable_public_cidr_rules()
+            && self.router.match_builtin_only(&ctx).is_none()
+        {
             if let Some(ref dom) = ctx.domain {
                 if !dom.eq_ignore_ascii_case("localhost") && !dom.ends_with(".localhost") {
                     if let Ok(resolved_ip) = self.dns.resolve_real_ip(dom).await {
@@ -1851,12 +2077,32 @@ impl InboundDispatcher for Engine {
                 }
             } else if let Some(top_handler) = self.outbounds.get_top_node(&decision.target) {
                 let top_key = OutboundManager::top_node_key(&decision.target);
-                let connect_res =
-                    tokio::time::timeout(Duration::from_secs(10), top_handler.connect_tcp(&target))
-                        .await;
+                let top_detour = self.outbounds.get_top_detour(&decision.target);
+                let connect_res = tokio::time::timeout(
+                    Duration::from_secs(12),
+                    self.outbounds.connect_handler_with_detour(
+                        false,
+                        &top_key,
+                        &decision.target,
+                        &decision.target,
+                        &top_handler,
+                        top_detour.as_deref(),
+                        &target,
+                        0,
+                    ),
+                )
+                .await;
                 match connect_res {
-                    Ok(Ok(s)) => {
+                    Ok(Ok((s, chain_label))) => {
                         self.outbounds.mark_node_success(&top_key);
+                        if let Some(ref dname) = top_detour {
+                            if !chain_label.starts_with("DIRECT (跳板降级)") {
+                                self.events.resolve_relay_events_for_pair(&top_key, dname);
+                            }
+                        }
+                        if chain_label != decision.target {
+                            self.update_connection_outbound(id, &chain_label, "active");
+                        }
                         s
                     }
                     Ok(Err(err)) => {

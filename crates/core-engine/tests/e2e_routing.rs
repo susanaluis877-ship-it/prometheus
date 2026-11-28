@@ -1,9 +1,9 @@
 use base64::Engine as _;
 use core_config::{
-    AppConfig, InboundConfig, OutboundConfig, RoutingMode, RuleFailoverPolicy, SubDefaultMode,
-    SubInternalRule, SubscriptionConfig, TunConfig, VlessTransport,
+    AppConfig, BuiltinRulesConfig, InboundConfig, OutboundConfig, RoutingMode, RuleFailoverPolicy,
+    SubDefaultMode, SubInternalRule, SubscriptionConfig, TunConfig, VlessTransport,
 };
-use core_engine::Engine;
+use core_engine::{Engine, EventKind, EventSeverity};
 use core_outbound::reality::{accept_reality_for_test, decode_short_id};
 use core_outbound::vision::VisionStream;
 use core_outbound::vless::VISION_ADDON_BYTES;
@@ -314,6 +314,7 @@ async fn test_e2e_two_stage_routing_and_failover_events() {
         mode: RoutingMode::Rule,
         selected_global: None,
         dns: Default::default(),
+        builtin_rules: BuiltinRulesConfig::default(),
         outbounds: vec![
             OutboundConfig::Http {
                 name: "Node-HTTP".to_string(),
@@ -324,6 +325,7 @@ async fn test_e2e_two_stage_routing_and_failover_events() {
                 exit_ip: None,
                 country_code: None,
                 subscription_id: None,
+                detour: None,
             },
             OutboundConfig::Socks5 {
                 name: "Node-SOCKS5".to_string(),
@@ -334,6 +336,7 @@ async fn test_e2e_two_stage_routing_and_failover_events() {
                 exit_ip: None,
                 country_code: None,
                 subscription_id: None,
+                detour: None,
             },
             OutboundConfig::Shadowsocks {
                 name: "Node-SS".to_string(),
@@ -344,6 +347,7 @@ async fn test_e2e_two_stage_routing_and_failover_events() {
                 exit_ip: None,
                 country_code: None,
                 subscription_id: None,
+                detour: None,
             },
             OutboundConfig::Vless {
                 name: "Node-Reality".to_string(),
@@ -362,6 +366,7 @@ async fn test_e2e_two_stage_routing_and_failover_events() {
                 exit_ip: None,
                 country_code: None,
                 subscription_id: None,
+                detour: None,
             },
         ],
         subscriptions: vec![SubscriptionConfig {
@@ -382,6 +387,7 @@ async fn test_e2e_two_stage_routing_and_failover_events() {
                     exit_ip: Some("203.0.113.1".to_string()),
                     country_code: Some("HK".to_string()),
                     subscription_id: None,
+                    detour: None,
                 },
                 OutboundConfig::Socks5 {
                     name: "US-Primary".to_string(),
@@ -392,6 +398,7 @@ async fn test_e2e_two_stage_routing_and_failover_events() {
                     exit_ip: Some("198.51.100.1".to_string()),
                     country_code: Some("US".to_string()),
                     subscription_id: None,
+                    detour: None,
                 },
                 OutboundConfig::Socks5 {
                     name: "US-Backup".to_string(),
@@ -402,6 +409,7 @@ async fn test_e2e_two_stage_routing_and_failover_events() {
                     exit_ip: Some("198.51.100.2".to_string()),
                     country_code: Some("US".to_string()),
                     subscription_id: None,
+                    detour: None,
                 },
             ],
             internal_rules: vec![
@@ -428,6 +436,7 @@ async fn test_e2e_two_stage_routing_and_failover_events() {
             default_mode: SubDefaultMode::Manual,
             selected_node: Some("HK-Default".to_string()),
             tolerance_ms: 50,
+            detour: None,
         }],
         rules: vec![
             "DOMAIN-SUFFIX,reality.test,Node-Reality".to_string(),
@@ -632,6 +641,306 @@ async fn test_e2e_two_stage_routing_and_failover_events() {
             .unwrap();
     assert!(r_region.contains("PONG:/region-us-ok"));
     assert_eq!(sub_us_backup_hits.load(Ordering::SeqCst), prev_us_backup + 1);
+
+    engine.shutdown().await;
+    let _ = std::fs::remove_dir_all(tmp_dir);
+}
+
+/// Real SOCKS5 jump relay that dials the actual requested destination `(host, port)` and supports
+/// deterministic on-demand shutdown to test chained proxy -> direct fallback & Event Center alerts!
+async fn spawn_killable_socks5_relay(
+    hits: Arc<AtomicUsize>,
+) -> (SocketAddr, tokio::sync::oneshot::Sender<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut stop_rx => {
+                    drop(listener);
+                    break;
+                }
+                accepted = listener.accept() => {
+                    let Ok((mut client, _)) = accepted else { break; };
+                    let hits_c = hits.clone();
+                    tokio::spawn(async move {
+                        let mut head = [0u8; 2];
+                        if client.read_exact(&mut head).await.is_err() {
+                            return;
+                        }
+                        let mut methods = vec![0u8; head[1] as usize];
+                        if client.read_exact(&mut methods).await.is_err() {
+                            return;
+                        }
+                        let _ = client.write_all(&[0x05, 0x00]).await;
+
+                        let mut req = [0u8; 4];
+                        if client.read_exact(&mut req).await.is_err() {
+                            return;
+                        }
+                        let next_hop = match req[3] {
+                            0x01 => {
+                                let mut buf = [0u8; 6];
+                                client.read_exact(&mut buf).await.unwrap();
+                                let ip = std::net::Ipv4Addr::new(buf[0], buf[1], buf[2], buf[3]);
+                                let port = u16::from_be_bytes([buf[4], buf[5]]);
+                                SocketAddr::from((ip, port))
+                            }
+                            0x03 => {
+                                let mut dlen = [0u8; 1];
+                                client.read_exact(&mut dlen).await.unwrap();
+                                let mut dom = vec![0u8; dlen[0] as usize];
+                                client.read_exact(&mut dom).await.unwrap();
+                                let mut pbuf = [0u8; 2];
+                                client.read_exact(&mut pbuf).await.unwrap();
+                                let port = u16::from_be_bytes(pbuf);
+                                let host = String::from_utf8_lossy(&dom).into_owned();
+                                format!("{}:{}", host, port).parse().unwrap()
+                            }
+                            _ => return,
+                        };
+                        hits_c.fetch_add(1, Ordering::SeqCst);
+                        client
+                            .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                            .await
+                            .unwrap();
+                        let mut upstream = TcpStream::connect(next_hop).await.unwrap();
+                        let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                    });
+                }
+            }
+        }
+    });
+    (addr, stop_tx)
+}
+
+#[tokio::test]
+async fn test_e2e_proxy_chaining_direct_fallback_and_builtin_rules() {
+    let target_addr = spawn_target_http_server().await;
+
+    let relay_hits = Arc::new(AtomicUsize::new(0));
+    let landing_reality_hits = Arc::new(AtomicUsize::new(0));
+    let sub_landing_hits = Arc::new(AtomicUsize::new(0));
+
+    let (relay_addr, kill_relay_tx) = spawn_killable_socks5_relay(relay_hits.clone()).await;
+
+    let vless_uuid = Uuid::new_v4();
+    let reality_sk = X25519StaticSecret::random_from_rng(OsRng);
+    let reality_pk = X25519PublicKey::from(&reality_sk);
+    let pbk_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(reality_pk.as_bytes());
+    let sid_hex = "0123456789abcdef";
+    let landing_reality_addr = spawn_mock_vless_reality_vision_server(
+        vless_uuid,
+        reality_sk,
+        sid_hex,
+        target_addr,
+        landing_reality_hits.clone(),
+    )
+    .await;
+
+    let sub_landing_addr =
+        spawn_mock_ss_server("sub-landing-secret", target_addr, sub_landing_hits.clone()).await;
+
+    let tmp_dir = std::env::temp_dir().join(format!("prom-chain-e2e-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let tmp_cfg_path = tmp_dir.join("config.yaml");
+
+    let cfg = AppConfig {
+        inbound: InboundConfig {
+            mixed_port: {
+                let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                l.local_addr().unwrap().port()
+            },
+            bind_address: "127.0.0.1".to_string(),
+            allow_lan: false,
+            system_proxy: false,
+            tun: TunConfig::default(),
+        },
+        mode: RoutingMode::Rule,
+        selected_global: None,
+        dns: Default::default(),
+        builtin_rules: BuiltinRulesConfig {
+            private_direct: true,
+            reject_ads: true,
+            apple_cn_direct: true,
+            geosite_cn_direct: true,
+            geoip_cn_direct: true,
+            block_quic: true,
+        },
+        outbounds: vec![
+            OutboundConfig::Socks5 {
+                name: "Relay-Jump".to_string(),
+                server: "127.0.0.1".to_string(),
+                port: relay_addr.port(),
+                username: None,
+                password: None,
+                exit_ip: None,
+                country_code: Some("HK".to_string()),
+                subscription_id: None,
+                detour: None,
+            },
+            OutboundConfig::Vless {
+                name: "US-Landing".to_string(),
+                server: "127.0.0.1".to_string(),
+                port: landing_reality_addr.port(),
+                uuid: vless_uuid,
+                transport: VlessTransport::Reality,
+                flow: Some("xtls-rprx-vision".to_string()),
+                sni: Some("www.yahoo.com".to_string()),
+                reality_public_key: Some(pbk_b64),
+                reality_short_id: Some(sid_hex.to_string()),
+                fingerprint: Some("chrome".to_string()),
+                ws_path: None,
+                ws_host: None,
+                skip_cert_verify: false,
+                exit_ip: None,
+                country_code: Some("US".to_string()),
+                subscription_id: None,
+                detour: Some("Relay-Jump".to_string()),
+            },
+        ],
+        subscriptions: vec![SubscriptionConfig {
+            id: "sub-chained".to_string(),
+            name: "Sub-Chained".to_string(),
+            url: "https://example.com/sub-chained".to_string(),
+            updated_at_ms: 0,
+            update_interval_hours: None,
+            user_info: None,
+            nameserver_policy: HashMap::new(),
+            nodes: vec![OutboundConfig::Shadowsocks {
+                name: "Sub-SS-Exit".to_string(),
+                server: "127.0.0.1".to_string(),
+                port: sub_landing_addr.port(),
+                cipher: "aes-256-gcm".to_string(),
+                password: "sub-landing-secret".to_string(),
+                exit_ip: None,
+                country_code: Some("JP".to_string()),
+                subscription_id: None,
+                detour: None,
+            }],
+            internal_rules: vec![],
+            default_mode: SubDefaultMode::Manual,
+            selected_node: Some("Sub-SS-Exit".to_string()),
+            tolerance_ms: 50,
+            detour: Some("Relay-Jump".to_string()),
+        }],
+        rules: vec![
+            // Even though user custom rules try to send qq.com / doubleclick.net to US-Landing,
+            // Built-in Rules MUST take strictly higher priority!
+            "DOMAIN-SUFFIX,qq.com,US-Landing".to_string(),
+            "DOMAIN-SUFFIX,doubleclick.net,US-Landing".to_string(),
+            "DOMAIN-SUFFIX,subchain.org,Sub-Chained".to_string(),
+            "FINAL,US-Landing".to_string(),
+        ],
+    };
+
+    let engine = Engine::start_with_config(tmp_cfg_path, cfg, false)
+        .await
+        .unwrap();
+    let mixed_addr = engine.mixed_listen_addr().await.unwrap();
+
+    // 1. Verify Built-in Rules strictly override Custom Rules + strict `no-resolve` behavior:
+    let dec_cn = engine.test_rule("https://www.qq.com", None);
+    assert_eq!(dec_cn.target, "DIRECT");
+    assert_eq!(dec_cn.matched_rule, "[内置] GEOSITE,CN,DIRECT");
+
+    let dec_ads = engine.test_rule("https://stats.g.doubleclick.net", None);
+    assert_eq!(dec_ads.target, "REJECT");
+    assert_eq!(dec_ads.matched_rule, "[内置] GEOSITE,CATEGORY-ADS,REJECT");
+
+    let dec_apple_cn = engine.test_rule("https://swcdn.apple.com", None);
+    assert_eq!(dec_apple_cn.target, "DIRECT");
+    assert_eq!(dec_apple_cn.matched_rule, "[内置] GEOSITE,APPLE-CN,DIRECT");
+
+    let dec_geoip_cn = engine.test_rule("223.5.5.5", None);
+    assert_eq!(dec_geoip_cn.target, "DIRECT");
+    assert_eq!(dec_geoip_cn.matched_rule, "[内置] GEOIP,CN,DIRECT");
+
+    // Foreign / uncertain domain MUST fall through to custom rules (`FINAL,US-Landing`) with chain preview!
+    let dec_claude = engine.test_rule("https://claude.ai", None);
+    assert_eq!(dec_claude.target, "Relay-Jump (前置跳板) → US-Landing");
+    assert_eq!(dec_claude.matched_rule, "FINAL,US-Landing");
+
+    // Ad domain via SOCKS5 is rejected at Stage-1 built-in rules without touching Relay-Jump or US-Landing!
+    assert!(
+        request_via_mixed_socks5(mixed_addr, "stats.g.doubleclick.net", 443, "/ad")
+            .await
+            .is_err()
+    );
+    assert_eq!(relay_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(landing_reality_hits.load(Ordering::SeqCst), 0);
+
+    // 2. Chained Standalone VLESS-REALITY-Vision over `Relay-Jump` SOCKS5 succeeds end-to-end!
+    let r1 = request_via_mixed_socks5(mixed_addr, "claude.ai", 443, "/chained-vless")
+        .await
+        .unwrap();
+    assert!(r1.contains("PONG:/chained-vless"));
+    assert_eq!(relay_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(landing_reality_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(engine.list_events().len(), 0);
+    {
+        let conns = engine.recent_connections();
+        let c = conns
+            .iter()
+            .find(|c| c.destination == "claude.ai:443")
+            .unwrap();
+        assert_eq!(c.outbound, "Relay-Jump → US-Landing");
+    }
+
+    // 3. Chained Subscription (`Sub-Chained` -> `Sub-SS-Exit` via `Relay-Jump`) ALSO succeeds end-to-end!
+    let r2 = request_via_mixed_socks5(mixed_addr, "api.subchain.org", 443, "/chained-sub")
+        .await
+        .unwrap();
+    assert!(r2.contains("PONG:/chained-sub"));
+    assert_eq!(relay_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(sub_landing_hits.load(Ordering::SeqCst), 1);
+    {
+        let conns = engine.recent_connections();
+        let c = conns
+            .iter()
+            .find(|c| c.destination == "api.subchain.org:443")
+            .unwrap();
+        assert_eq!(c.outbound, "Relay-Jump → Sub-Chained → Sub-SS-Exit");
+    }
+
+    // 4. Kill `Relay-Jump` -> verify `US-Landing` automatically falls back to Direct AND emits Warning in Event Center!
+    let _ = kill_relay_tx.send(());
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+
+    let r3 = request_via_mixed_socks5(mixed_addr, "api.anthropic.com", 443, "/fallback-direct-1")
+        .await
+        .unwrap();
+    assert!(r3.contains("PONG:/fallback-direct-1"));
+    assert_eq!(landing_reality_hits.load(Ordering::SeqCst), 2);
+
+    let evts = engine.list_events();
+    assert_eq!(evts.len(), 1);
+    assert_eq!(evts[0].kind, EventKind::RelayFallbackDirect);
+    assert_eq!(evts[0].severity, EventSeverity::Warning);
+    assert_eq!(evts[0].failed_node, "Relay-Jump");
+    assert_eq!(evts[0].subscription_name, "US-Landing");
+    assert_eq!(evts[0].blocked_hits, 1);
+    assert!(!evts[0].resolved);
+    {
+        let conns = engine.recent_connections();
+        let c = conns
+            .iter()
+            .find(|c| c.destination == "api.anthropic.com:443")
+            .unwrap();
+        assert_eq!(c.outbound, "DIRECT (跳板降级) → US-Landing");
+    }
+
+    // 5. Second request during 30s circuit-breaker cooldown immediately uses direct fallback & deduplicates event!
+    let r4 = request_via_mixed_socks5(mixed_addr, "platform.openai.com", 443, "/fallback-direct-2")
+        .await
+        .unwrap();
+    assert!(r4.contains("PONG:/fallback-direct-2"));
+    assert_eq!(landing_reality_hits.load(Ordering::SeqCst), 3);
+    let evts2 = engine.list_events();
+    assert_eq!(evts2.len(), 1);
+    assert_eq!(evts2[0].blocked_hits, 2);
 
     engine.shutdown().await;
     let _ = std::fs::remove_dir_all(tmp_dir);

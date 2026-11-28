@@ -289,8 +289,26 @@ async fn read_response_headers<R: AsyncRead + Unpin>(
 }
 
 async fn http_get_bytes(raw_url: &str, accept: &str) -> Result<Vec<u8>> {
-    let tls = build_tls_connector()?;
     let proxy = detect_local_mixed_proxy();
+    match http_get_bytes_inner(raw_url, accept, proxy).await {
+        Ok(bytes) => Ok(bytes),
+        Err(e) if proxy.is_some() => {
+            // Shared proxy exit IPs sometimes hit GitHub API unauthenticated 403 rate limits;
+            // retry once via direct socket before surfacing an error.
+            http_get_bytes_inner(raw_url, accept, None)
+                .await
+                .or(Err(e))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+async fn http_get_bytes_inner(
+    raw_url: &str,
+    accept: &str,
+    proxy: Option<SocketAddr>,
+) -> Result<Vec<u8>> {
+    let tls = build_tls_connector()?;
     let mut current = Url::parse(raw_url).context("无效的请求 URL")?;
     let initial_host = current.host_str().unwrap_or("").to_ascii_lowercase();
 

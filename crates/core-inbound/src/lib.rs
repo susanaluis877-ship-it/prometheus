@@ -19,4 +19,10 @@ pub trait InboundDispatcher: Send + Sync + 'static {
         src_addr: SocketAddr,
         target: TargetAddr,
     ) -> Result<()>;
+
+    /// Evaluates whether a raw UDP datagram intercepted by TUN (e.g. QUIC UDP `:443`) should be
+    /// permitted to egress or dropped by Built-in Rule #6 (`block_quic`).
+    fn allow_udp_datagram(&self, _src_addr: SocketAddr, _dst_addr: SocketAddr) -> bool {
+        true
+    }
 }

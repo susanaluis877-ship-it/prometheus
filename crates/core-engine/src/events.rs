@@ -15,6 +15,7 @@ pub enum EventKind {
     RuleTargetOffline,
     SameRegionFailover,
     SameRegionExhausted,
+    RelayFallbackDirect,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -165,6 +166,63 @@ impl EventStore {
         let mut changed = false;
         for e in guard.iter_mut() {
             if !e.resolved && e.subscription_id == subscription_id && e.rule_id == rule_id {
+                e.resolved = true;
+                e.updated_at_ms = now;
+                changed = true;
+            }
+        }
+        if changed {
+            self.persist_locked(&guard);
+        }
+    }
+
+    pub fn upsert_relay_fallback_event(
+        &self,
+        owner_is_sub: bool,
+        owner_id: &str,
+        owner_name: &str,
+        detour_name: &str,
+        error_summary: &str,
+        increment_hits: bool,
+    ) -> RouterEvent {
+        let rule_id = format!("detour::{}", detour_name);
+        let rule_expr = format!("{} (前置跳板: {})", owner_name, detour_name);
+        let msg = format!(
+            "{}「{}」配置的前置跳板「{}」不可用（{}），已自动降级为本地直连落地节点（30秒熔断冷却）",
+            if owner_is_sub { "订阅" } else { "节点" },
+            owner_name,
+            detour_name,
+            error_summary
+        );
+        self.upsert_rule_event(
+            EventKind::RelayFallbackDirect,
+            EventSeverity::Warning,
+            owner_id,
+            owner_name,
+            &rule_id,
+            &rule_expr,
+            detour_name,
+            None,
+            Some("DIRECT (直连降级)".to_string()),
+            increment_hits,
+            msg,
+        )
+    }
+
+    pub fn resolve_relay_events_for_pair(&self, owner_id: &str, detour_name: &str) {
+        let rule_id = format!("detour::{}", detour_name);
+        self.resolve_by_rule(owner_id, &rule_id);
+    }
+
+    pub fn resolve_relay_events_for_owner(&self, owner_id: &str) {
+        let mut guard = self.events.lock();
+        let now = now_ms();
+        let mut changed = false;
+        for e in guard.iter_mut() {
+            if !e.resolved
+                && e.kind == EventKind::RelayFallbackDirect
+                && e.subscription_id == owner_id
+            {
                 e.resolved = true;
                 e.updated_at_ms = now;
                 changed = true;

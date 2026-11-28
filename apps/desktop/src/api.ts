@@ -1,6 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   AppConfig,
+  BuiltinRulesConfig,
+  BuiltinRulesetStatus,
   EngineStatus,
   NodeProbeResult,
   OutboundConfig,
@@ -167,6 +169,12 @@ export const api = {
       body: JSON.stringify({ id, internal_rules }),
     }),
 
+  setSubscriptionDetour: (id: string, detour: string | null) =>
+    request<AppConfig>("/api/subscriptions/detour", {
+      method: "POST",
+      body: JSON.stringify({ id, detour: detour?.trim() || null }),
+    }),
+
   // Event Center APIs
   getEvents: () => request<RouterEvent[]>("/api/events"),
 
@@ -186,6 +194,12 @@ export const api = {
       body: JSON.stringify({ event_id }),
     }),
 
+  retryRelayEvent: (event_id: string) =>
+    request<RouterEvent[]>("/api/events/retry-relay", {
+      method: "POST",
+      body: JSON.stringify({ event_id }),
+    }),
+
   dismissEvent: (event_id: string) =>
     request<RouterEvent[]>("/api/events/dismiss", {
       method: "POST",
@@ -194,6 +208,18 @@ export const api = {
 
   clearResolvedEvents: () =>
     request<RouterEvent[]>("/api/events/clear-resolved", {
+      method: "POST",
+      body: "{}",
+    }),
+
+  saveBuiltinRules: (builtin_rules: BuiltinRulesConfig) =>
+    request<AppConfig>("/api/rules/builtin", {
+      method: "POST",
+      body: JSON.stringify(builtin_rules),
+    }),
+
+  refreshBuiltinRulesets: () =>
+    request<BuiltinRulesetStatus>("/api/rules/builtin/refresh", {
       method: "POST",
       body: "{}",
     }),

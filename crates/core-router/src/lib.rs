@@ -1,11 +1,16 @@
+pub mod builtin;
 pub mod process;
+
+pub use builtin::{BuiltinRulesetDb, BuiltinRulesetStatus};
 
 use anyhow::{bail, Context, Result};
 use arc_swap::ArcSwap;
-use core_config::{AppConfig, RoutingMode, SubInternalRule, TargetAddr};
+use builtin::{is_explicit_cn_domain, is_private_lan_target};
+use core_config::{AppConfig, BuiltinRulesConfig, RoutingMode, SubInternalRule, TargetAddr};
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, SocketAddr};
+use std::path::Path;
 use std::sync::Arc;
 
 #[derive(Debug, Clone)]
@@ -150,6 +155,7 @@ pub struct RouteContext {
     pub domain: Option<String>,
     pub dst_ip: Option<IpAddr>,
     pub dst_port: u16,
+    pub is_udp: bool,
     pub process_pid: Option<u32>,
     pub process_name: Option<String>,
     pub process_path: Option<String>,
@@ -163,6 +169,7 @@ impl RouteContext {
                 domain: Some(d.trim().trim_end_matches('.').to_ascii_lowercase()),
                 dst_ip: None,
                 dst_port: *p,
+                is_udp: false,
                 process_pid: None,
                 process_name: None,
                 process_path: None,
@@ -172,6 +179,7 @@ impl RouteContext {
                 domain: None,
                 dst_ip: Some(*ip),
                 dst_port: *p,
+                is_udp: false,
                 process_pid: None,
                 process_name: None,
                 process_path: None,
@@ -204,6 +212,7 @@ struct RouterSnapshot {
     mode: RoutingMode,
     selected_global: Option<String>,
     first_outbound: Option<String>,
+    builtin: BuiltinRulesConfig,
     rules: Vec<CompiledRule>,
     has_process_rules: bool,
     has_resolvable_public_cidr: bool,
@@ -211,13 +220,23 @@ struct RouterSnapshot {
 
 pub struct Router {
     inner: ArcSwap<RouterSnapshot>,
+    builtin_db: ArcSwap<BuiltinRulesetDb>,
 }
 
 impl Router {
     pub fn from_config(cfg: &AppConfig) -> Result<Self> {
+        Self::from_config_with_ruleset_dir(cfg, None)
+    }
+
+    pub fn from_config_with_ruleset_dir(
+        cfg: &AppConfig,
+        ruleset_dir: Option<&Path>,
+    ) -> Result<Self> {
         let snapshot = compile_snapshot(cfg)?;
+        let db = BuiltinRulesetDb::load_from_dir_or_embedded(ruleset_dir);
         Ok(Self {
             inner: ArcSwap::from_pointee(snapshot),
+            builtin_db: ArcSwap::new(db),
         })
     }
 
@@ -227,11 +246,102 @@ impl Router {
         Ok(())
     }
 
-    /// Returns `true` if the active ruleset contains at least one public `IP-CIDR` rule without `no-resolve`
-    /// (private RFC1918/loopback CIDRs never trigger local DNS resolution on domain requests).
+    pub fn builtin_ruleset_status(&self) -> BuiltinRulesetStatus {
+        self.builtin_db.load().status.clone()
+    }
+
+    pub fn swap_builtin_ruleset(&self, new_db: Arc<BuiltinRulesetDb>) -> BuiltinRulesetStatus {
+        let st = new_db.status.clone();
+        self.builtin_db.store(new_db);
+        st
+    }
+
+    /// Returns `true` if the active custom ruleset contains at least one public `IP-CIDR` rule without `no-resolve`.
+    /// Note: Built-in `GEOIP,CN` is strictly `no-resolve` so uncertain domains NEVER trigger local DNS leaks!
     pub fn has_resolvable_public_cidr_rules(&self) -> bool {
         let snap = self.inner.load();
         snap.mode == RoutingMode::Rule && snap.has_resolvable_public_cidr
+    }
+
+    /// Evaluates ONLY the high-priority Built-in Rules (in `Rule` mode) without touching DNS.
+    /// Used by `Engine` before any custom `IP-CIDR` resolution and inside `route()`.
+    pub fn match_builtin_only(&self, ctx: &RouteContext) -> Option<RouteDecision> {
+        let snap = self.inner.load();
+        if snap.mode != RoutingMode::Rule {
+            return None;
+        }
+        let norm_domain = ctx
+            .domain
+            .as_deref()
+            .map(|d| d.trim().trim_end_matches('.').to_ascii_lowercase());
+        self.eval_builtin_rules(&snap.builtin, norm_domain.as_deref(), ctx)
+    }
+
+    fn eval_builtin_rules(
+        &self,
+        b: &BuiltinRulesConfig,
+        norm_domain: Option<&str>,
+        ctx: &RouteContext,
+    ) -> Option<RouteDecision> {
+        // 1. Private LAN & CGNAT Direct
+        if b.private_direct && is_private_lan_target(norm_domain, ctx.dst_ip) {
+            return Some(RouteDecision {
+                target: "DIRECT".to_string(),
+                matched_rule: "[内置] PRIVATE-NET,DIRECT".to_string(),
+            });
+        }
+
+        // 6 (UDP fast-path). QUIC (UDP :443) Reject
+        if b.block_quic && ctx.is_udp && ctx.dst_port == 443 {
+            return Some(RouteDecision {
+                target: "REJECT".to_string(),
+                matched_rule: "[内置] PROTOCOL,QUIC,REJECT".to_string(),
+            });
+        }
+
+        if !b.reject_ads && !b.apple_cn_direct && !b.geosite_cn_direct && !b.geoip_cn_direct {
+            return None;
+        }
+
+        let db = self.builtin_db.load();
+
+        if let Some(d) = norm_domain {
+            // 2. Ad & Tracker Blocking
+            if b.reject_ads && db.ads.matches(d) {
+                return Some(RouteDecision {
+                    target: "REJECT".to_string(),
+                    matched_rule: "[内置] GEOSITE,CATEGORY-ADS,REJECT".to_string(),
+                });
+            }
+            // 3. Apple Mainland China CDN Direct
+            if b.apple_cn_direct && db.apple_cn.matches(d) {
+                return Some(RouteDecision {
+                    target: "DIRECT".to_string(),
+                    matched_rule: "[内置] GEOSITE,APPLE-CN,DIRECT".to_string(),
+                });
+            }
+            // 4. Mainland China Domains Direct
+            if b.geosite_cn_direct && is_explicit_cn_domain(d, &db) {
+                return Some(RouteDecision {
+                    target: "DIRECT".to_string(),
+                    matched_rule: "[内置] GEOSITE,CN,DIRECT".to_string(),
+                });
+            }
+        }
+
+        // 5. Mainland China IP CIDR Direct (STRICT `no-resolve`: only matches when `ctx.dst_ip` is already present!)
+        if b.geoip_cn_direct && ctx.domain.is_none() {
+            if let Some(ip) = ctx.dst_ip {
+                if db.geoip_cn.contains(ip) {
+                    return Some(RouteDecision {
+                        target: "DIRECT".to_string(),
+                        matched_rule: "[内置] GEOIP,CN,DIRECT".to_string(),
+                    });
+                }
+            }
+        }
+
+        None
     }
 
     pub fn route(&self, ctx: &mut RouteContext) -> RouteDecision {
@@ -265,14 +375,21 @@ impl Router {
             };
         }
 
-        if snap.has_process_rules {
-            ctx.populate_process_info();
-        }
-
         let norm_domain = ctx
             .domain
             .as_deref()
             .map(|d| d.trim().trim_end_matches('.').to_ascii_lowercase());
+
+        // Stage A: High-priority Built-in Rules (evaluated strictly BEFORE user custom rules, zero DNS leaks!)
+        if let Some(builtin_dec) =
+            self.eval_builtin_rules(&snap.builtin, norm_domain.as_deref(), ctx)
+        {
+            return builtin_dec;
+        }
+
+        if snap.has_process_rules {
+            ctx.populate_process_info();
+        }
 
         for rule in &snap.rules {
             match rule {
@@ -504,6 +621,7 @@ fn compile_snapshot(cfg: &AppConfig) -> Result<RouterSnapshot> {
         mode: cfg.mode,
         selected_global: cfg.selected_global.clone(),
         first_outbound,
+        builtin: cfg.builtin_rules.clone(),
         rules,
         has_process_rules,
         has_resolvable_public_cidr,
@@ -618,6 +736,7 @@ mod tests {
             exit_ip: None,
             country_code: None,
             subscription_id: None,
+            detour: None,
         });
         cfg.rules = vec![
             "DOMAIN,ads.google.com,REJECT".to_string(),

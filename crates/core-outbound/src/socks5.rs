@@ -50,13 +50,24 @@ impl OutboundHandler for Socks5Outbound {
         "socks5"
     }
 
+    fn server_addr(&self) -> Option<&TargetAddr> {
+        Some(&self.server)
+    }
+
     async fn connect_tcp(&self, target: &TargetAddr) -> Result<BoxedStream> {
-        let mut stream = self
+        let tcp = self
             .dialer
             .dial_tcp_target(&self.server, &self.dns)
             .await
             .with_context(|| format!("连接 SOCKS5 节点 '{}' 失败", self.name))?;
+        self.connect_tcp_over_stream(Box::new(tcp), target).await
+    }
 
+    async fn connect_tcp_over_stream(
+        &self,
+        mut stream: BoxedStream,
+        target: &TargetAddr,
+    ) -> Result<BoxedStream> {
         // 1. Method negotiation
         if self.credentials.is_some() {
             stream.write_all(&[0x05, 0x02, 0x00, 0x02]).await?;

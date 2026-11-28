@@ -321,6 +321,7 @@ fn parse_single_clash_proxy(val: &Value) -> Result<Option<OutboundConfig>> {
                 exit_ip: None,
                 country_code: None,
                 subscription_id: None,
+                detour: None,
             }))
         }
         "trojan" => {
@@ -352,6 +353,7 @@ fn parse_single_clash_proxy(val: &Value) -> Result<Option<OutboundConfig>> {
                 exit_ip: None,
                 country_code: None,
                 subscription_id: None,
+                detour: None,
             }))
         }
         "ss" | "shadowsocks" => {
@@ -377,6 +379,7 @@ fn parse_single_clash_proxy(val: &Value) -> Result<Option<OutboundConfig>> {
                 exit_ip: None,
                 country_code: None,
                 subscription_id: None,
+                detour: None,
             }))
         }
         "socks5" => Ok(Some(OutboundConfig::Socks5 {
@@ -388,6 +391,7 @@ fn parse_single_clash_proxy(val: &Value) -> Result<Option<OutboundConfig>> {
             exit_ip: None,
             country_code: None,
             subscription_id: None,
+            detour: None,
         })),
         "http" => {
             if map_bool(map, "tls").unwrap_or(false) {
@@ -402,6 +406,7 @@ fn parse_single_clash_proxy(val: &Value) -> Result<Option<OutboundConfig>> {
                 exit_ip: None,
                 country_code: None,
                 subscription_id: None,
+                detour: None,
             }))
         }
         _ => Ok(None),

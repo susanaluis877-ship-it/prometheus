@@ -94,17 +94,15 @@ impl VlessOutbound {
             .unwrap_or(false)
     }
 
-    async fn establish_transport(&self) -> Result<Box<dyn crate::VisionTransportStream>> {
-        let tcp = self
-            .dialer
-            .dial_tcp_target(&self.server, &self.dns)
-            .await
-            .with_context(|| format!("连接 VLESS 节点 '{}' TCP 失败", self.name))?;
-
+    async fn wrap_transport_stream<S>(&self, raw: S) -> Result<Box<dyn crate::VisionTransportStream>>
+    where
+        S: crate::VisionTransportStream + 'static,
+    {
         match self.transport {
-            VlessTransport::Tcp => Ok(Box::new(tcp)),
+            VlessTransport::Tcp => Ok(Box::new(raw)),
             VlessTransport::Tls => {
-                let tls_stream = wrap_standard_tls(tcp, &self.effective_sni(), self.skip_cert_verify).await?;
+                let tls_stream =
+                    wrap_standard_tls(raw, &self.effective_sni(), self.skip_cert_verify).await?;
                 Ok(Box::new(tls_stream))
             }
             VlessTransport::Reality => {
@@ -118,20 +116,49 @@ impl VlessOutbound {
                     short_id_hex: self.reality_short_id.clone(),
                     alpn: vec!["h2".to_string(), "http/1.1".to_string()],
                 };
-                let reality_stream = connect_reality(tcp, &r_cfg)
+                let reality_stream = connect_reality(raw, &r_cfg)
                     .await
                     .with_context(|| format!("VLESS REALITY 节点 '{}' 握手失败", self.name))?;
                 Ok(Box::new(reality_stream))
             }
             VlessTransport::Ws => {
-                let ws = wrap_websocket(Box::new(tcp), self.ws_host.as_deref(), self.ws_path.as_deref(), &self.effective_sni()).await?;
+                let ws = wrap_websocket(
+                    Box::new(raw),
+                    self.ws_host.as_deref(),
+                    self.ws_path.as_deref(),
+                    &self.effective_sni(),
+                )
+                .await?;
                 Ok(Box::new(ws))
             }
             VlessTransport::WsTls => {
-                let tls = wrap_standard_tls(tcp, &self.effective_sni(), self.skip_cert_verify).await?;
-                let ws = wrap_websocket(Box::new(tls), self.ws_host.as_deref(), self.ws_path.as_deref(), &self.effective_sni()).await?;
+                let tls =
+                    wrap_standard_tls(raw, &self.effective_sni(), self.skip_cert_verify).await?;
+                let ws = wrap_websocket(
+                    Box::new(tls),
+                    self.ws_host.as_deref(),
+                    self.ws_path.as_deref(),
+                    &self.effective_sni(),
+                )
+                .await?;
                 Ok(Box::new(ws))
             }
+        }
+    }
+
+    fn finish_vless_handshake(
+        &self,
+        transport_stream: Box<dyn crate::VisionTransportStream>,
+        target: &TargetAddr,
+    ) -> Result<BoxedStream> {
+        let use_vision = self.is_vision();
+        let req_header = encode_vless_request_header(self.uuid, 0x01, target, use_vision)?;
+        let vless_stream = VlessClientStream::new(transport_stream, req_header);
+
+        if use_vision {
+            Ok(Box::new(VisionStream::new(vless_stream, self.uuid)))
+        } else {
+            Ok(Box::new(vless_stream))
         }
     }
 }
@@ -146,17 +173,27 @@ impl OutboundHandler for VlessOutbound {
         "vless"
     }
 
-    async fn connect_tcp(&self, target: &TargetAddr) -> Result<BoxedStream> {
-        let transport_stream = self.establish_transport().await?;
-        let use_vision = self.is_vision();
-        let req_header = encode_vless_request_header(self.uuid, 0x01, target, use_vision)?;
-        let vless_stream = VlessClientStream::new(transport_stream, req_header);
+    fn server_addr(&self) -> Option<&TargetAddr> {
+        Some(&self.server)
+    }
 
-        if use_vision {
-            Ok(Box::new(VisionStream::new(vless_stream, self.uuid)))
-        } else {
-            Ok(Box::new(vless_stream))
-        }
+    async fn connect_tcp(&self, target: &TargetAddr) -> Result<BoxedStream> {
+        let tcp = self
+            .dialer
+            .dial_tcp_target(&self.server, &self.dns)
+            .await
+            .with_context(|| format!("连接 VLESS 节点 '{}' TCP 失败", self.name))?;
+        let transport_stream = self.wrap_transport_stream(tcp).await?;
+        self.finish_vless_handshake(transport_stream, target)
+    }
+
+    async fn connect_tcp_over_stream(
+        &self,
+        stream: BoxedStream,
+        target: &TargetAddr,
+    ) -> Result<BoxedStream> {
+        let transport_stream = self.wrap_transport_stream(stream).await?;
+        self.finish_vless_handshake(transport_stream, target)
     }
 }
 

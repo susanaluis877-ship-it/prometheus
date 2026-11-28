@@ -11,7 +11,8 @@ export type RuleFailoverPolicy = "reject" | "same-region";
 export type EventKind =
   | "rule-target-offline"
   | "same-region-failover"
-  | "same-region-exhausted";
+  | "same-region-exhausted"
+  | "relay-fallback-direct";
 
 export type EventSeverity = "critical" | "warning" | "info";
 
@@ -42,6 +43,7 @@ export type OutboundConfig =
       password?: string;
       exit_ip?: string;
       country_code?: string;
+      detour?: string | null;
     }
   | {
       type: "socks5";
@@ -52,6 +54,7 @@ export type OutboundConfig =
       password?: string;
       exit_ip?: string;
       country_code?: string;
+      detour?: string | null;
     }
   | {
       type: "shadowsocks";
@@ -62,6 +65,7 @@ export type OutboundConfig =
       password: string;
       exit_ip?: string;
       country_code?: string;
+      detour?: string | null;
     }
   | {
       type: "trojan";
@@ -75,6 +79,7 @@ export type OutboundConfig =
       ws_host?: string;
       exit_ip?: string;
       country_code?: string;
+      detour?: string | null;
     }
   | {
       type: "vless";
@@ -93,6 +98,7 @@ export type OutboundConfig =
       skip_cert_verify?: boolean;
       exit_ip?: string;
       country_code?: string;
+      detour?: string | null;
     };
 
 export interface SubscriptionConfig {
@@ -108,6 +114,25 @@ export interface SubscriptionConfig {
   default_mode: SubDefaultMode;
   selected_node?: string;
   tolerance_ms: number;
+  detour?: string | null;
+}
+
+export interface BuiltinRulesConfig {
+  private_direct: boolean;
+  reject_ads: boolean;
+  apple_cn_direct: boolean;
+  geosite_cn_direct: boolean;
+  geoip_cn_direct: boolean;
+  block_quic: boolean;
+}
+
+export interface BuiltinRulesetStatus {
+  source_label: string;
+  updated_at_ms?: number | null;
+  geoip_cn_count: number;
+  geosite_cn_count: number;
+  apple_cn_count: number;
+  ads_count: number;
 }
 
 export interface AppConfig {
@@ -128,6 +153,7 @@ export interface AppConfig {
     nameservers: string[];
     nameserver_policy?: Record<string, string>;
   };
+  builtin_rules?: BuiltinRulesConfig;
   outbounds: OutboundConfig[];
   subscriptions?: SubscriptionConfig[];
   rules: string[];
@@ -200,6 +226,7 @@ export interface EngineStatus {
   sub_active_defaults: Record<string, string>;
   node_telemetry: Record<string, NodeRuntimeTelemetry>;
   unresolved_events: number;
+  builtin_ruleset?: BuiltinRulesetStatus;
   traffic: TrafficSnapshot;
 }
 

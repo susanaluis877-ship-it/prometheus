@@ -13,7 +13,7 @@ use crate::shadowsocks::ShadowsocksOutbound;
 use crate::socks5::Socks5Outbound;
 use crate::trojan::TrojanOutbound;
 use crate::vless::VlessOutbound;
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use core_config::{OutboundConfig, SubDefaultMode, SubscriptionConfig, TargetAddr};
@@ -45,6 +45,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> VisionTransportStream
     for tokio_rustls::client::TlsStream<S>
 {
 }
+impl VisionTransportStream for BoxedStream {}
 impl VisionTransportStream for Box<dyn VisionTransportStream> {
     fn switch_read_to_direct_raw(&mut self) {
         (**self).switch_read_to_direct_raw();
@@ -55,8 +56,43 @@ impl VisionTransportStream for Box<dyn VisionTransportStream> {
 pub trait OutboundHandler: Send + Sync {
     fn name(&self) -> &str;
     fn protocol(&self) -> &'static str;
+    fn server_addr(&self) -> Option<&TargetAddr> {
+        None
+    }
     async fn connect_tcp(&self, target: &TargetAddr) -> Result<BoxedStream>;
+    async fn connect_tcp_over_stream(
+        &self,
+        transport: BoxedStream,
+        target: &TargetAddr,
+    ) -> Result<BoxedStream> {
+        let _ = (transport, target);
+        bail!("协议 '{}' 不支持链式流承载", self.protocol())
+    }
 }
+
+/// Emitted whenever a chained proxy's `detour` jump host is unreachable and automatically
+/// falls back to direct physical connection (`30s` circuit-breaker cooldown).
+#[derive(Debug, Clone)]
+pub struct RelayFallbackNotice {
+    pub owner_is_sub: bool,
+    pub owner_id: String,
+    pub owner_name: String,
+    pub detour_name: String,
+    pub error_summary: String,
+    pub from_cooldown: bool,
+}
+
+pub type RelayFallbackCallback = Arc<dyn Fn(RelayFallbackNotice) + Send + Sync>;
+
+#[derive(Debug, Clone)]
+struct RelayCooldownEntry {
+    until: Instant,
+    last_error: String,
+}
+
+const RELAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
+const RELAY_COOLDOWN_DURATION: Duration = Duration::from_secs(30);
+const MAX_CHAIN_DEPTH: usize = 4;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeProbeResult {
@@ -140,6 +176,7 @@ pub struct SubscriptionRuntime {
 struct OutboundTable {
     top_nodes: HashMap<String, Arc<dyn OutboundHandler>>,
     top_server_endpoints: HashMap<String, (String, u16)>,
+    top_detours: HashMap<String, String>,
     subs_by_name: HashMap<String, Arc<SubscriptionRuntime>>,
     subs_by_id: HashMap<String, Arc<SubscriptionRuntime>>,
 }
@@ -151,6 +188,8 @@ pub struct OutboundManager {
     telemetry: Arc<RwLock<HashMap<String, NodeRuntimeTelemetry>>>,
     sub_sticky_best: Arc<RwLock<HashMap<String, String>>>,
     sub_sticky_region: Arc<RwLock<HashMap<String, String>>>,
+    relay_cooldowns: RwLock<HashMap<String, RelayCooldownEntry>>,
+    fallback_hook: RwLock<Option<RelayFallbackCallback>>,
 }
 
 impl OutboundManager {
@@ -171,7 +210,22 @@ impl OutboundManager {
             telemetry: Arc::new(RwLock::new(init_tel)),
             sub_sticky_best: Arc::new(RwLock::new(HashMap::new())),
             sub_sticky_region: Arc::new(RwLock::new(HashMap::new())),
+            relay_cooldowns: RwLock::new(HashMap::new()),
+            fallback_hook: RwLock::new(None),
         })
+    }
+
+    pub fn set_relay_fallback_hook(&self, cb: RelayFallbackCallback) {
+        *self.fallback_hook.write() = Some(cb);
+    }
+
+    pub fn clear_relay_cooldowns(&self) {
+        self.relay_cooldowns.write().clear();
+    }
+
+    pub fn clear_relay_cooldown_for_pair(&self, owner_name: &str, detour_name: &str) {
+        let key = format!("{}->{}", owner_name, detour_name);
+        self.relay_cooldowns.write().remove(&key);
     }
 
     pub fn reload(
@@ -204,6 +258,8 @@ impl OutboundManager {
                     .unwrap_or(false)
             });
         }
+        // Reset relay circuit-breaker cooldowns on config reload so newly edited jump hosts are tried immediately
+        self.relay_cooldowns.write().clear();
         self.table.store(Arc::new(table));
         Ok(())
     }
@@ -226,6 +282,279 @@ impl OutboundManager {
 
     pub fn get_top_node(&self, name: &str) -> Option<Arc<dyn OutboundHandler>> {
         self.table.load().top_nodes.get(name).cloned()
+    }
+
+    pub fn get_top_detour(&self, name: &str) -> Option<String> {
+        self.table.load().top_detours.get(name).cloned()
+    }
+
+    /// Connects to `target` via `handler`, optionally chaining through `detour_name` (another
+    /// top-level standalone node or subscription).
+    ///
+    /// If `detour_name` fails or exceeds `4s`, enters a `30s` cooldown, emits `RelayFallbackNotice`,
+    /// and transparently falls back to direct physical connection so user traffic stays online!
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect_handler_with_detour<'a>(
+        &'a self,
+        owner_is_sub: bool,
+        owner_id: &'a str,
+        owner_name: &'a str,
+        display_leaf: &'a str,
+        handler: &'a Arc<dyn OutboundHandler>,
+        detour_opt: Option<&'a str>,
+        target: &'a TargetAddr,
+        depth: usize,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(BoxedStream, String)>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            let Some(detour_name) = detour_opt.map(str::trim).filter(|s| !s.is_empty()) else {
+                let s = handler.connect_tcp(target).await?;
+                return Ok((s, display_leaf.to_string()));
+            };
+
+            if depth >= MAX_CHAIN_DEPTH {
+                bail!("链式代理跳板层级超过最大深度 ({})", MAX_CHAIN_DEPTH);
+            }
+
+            let Some(server_addr) = handler.server_addr() else {
+                let s = handler.connect_tcp(target).await?;
+                return Ok((s, display_leaf.to_string()));
+            };
+
+            let ckey = format!("{}->{}", owner_name, detour_name);
+            let active_cooldown_err = {
+                let mut guard = self.relay_cooldowns.write();
+                if let Some(entry) = guard.get(&ckey) {
+                    if Instant::now() < entry.until {
+                        Some(entry.last_error.clone())
+                    } else {
+                        guard.remove(&ckey);
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+
+            if let Some(prev_err) = active_cooldown_err {
+                self.emit_fallback_notice(RelayFallbackNotice {
+                    owner_is_sub,
+                    owner_id: owner_id.to_string(),
+                    owner_name: owner_name.to_string(),
+                    detour_name: detour_name.to_string(),
+                    error_summary: prev_err,
+                    from_cooldown: true,
+                });
+                let direct_stream = handler
+                    .connect_tcp(target)
+                    .await
+                    .with_context(|| format!("跳板 '{}' 冷却降级期间直连 '{}' 也失败", detour_name, display_leaf))?;
+                return Ok((
+                    direct_stream,
+                    format!("DIRECT (跳板降级) → {}", display_leaf),
+                ));
+            }
+
+            let relay_attempt = tokio::time::timeout(
+                RELAY_CONNECT_TIMEOUT,
+                self.dial_via_first_class_relay(detour_name, server_addr, depth + 1),
+            )
+            .await;
+
+            match relay_attempt {
+                Ok(Ok((relay_stream, relay_label))) => {
+                    self.relay_cooldowns.write().remove(&ckey);
+                    let s = handler
+                        .connect_tcp_over_stream(relay_stream, target)
+                        .await
+                        .with_context(|| {
+                            format!(
+                                "经前置跳板 '{}' 连接落地节点 '{}' 协议握手失败",
+                                relay_label, display_leaf
+                            )
+                        })?;
+                    Ok((s, format!("{} → {}", relay_label, display_leaf)))
+                }
+                Ok(Err(e)) => {
+                    let summary = format!("{:#}", e);
+                    self.enter_cooldown_and_notify(
+                        &ckey,
+                        owner_is_sub,
+                        owner_id,
+                        owner_name,
+                        detour_name,
+                        summary,
+                    );
+                    let direct_stream = handler.connect_tcp(target).await.with_context(|| {
+                        format!(
+                            "前置跳板 '{}' 不可用且直连落地节点 '{}' 也失败",
+                            detour_name, display_leaf
+                        )
+                    })?;
+                    Ok((
+                        direct_stream,
+                        format!("DIRECT (跳板降级) → {}", display_leaf),
+                    ))
+                }
+                Err(_) => {
+                    let summary = format!("连接跳板 '{}' 超时 ({}s)", detour_name, RELAY_CONNECT_TIMEOUT.as_secs());
+                    self.enter_cooldown_and_notify(
+                        &ckey,
+                        owner_is_sub,
+                        owner_id,
+                        owner_name,
+                        detour_name,
+                        summary,
+                    );
+                    let direct_stream = handler.connect_tcp(target).await.with_context(|| {
+                        format!(
+                            "前置跳板 '{}' 超时且直连落地节点 '{}' 也失败",
+                            detour_name, display_leaf
+                        )
+                    })?;
+                    Ok((
+                        direct_stream,
+                        format!("DIRECT (跳板降级) → {}", display_leaf),
+                    ))
+                }
+            }
+        })
+    }
+
+    fn enter_cooldown_and_notify(
+        &self,
+        ckey: &str,
+        owner_is_sub: bool,
+        owner_id: &str,
+        owner_name: &str,
+        detour_name: &str,
+        error_summary: String,
+    ) {
+        self.relay_cooldowns.write().insert(
+            ckey.to_string(),
+            RelayCooldownEntry {
+                until: Instant::now() + RELAY_COOLDOWN_DURATION,
+                last_error: error_summary.clone(),
+            },
+        );
+        self.emit_fallback_notice(RelayFallbackNotice {
+            owner_is_sub,
+            owner_id: owner_id.to_string(),
+            owner_name: owner_name.to_string(),
+            detour_name: detour_name.to_string(),
+            error_summary,
+            from_cooldown: false,
+        });
+    }
+
+    fn emit_fallback_notice(&self, notice: RelayFallbackNotice) {
+        let cb = self.fallback_hook.read().clone();
+        if let Some(f) = cb {
+            f(notice);
+        }
+    }
+
+    /// Dials `target` (the next hop's server `(host, port)`) through a first-class jump proxy `peer_name`.
+    fn dial_via_first_class_relay<'a>(
+        &'a self,
+        peer_name: &'a str,
+        target: &'a TargetAddr,
+        depth: usize,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(BoxedStream, String)>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            if depth > MAX_CHAIN_DEPTH {
+                bail!("链式代理跳板层级超过最大深度 ({})", MAX_CHAIN_DEPTH);
+            }
+            if matches!(peer_name, "DIRECT" | "REJECT") {
+                bail!("非法的前置跳板目标: {}", peer_name);
+            }
+
+            if let Some(handler) = self.get_top_node(peer_name) {
+                let next_detour = self.get_top_detour(peer_name);
+                let top_key = Self::top_node_key(peer_name);
+                match self
+                    .connect_handler_with_detour(
+                        false,
+                        &top_key,
+                        peer_name,
+                        peer_name,
+                        &handler,
+                        next_detour.as_deref(),
+                        target,
+                        depth,
+                    )
+                    .await
+                {
+                    Ok(res) => {
+                        self.mark_node_success(&top_key);
+                        return Ok(res);
+                    }
+                    Err(e) => {
+                        self.mark_node_failure(&top_key);
+                        return Err(e);
+                    }
+                }
+            }
+
+            if let Some(sub) = self.get_subscription_by_name(peer_name) {
+                let next_detour = sub
+                    .config
+                    .detour
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+
+                let candidates: Vec<(Arc<dyn OutboundHandler>, String)> =
+                    if sub.config.default_mode == SubDefaultMode::AutoFastest {
+                        self.pick_sub_fastest_candidates(&sub, 2)
+                    } else {
+                        let (h, _) = self.pick_sub_default_node(&sub)?;
+                        let n = h.name().to_string();
+                        vec![(h, n)]
+                    };
+
+                if candidates.is_empty() {
+                    bail!("跳板订阅 '{}' 内无可用节点", peer_name);
+                }
+
+                let mut last_err = None;
+                for (h, chosen_name) in candidates {
+                    let sub_key = Self::sub_node_key(&sub.config.id, &chosen_name);
+                    let leaf_label = format!("{} ({})", sub.config.name, chosen_name);
+                    match self
+                        .connect_handler_with_detour(
+                            true,
+                            &sub.config.id,
+                            &sub.config.name,
+                            &leaf_label,
+                            &h,
+                            next_detour,
+                            target,
+                            depth,
+                        )
+                        .await
+                    {
+                        Ok((s, full_label)) => {
+                            self.mark_node_success(&sub_key);
+                            if sub.config.default_mode == SubDefaultMode::AutoFastest {
+                                self.set_sub_sticky_winner(&sub.config.id, &chosen_name);
+                            }
+                            return Ok((s, full_label));
+                        }
+                        Err(e) => {
+                            self.mark_node_failure(&sub_key);
+                            last_err = Some(e);
+                        }
+                    }
+                }
+                return Err(last_err.unwrap_or_else(|| anyhow!("跳板订阅 '{}' 连接失败", peer_name)));
+            }
+
+            bail!("未找到前置跳板节点或订阅: '{}'", peer_name)
+        })
     }
 
     pub fn get_subscription_by_name(&self, name: &str) -> Option<Arc<SubscriptionRuntime>> {
@@ -638,11 +967,44 @@ impl OutboundManager {
         out
     }
 
-    /// Probes a standalone top-level node (or active default node of a subscription) via `/cdn-cgi/trace`.
+    /// Probes a standalone top-level node (or active default node of a subscription) via `/cdn-cgi/trace`,
+    /// honoring any configured `detour` chain (and clearing stale cooldowns so manual Ping re-tests the jump host).
     pub async fn probe_top_target(&self, name: &str) -> Result<(String, NodeProbeResult)> {
         if let Some(handler) = self.get_top_node(name) {
+            let detour = self.get_top_detour(name);
+            if let Some(ref d) = detour {
+                self.clear_relay_cooldown_for_pair(name, d);
+            }
             let key = Self::top_node_key(name);
-            match probe_handler_trace(handler.as_ref()).await {
+            let probe_res = if let Some(ref d) = detour {
+                let target = TargetAddr::Domain("cp.cloudflare.com".to_string(), 80);
+                let cold_start = Instant::now();
+                match tokio::time::timeout(
+                    Duration::from_secs(9),
+                    self.connect_handler_with_detour(
+                        false,
+                        name,
+                        name,
+                        name,
+                        &handler,
+                        Some(d.as_str()),
+                        &target,
+                        0,
+                    ),
+                )
+                .await
+                {
+                    Ok(Ok((stream, _label))) => {
+                        probe_established_stream_trace(stream, cold_start).await
+                    }
+                    Ok(Err(e)) => Err(e),
+                    Err(_) => Err(anyhow!("链式节点测速连接超时")),
+                }
+            } else {
+                probe_handler_trace(handler.as_ref()).await
+            };
+
+            match probe_res {
                 Ok(res) => {
                     self.record_probe_result(&key, &res);
                     return Ok((name.to_string(), res));
@@ -657,23 +1019,17 @@ impl OutboundManager {
         if let Some(sub) = self.get_subscription_by_name(name) {
             let (handler, _) = self.pick_sub_default_node(&sub)?;
             let node_name = handler.name().to_string();
-            let key = Self::sub_node_key(&sub.config.id, &node_name);
-            match probe_handler_trace(handler.as_ref()).await {
-                Ok(res) => {
-                    self.record_probe_result(&key, &res);
-                    return Ok((node_name, res));
-                }
-                Err(e) => {
-                    self.mark_node_failure(&key);
-                    return Err(e);
-                }
+            if let Some(ref d) = sub.config.detour {
+                self.clear_relay_cooldown_for_pair(&sub.config.name, d);
             }
+            let res = self.probe_sub_node(&sub.config.id, &node_name).await?;
+            return Ok((node_name, res));
         }
 
         bail!("未找到顶层节点或订阅: '{}'", name)
     }
 
-    /// Probes a single private node inside `sub_id` via `/cdn-cgi/trace`.
+    /// Probes a single private node inside `sub_id` via `/cdn-cgi/trace`, honoring subscription `detour` if set.
     pub async fn probe_sub_node(&self, sub_id: &str, node_name: &str) -> Result<NodeProbeResult> {
         let sub = self
             .get_subscription_by_id(sub_id)
@@ -684,7 +1040,40 @@ impl OutboundManager {
             .cloned()
             .ok_or_else(|| anyhow!("订阅 '{}' 中不存在节点 '{}'", sub.config.name, node_name))?;
         let key = Self::sub_node_key(sub_id, node_name);
-        match probe_handler_trace(handler.as_ref()).await {
+        let detour = sub
+            .config
+            .detour
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let probe_res = if let Some(d) = detour {
+            let target = TargetAddr::Domain("cp.cloudflare.com".to_string(), 80);
+            let cold_start = Instant::now();
+            match tokio::time::timeout(
+                Duration::from_secs(9),
+                self.connect_handler_with_detour(
+                    true,
+                    &sub.config.id,
+                    &sub.config.name,
+                    node_name,
+                    &handler,
+                    Some(d),
+                    &target,
+                    0,
+                ),
+            )
+            .await
+            {
+                Ok(Ok((stream, _))) => probe_established_stream_trace(stream, cold_start).await,
+                Ok(Err(e)) => Err(e),
+                Err(_) => Err(anyhow!("链式订阅节点测速连接超时")),
+            }
+        } else {
+            probe_handler_trace(handler.as_ref()).await
+        };
+
+        match probe_res {
             Ok(res) => {
                 self.record_probe_result(&key, &res);
                 Ok(res)
@@ -754,10 +1143,18 @@ pub async fn probe_handler_trace(handler: &dyn OutboundHandler) -> Result<NodePr
     let target = TargetAddr::Domain(host.to_string(), 80);
 
     let cold_start = Instant::now();
-    let mut stream = tokio::time::timeout(Duration::from_secs(5), handler.connect_tcp(&target))
+    let stream = tokio::time::timeout(Duration::from_secs(5), handler.connect_tcp(&target))
         .await
         .map_err(|_| anyhow!("节点测速连接超时"))??;
 
+    probe_established_stream_trace(stream, cold_start).await
+}
+
+async fn probe_established_stream_trace(
+    mut stream: BoxedStream,
+    cold_start: Instant,
+) -> Result<NodeProbeResult> {
+    let host = "cp.cloudflare.com";
     let http1_start = Instant::now();
     let req1 = format!(
         "GET /cdn-cgi/trace HTTP/1.1\r\nHost: {}\r\nConnection: keep-alive\r\nUser-Agent: Prometheus/0.2\r\n\r\n",
@@ -1159,6 +1556,7 @@ fn build_outbound_table(
 ) -> Result<OutboundTable> {
     let mut top_nodes: HashMap<String, Arc<dyn OutboundHandler>> = HashMap::new();
     let mut top_server_endpoints: HashMap<String, (String, u16)> = HashMap::new();
+    let mut top_detours: HashMap<String, String> = HashMap::new();
     top_nodes.insert(
         "DIRECT".to_string(),
         Arc::new(DirectOutbound::new(dialer.clone(), dns.clone())),
@@ -1170,6 +1568,9 @@ fn build_outbound_table(
             cfg.name().to_string(),
             (normalize_endpoint_host(cfg.server_host()), cfg.server_port()),
         );
+        if let Some(d) = cfg.detour() {
+            top_detours.insert(cfg.name().to_string(), d.to_string());
+        }
         top_nodes.insert(
             cfg.name().to_string(),
             build_single_handler(cfg, dialer, dns)?,
@@ -1213,6 +1614,7 @@ fn build_outbound_table(
     Ok(OutboundTable {
         top_nodes,
         top_server_endpoints,
+        top_detours,
         subs_by_name,
         subs_by_id,
     })
