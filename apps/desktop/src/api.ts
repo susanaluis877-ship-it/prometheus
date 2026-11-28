@@ -110,6 +110,18 @@ export const api = {
       body: JSON.stringify({ uri }),
     }),
 
+  upsertOutbound: (original_name: string | null, outbound: OutboundConfig) =>
+    request<AppConfig>("/api/outbounds/upsert", {
+      method: "POST",
+      body: JSON.stringify({ original_name, outbound }),
+    }),
+
+  deleteOutbound: (name: string) =>
+    request<AppConfig>("/api/outbounds/delete", {
+      method: "POST",
+      body: JSON.stringify({ name }),
+    }),
+
   pingOutbound: (name: string) =>
     request<{
       name: string;
@@ -210,6 +222,12 @@ export const api = {
     request<RouterEvent[]>("/api/events/clear-resolved", {
       method: "POST",
       body: "{}",
+    }),
+
+  saveCustomRules: (rules: string[]) =>
+    request<AppConfig>("/api/rules/custom", {
+      method: "POST",
+      body: JSON.stringify({ rules }),
     }),
 
   saveBuiltinRules: (builtin_rules: BuiltinRulesConfig) =>

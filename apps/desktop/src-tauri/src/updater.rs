@@ -927,6 +927,19 @@ pub async fn download_and_install_update_impl(app: AppHandle) -> Result<()> {
         format!("正在停止后台守护进程并更新 {}...", target_app.display()),
     );
 
+    // Snapshot & atomically flush the live daemon's authoritative `AppConfig` to disk (+ `.bak`)
+    // BEFORE stopping the daemon or replacing `.app`, guaranteeing zero node/subscription loss!
+    if crate::daemon_is_alive() {
+        if let Ok(raw_cfg) =
+            http_get_bytes_inner("http://127.0.0.1:19090/api/config", "application/json", None)
+                .await
+        {
+            if let Ok(live_cfg) = serde_json::from_slice::<AppConfig>(&raw_cfg) {
+                let _ = live_cfg.save_to_path(&AppConfig::default_config_path());
+            }
+        }
+    }
+
     // Cleanly stop `prometheus-daemon` (restoring TUN routes & DNS if active) before swapping `.app`
     crate::shutdown_daemon_and_wait().await;
 

@@ -288,6 +288,7 @@ impl BuiltinRulesetDb {
         )?;
 
         fs::create_dir_all(ruleset_dir).context("创建规则库缓存目录失败")?;
+        core_config::fix_user_ownership_if_root(ruleset_dir);
         write_atomic_zz(&ruleset_dir.join("geoip-cn.txt.zz"), geoip_txt.as_bytes())?;
         write_atomic_zz(&ruleset_dir.join("geosite-cn.txt.zz"), cn_txt.as_bytes())?;
         write_atomic_zz(
@@ -301,9 +302,7 @@ impl BuiltinRulesetDb {
             source_label,
         };
         let meta_json = serde_json::to_vec_pretty(&meta)?;
-        let tmp_meta = ruleset_dir.join("meta.json.tmp");
-        fs::write(&tmp_meta, &meta_json)?;
-        fs::rename(&tmp_meta, ruleset_dir.join("meta.json"))?;
+        core_config::write_file_atomic_preserving_user(&ruleset_dir.join("meta.json"), &meta_json)?;
 
         Ok(compiled)
     }
@@ -471,9 +470,7 @@ fn write_atomic_zz(dest: &Path, raw: &[u8]) -> Result<()> {
     let mut enc = ZlibEncoder::new(Vec::new(), Compression::best());
     enc.write_all(raw)?;
     let compressed = enc.finish()?;
-    let tmp = dest.with_extension("zz.tmp");
-    fs::write(&tmp, &compressed)?;
-    fs::rename(&tmp, dest)?;
+    core_config::write_file_atomic_preserving_user(dest, &compressed)?;
     Ok(())
 }
 

@@ -21,3 +21,4 @@ dirs.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 parking_lot.workspace = true
+libc.workspace = true

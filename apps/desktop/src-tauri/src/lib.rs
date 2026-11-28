@@ -25,6 +25,7 @@ const TRAY_WIDTH: f64 = 340.0;
 const TRAY_HEIGHT: f64 = 492.0;
 
 static DAEMON_SHUTDOWN_SENT: AtomicBool = AtomicBool::new(false);
+static DAEMON_SPAWN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 struct TrayPopoverState {
     /// Records the moment the tray popover auto-hid on focus loss so clicking
@@ -64,6 +65,8 @@ fn daemon_post_simple(path: &str, json_body: &str) {
         return;
     };
     if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(500)) {
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
         let req = format!(
             "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             path,
@@ -85,9 +88,17 @@ fn shutdown_daemon_once() {
 
 pub(crate) async fn shutdown_daemon_and_wait() {
     DAEMON_SHUTDOWN_SENT.store(true, Ordering::SeqCst);
+    let mixed_port = AppConfig::load_from_path(&AppConfig::default_config_path())
+        .map(|c| c.inbound.mixed_port)
+        .unwrap_or(7890);
+    let mixed_addr = SocketAddr::from(([127, 0, 0, 1], mixed_port));
+
     daemon_post_simple("/api/shutdown", "{}");
-    for _ in 0..25 {
-        if !daemon_is_alive() {
+    for _ in 0..60 {
+        let api_down = !daemon_is_alive();
+        let mixed_down =
+            TcpStream::connect_timeout(&mixed_addr, Duration::from_millis(80)).is_err();
+        if api_down && mixed_down {
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -137,25 +148,38 @@ fn resolve_daemon_binary() -> Result<PathBuf, String> {
 
 #[tauri::command]
 async fn ensure_daemon_running() -> Result<String, String> {
+    let _guard = DAEMON_SPAWN_LOCK.lock().await;
     if daemon_is_alive() {
+        DAEMON_SHUTDOWN_SENT.store(false, Ordering::SeqCst);
         return Ok(format!("http://{}", DAEMON_ADDR));
     }
 
     let bin = resolve_daemon_binary()?;
     let cfg_path = AppConfig::default_config_path();
-    Command::new(&bin)
-        .arg("--config")
-        .arg(&cfg_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("启动守护进程失败: {}", e))?;
 
-    for _ in 0..25 {
-        tokio::time::sleep(Duration::from_millis(120)).await;
-        if daemon_is_alive() {
-            return Ok(format!("http://{}", DAEMON_ADDR));
+    // Retry up to 2 attempts in case a previous daemon is finishing releasing port 7890
+    for attempt in 0..2 {
+        let mut child = Command::new(&bin)
+            .arg("--config")
+            .arg(&cfg_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("启动守护进程失败: {}", e))?;
+
+        for _ in 0..25 {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            if daemon_is_alive() {
+                DAEMON_SHUTDOWN_SENT.store(false, Ordering::SeqCst);
+                return Ok(format!("http://{}", DAEMON_ADDR));
+            }
+            if let Ok(Some(_)) = child.try_wait() {
+                break;
+            }
+        }
+        if attempt == 0 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
         }
     }
     Err("守护进程启动超时".to_string())
@@ -167,14 +191,8 @@ async fn elevate_daemon_for_tun() -> Result<(), String> {
     let bin = resolve_daemon_binary()?;
     let cfg_path = AppConfig::default_config_path();
 
-    // Stop unprivileged daemon cleanly first so port 19090 & 7890 are released
-    daemon_post_simple("/api/shutdown", "{}");
-    for _ in 0..15 {
-        if !daemon_is_alive() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    // Stop unprivileged daemon cleanly first so BOTH port 19090 & 7890 are completely released
+    shutdown_daemon_and_wait().await;
 
     let shell_cmd = format!(
         "'{}' --config '{}' --enable-tun >/tmp/prometheus-daemon.log 2>&1 &",
@@ -197,9 +215,10 @@ async fn elevate_daemon_for_tun() -> Result<(), String> {
         return Err("已取消管理员授权，TUN 模式未开启".to_string());
     }
 
-    for _ in 0..35 {
+    for _ in 0..40 {
         tokio::time::sleep(Duration::from_millis(150)).await;
         if daemon_is_alive() {
+            DAEMON_SHUTDOWN_SENT.store(false, Ordering::SeqCst);
             return Ok(());
         }
     }

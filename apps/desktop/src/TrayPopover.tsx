@@ -355,7 +355,10 @@ export default function TrayPopover() {
 
     const connect = () => {
       ws = new WebSocket(DAEMON_WS);
-      ws.onopen = () => setWsConnected(true);
+      ws.onopen = () => {
+        setWsConnected(true);
+        refreshData();
+      };
       ws.onmessage = (ev) => {
         try {
           const data = JSON.parse(ev.data) as TelemetryEvent;

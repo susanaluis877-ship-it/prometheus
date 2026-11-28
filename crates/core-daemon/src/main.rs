@@ -91,6 +91,8 @@ async fn main() -> Result<()> {
         .route("/api/system-proxy", post(post_system_proxy))
         .route("/api/tun", post(post_tun))
         .route("/api/outbounds/import-uri", post(post_import_uri))
+        .route("/api/outbounds/upsert", post(post_upsert_outbound))
+        .route("/api/outbounds/delete", post(post_delete_outbound))
         .route("/api/outbounds/ping", post(post_ping_outbound))
         // Subscription Sub-Router APIs
         .route("/api/subscriptions/import", post(post_import_subscription))
@@ -113,6 +115,7 @@ async fn main() -> Result<()> {
         .route("/api/events/retry-relay", post(post_event_retry_relay))
         .route("/api/events/dismiss", post(post_event_dismiss))
         .route("/api/events/clear-resolved", post(post_events_clear))
+        .route("/api/rules/custom", post(post_custom_rules))
         .route("/api/rules/builtin", post(post_builtin_rules))
         .route(
             "/api/rules/builtin/refresh",
@@ -350,6 +353,42 @@ async fn post_import_uri(
         .await
         .map_err(ApiError::from_anyhow)?;
     Ok(Json(outbound))
+}
+
+#[derive(Deserialize)]
+struct UpsertOutboundReq {
+    #[serde(default)]
+    original_name: Option<String>,
+    outbound: OutboundConfig,
+}
+
+async fn post_upsert_outbound(
+    State(st): State<DaemonState>,
+    Json(req): Json<UpsertOutboundReq>,
+) -> std::result::Result<Json<AppConfig>, ApiError> {
+    let cfg = st
+        .engine
+        .upsert_standalone_outbound(req.original_name, req.outbound)
+        .await
+        .map_err(ApiError::from_anyhow)?;
+    Ok(Json(cfg))
+}
+
+#[derive(Deserialize)]
+struct DeleteOutboundReq {
+    name: String,
+}
+
+async fn post_delete_outbound(
+    State(st): State<DaemonState>,
+    Json(req): Json<DeleteOutboundReq>,
+) -> std::result::Result<Json<AppConfig>, ApiError> {
+    let cfg = st
+        .engine
+        .delete_standalone_outbound(&req.name)
+        .await
+        .map_err(ApiError::from_anyhow)?;
+    Ok(Json(cfg))
 }
 
 #[derive(Deserialize)]
@@ -613,6 +652,23 @@ async fn post_events_clear(State(st): State<DaemonState>) -> Json<Vec<RouterEven
     Json(st.engine.clear_resolved_events())
 }
 
+#[derive(Deserialize)]
+struct CustomRulesReq {
+    rules: Vec<String>,
+}
+
+async fn post_custom_rules(
+    State(st): State<DaemonState>,
+    Json(req): Json<CustomRulesReq>,
+) -> std::result::Result<Json<AppConfig>, ApiError> {
+    let cfg = st
+        .engine
+        .set_custom_rules(req.rules)
+        .await
+        .map_err(ApiError::from_anyhow)?;
+    Ok(Json(cfg))
+}
+
 async fn post_builtin_rules(
     State(st): State<DaemonState>,
     Json(req): Json<BuiltinRulesConfig>,
@@ -674,10 +730,24 @@ async fn handle_ws(mut socket: WebSocket, st: DaemonState) {
         }
     }
 
-    while let Ok(evt) = rx.recv().await {
-        if let Ok(txt) = serde_json::to_string(&evt) {
-            if socket.send(Message::Text(txt)).await.is_err() {
+    loop {
+        tokio::select! {
+            _ = st.shutdown_notify.notified() => {
+                let _ = socket.close().await;
                 break;
+            }
+            maybe_evt = rx.recv() => {
+                match maybe_evt {
+                    Ok(evt) => {
+                        if let Ok(txt) = serde_json::to_string(&evt) {
+                            if socket.send(Message::Text(txt)).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
             }
         }
     }

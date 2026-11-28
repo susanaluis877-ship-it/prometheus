@@ -8,9 +8,9 @@ use async_trait::async_trait;
 use core_config::clash::parse_clash_subscription;
 use core_config::region::country_display_name;
 use core_config::{
-    parse_region_target, spawn_config_watcher, AppConfig, BuiltinRulesConfig, RoutingMode,
-    RuleFailoverPolicy, SubDefaultMode, SubInternalRule, SubscriptionConfig, TargetAddr,
-    SUB_AUTO_FASTEST,
+    parse_region_target, spawn_config_watcher, AppConfig, BuiltinRulesConfig, OutboundConfig,
+    RoutingMode, RuleFailoverPolicy, SubDefaultMode, SubInternalRule, SubscriptionConfig,
+    TargetAddr, SUB_AUTO_FASTEST,
 };
 use core_dns::{DnsEngine, FakeIpPool};
 use core_inbound::macos_net::{detect_lan_ipv4, MacosNetManager};
@@ -126,6 +126,7 @@ pub struct Engine {
     tun_handle: AsyncMutex<Option<TunHandle>>,
     system_proxy_active: Mutex<bool>,
     _watcher: Mutex<Option<RecommendedWatcher>>,
+    last_self_save_ms: AtomicU64,
 
     next_conn_id: AtomicU64,
     active_conns: AtomicUsize,
@@ -203,6 +204,7 @@ impl Engine {
             tun_handle: AsyncMutex::new(None),
             system_proxy_active: Mutex::new(false),
             _watcher: Mutex::new(None),
+            last_self_save_ms: AtomicU64::new(0),
             next_conn_id: AtomicU64::new(1),
             active_conns: AtomicUsize::new(0),
             upload_total: AtomicU64::new(0),
@@ -237,6 +239,13 @@ impl Engine {
                         let Some(eng) = weak_eng.upgrade() else {
                             break;
                         };
+                        // Ignore file-system events triggered by `Engine`'s own atomic saves
+                        if current_epoch_ms()
+                            .saturating_sub(eng.last_self_save_ms.load(Ordering::Relaxed))
+                            < 800
+                        {
+                            continue;
+                        }
                         if let Err(e) = eng.apply_config_in_memory(new_cfg).await {
                             warn!("应用热重载配置失败: {:#}", e);
                         }
@@ -338,6 +347,15 @@ impl Engine {
         }
     }
 
+    fn save_config_file(&self, cfg: &AppConfig) -> Result<()> {
+        self.last_self_save_ms
+            .store(current_epoch_ms(), Ordering::Relaxed);
+        let res = cfg.save_to_path(&self.config_path);
+        self.last_self_save_ms
+            .store(current_epoch_ms(), Ordering::Relaxed);
+        res
+    }
+
     pub async fn update_raw_config_text(self: &Arc<Self>, raw_text: &str) -> Result<AppConfig> {
         let is_toml = self
             .config_path
@@ -346,17 +364,98 @@ impl Engine {
             .map(|e| e.eq_ignore_ascii_case("toml"))
             .unwrap_or(false);
         let parsed = AppConfig::parse_str(raw_text, is_toml)?;
-        if let Some(parent) = self.config_path.parent() {
-            fs::create_dir_all(parent)?;
+        self.last_self_save_ms
+            .store(current_epoch_ms(), Ordering::Relaxed);
+        core_config::write_file_atomic_preserving_user(&self.config_path, raw_text.as_bytes())?;
+        if !parsed.outbounds.is_empty() || !parsed.subscriptions.is_empty() {
+            let bak = AppConfig::backup_config_path(&self.config_path);
+            let _ = core_config::write_file_atomic_preserving_user(&bak, raw_text.as_bytes());
         }
-        fs::write(&self.config_path, raw_text)?;
+        self.last_self_save_ms
+            .store(current_epoch_ms(), Ordering::Relaxed);
         self.apply_config_in_memory(parsed.clone()).await?;
         Ok(parsed)
     }
 
     pub async fn update_config(self: &Arc<Self>, new_cfg: AppConfig) -> Result<()> {
-        new_cfg.save_to_path(&self.config_path)?;
+        self.save_config_file(&new_cfg)?;
         self.apply_config_in_memory(new_cfg).await
+    }
+
+    /// Atomically creates or updates a standalone top-level node directly on `Engine`'s authoritative
+    /// `AppConfig` so concurrent frontend tabs can never overwrite `subscriptions` or `rules`.
+    pub async fn upsert_standalone_outbound(
+        self: &Arc<Self>,
+        original_name: Option<String>,
+        outbound: OutboundConfig,
+    ) -> Result<AppConfig> {
+        let new_name = outbound.name().trim().to_string();
+        if new_name.is_empty() {
+            bail!("节点名称不能为空");
+        }
+
+        let mut cfg = self.get_config();
+        if let Some(orig) = original_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(slot) = cfg.outbounds.iter_mut().find(|o| o.name() == orig) {
+                *slot = outbound;
+            } else {
+                cfg.outbounds.push(outbound);
+            }
+
+            if new_name != orig {
+                if cfg.selected_global.as_deref() == Some(orig) {
+                    cfg.selected_global = Some(new_name.clone());
+                }
+                for ob in &mut cfg.outbounds {
+                    if ob.detour() == Some(orig) {
+                        ob.set_detour(Some(new_name.clone()));
+                    }
+                }
+                for sub in &mut cfg.subscriptions {
+                    if sub.detour.as_deref() == Some(orig) {
+                        sub.detour = Some(new_name.clone());
+                    }
+                }
+                cfg.rules = cfg
+                    .rules
+                    .into_iter()
+                    .map(|r| rewrite_top_rule_target(&r, orig, &new_name))
+                    .collect();
+            }
+            self.events
+                .resolve_relay_events_for_owner(&OutboundManager::top_node_key(orig));
+        } else {
+            cfg.outbounds.push(outbound);
+        }
+
+        self.events
+            .resolve_relay_events_for_owner(&OutboundManager::top_node_key(&new_name));
+        self.update_config(cfg.clone()).await?;
+        Ok(cfg)
+    }
+
+    /// Atomically deletes a standalone top-level node and sanitizes any rules / detours referencing it.
+    pub async fn delete_standalone_outbound(self: &Arc<Self>, name: &str) -> Result<AppConfig> {
+        let mut cfg = self.get_config();
+        cfg.outbounds.retain(|o| o.name() != name);
+        self.events
+            .resolve_relay_events_for_owner(&OutboundManager::top_node_key(name));
+        sanitize_top_level_rules(&mut cfg);
+        self.update_config(cfg.clone()).await?;
+        Ok(cfg)
+    }
+
+    /// Atomically updates ONLY user custom top-level `rules` on the authoritative `AppConfig`,
+    /// guaranteeing zero accidental loss of `outbounds` or `subscriptions`!
+    pub async fn set_custom_rules(self: &Arc<Self>, rules: Vec<String>) -> Result<AppConfig> {
+        let mut cfg = self.get_config();
+        cfg.rules = rules;
+        self.update_config(cfg.clone()).await?;
+        Ok(cfg)
     }
 
     pub async fn apply_config_in_memory(self: &Arc<Self>, new_cfg: AppConfig) -> Result<()> {
@@ -999,7 +1098,7 @@ impl Engine {
         }
 
         if changed {
-            let _ = cfg.save_to_path(&self.config_path);
+            let _ = self.save_config_file(&cfg);
         }
     }
 
@@ -1186,7 +1285,7 @@ impl Engine {
         }
 
         let cfg = self.config.read().clone();
-        cfg.save_to_path(&self.config_path)?;
+        self.save_config_file(&cfg)?;
         info!(
             "局域网连接已{} (监听地址: {}:{})",
             if enabled { "开启" } else { "关闭" },
@@ -1211,7 +1310,7 @@ impl Engine {
         }
         let mut cfg = self.config.write();
         cfg.inbound.system_proxy = enabled;
-        let _ = cfg.save_to_path(&self.config_path);
+        let _ = self.save_config_file(&cfg);
         Ok(())
     }
 
@@ -1250,7 +1349,7 @@ impl Engine {
 
         let mut cfg = self.config.write();
         cfg.inbound.tun.enabled = enabled;
-        let _ = cfg.save_to_path(&self.config_path);
+        let _ = self.save_config_file(&cfg);
         Ok(())
     }
 
@@ -1349,7 +1448,7 @@ impl Engine {
             if let Some(ob) = cfg.outbounds.iter_mut().find(|o| o.name() == name) {
                 if res.exit_ip.is_some() || res.country_code.is_some() {
                     ob.set_probe_geo(res.exit_ip.clone(), res.country_code.clone());
-                    let _ = cfg.save_to_path(&self.config_path);
+                    let _ = self.save_config_file(&cfg);
                 }
             }
         }
@@ -1422,6 +1521,11 @@ impl Engine {
 
     pub async fn shutdown(&self) {
         info!("正在执行 Prometheus Engine 安全停机与系统网络回滚...");
+        // Release Mixed HTTP/SOCKS5 inbound port (`7890`) FIRST so a relaunched daemon
+        // never hits `Address already in use` while TUN routes/IPv6 are being restored!
+        if let Some(mixed) = self.mixed_handle.lock().await.take() {
+            mixed.stop_and_wait().await;
+        }
         if *self.system_proxy_active.lock() {
             let _ = self.net_mgr.disable_system_proxy();
             *self.system_proxy_active.lock() = false;
@@ -1429,9 +1533,6 @@ impl Engine {
         if let Some(tun) = self.tun_handle.lock().await.take() {
             self.dialer.set_tun_active(false);
             tun.stop().await;
-        }
-        if let Some(mixed) = self.mixed_handle.lock().await.take() {
-            mixed.stop_and_wait().await;
         }
     }
 
@@ -1777,6 +1878,29 @@ impl Engine {
                 Err((e, leaf_desc, "error"))
             }
         }
+    }
+}
+
+fn current_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn rewrite_top_rule_target(raw_rule: &str, old_target: &str, new_target: &str) -> String {
+    let trimmed = raw_rule.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return raw_rule.to_string();
+    }
+    let parts: Vec<&str> = trimmed.split(',').map(str::trim).collect();
+    match parts.as_slice() {
+        [k @ ("FINAL" | "MATCH"), tgt] if *tgt == old_target => format!("{},{}", k, new_target),
+        [kind, pat, tgt] if *tgt == old_target => format!("{},{},{}", kind, pat, new_target),
+        [kind, pat, tgt, opt] if *tgt == old_target => {
+            format!("{},{},{},{}", kind, pat, new_target, opt)
+        }
+        _ => raw_rule.to_string(),
     }
 }
 

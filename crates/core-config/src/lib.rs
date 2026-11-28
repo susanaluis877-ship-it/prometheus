@@ -659,6 +659,12 @@ impl AppConfig {
         base.join("config.yaml")
     }
 
+    pub fn backup_config_path(path: &Path) -> PathBuf {
+        let mut os = path.as_os_str().to_os_string();
+        os.push(".bak");
+        PathBuf::from(os)
+    }
+
     /// Transparently migrates any flat `subscription_id`-tagged outbounds from older configs
     /// into their owning `SubscriptionConfig.nodes` private pool, and folds the 5 legacy
     /// boilerplate LAN rules into Built-in Rule #1 (`private_direct`).
@@ -711,28 +717,67 @@ impl AppConfig {
     }
 
     pub fn load_from_path(path: &Path) -> Result<Self> {
-        if !path.exists() {
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            let default_cfg = AppConfig::default();
-            default_cfg.save_to_path(path)?;
-            return Ok(default_cfg);
-        }
-        let raw = fs::read_to_string(path)
-            .with_context(|| format!("无法读取配置文件: {}", path.display()))?;
         let is_toml = path
             .extension()
             .and_then(|e| e.to_str())
             .map(|e| e.eq_ignore_ascii_case("toml"))
             .unwrap_or(false);
-        Self::parse_str(&raw, is_toml)
+        let bak_path = Self::backup_config_path(path);
+
+        if !path.exists() {
+            if bak_path.exists() {
+                if let Ok(bak_raw) = fs::read_to_string(&bak_path) {
+                    if let Ok(recovered) = Self::parse_str(&bak_raw, is_toml) {
+                        warn!(
+                            "主配置文件缺失，已自动从备份恢复节点与分流配置: {}",
+                            bak_path.display()
+                        );
+                        let _ = recovered.save_to_path(path);
+                        return Ok(recovered);
+                    }
+                }
+            }
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+                fix_user_ownership_if_root(parent);
+            }
+            let default_cfg = AppConfig::default();
+            default_cfg.save_to_path(path)?;
+            return Ok(default_cfg);
+        }
+
+        let raw = fs::read_to_string(path)
+            .with_context(|| format!("无法读取配置文件: {}", path.display()))?;
+
+        match Self::parse_str(&raw, is_toml) {
+            Ok(cfg) => Ok(cfg),
+            Err(primary_err) => {
+                if bak_path.exists() {
+                    if let Ok(bak_raw) = fs::read_to_string(&bak_path) {
+                        if let Ok(recovered) = Self::parse_str(&bak_raw, is_toml) {
+                            warn!(
+                                "主配置文件解析异常 ({:#})，已自动从最近有效备份恢复: {}",
+                                primary_err,
+                                bak_path.display()
+                            );
+                            let _ = recovered.save_to_path(path);
+                            return Ok(recovered);
+                        }
+                    }
+                }
+                Err(primary_err)
+            }
+        }
     }
 
+    /// Atomically writes `self` to `path` via temp-file + `fsync` + `rename`, preserving non-root
+    /// user ownership even when `prometheus-daemon` is elevated as `root` for TUN mode, and keeping
+    /// a `.bak` snapshot whenever nodes or subscriptions are present.
     pub fn save_to_path(&self, path: &Path) -> Result<()> {
         self.validate()?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
+            fix_user_ownership_if_root(parent);
         }
         let is_toml = path
             .extension()
@@ -740,8 +785,14 @@ impl AppConfig {
             .map(|e| e.eq_ignore_ascii_case("toml"))
             .unwrap_or(false);
         let formatted = self.to_formatted_string(is_toml)?;
-        fs::write(path, formatted)
+
+        write_file_atomic_preserving_user(path, formatted.as_bytes())
             .with_context(|| format!("无法写入配置文件: {}", path.display()))?;
+
+        if !self.outbounds.is_empty() || !self.subscriptions.is_empty() {
+            let bak_path = Self::backup_config_path(path);
+            let _ = write_file_atomic_preserving_user(&bak_path, formatted.as_bytes());
+        }
         Ok(())
     }
 
@@ -965,6 +1016,79 @@ impl AppConfig {
         }
 
         Ok(())
+    }
+}
+
+/// Atomically writes `bytes` to `dest` via temporary sibling + `sync_all()` + `fs::rename`,
+/// ensuring zero partial/truncated reads and healing root-owned target files inside user directories.
+pub fn write_file_atomic_preserving_user(dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    fix_user_ownership_if_root(parent);
+
+    let file_name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config.yaml");
+    let tmp_path = parent.join(format!(
+        ".{}.tmp.{}.{}",
+        file_name,
+        std::process::id(),
+        Uuid::new_v4().simple()
+    ));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = fs::File::create(&tmp_path)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        fix_user_ownership_if_root(&tmp_path);
+        fs::rename(&tmp_path, dest)?;
+        fix_user_ownership_if_root(dest);
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_res
+}
+
+/// When `prometheus-daemon` runs elevated as `root` (`euid == 0`) for TUN mode, restores ownership
+/// of `target` back to the owning desktop user `(uid, gid)` inferred from `/Users/<user>` ancestors
+/// so unprivileged restarts after self-updates never encounter `EACCES` permission lockouts.
+pub fn fix_user_ownership_if_root(target: &Path) {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::MetadataExt;
+
+        if unsafe { libc::geteuid() } != 0 {
+            return;
+        }
+        let mut owner: Option<(u32, u32)> = None;
+        for anc in target.ancestors().skip(1) {
+            if let Ok(meta) = fs::metadata(anc) {
+                if meta.uid() != 0 {
+                    owner = Some((meta.uid(), meta.gid()));
+                    break;
+                }
+            }
+        }
+        if let Some((uid, gid)) = owner {
+            if let Ok(c_path) = CString::new(target.as_os_str().as_bytes()) {
+                unsafe {
+                    let _ = libc::chown(c_path.as_ptr(), uid, gid);
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = target;
     }
 }
 
@@ -1196,5 +1320,45 @@ mod tests {
         };
         assert!(legacy.lan_enabled());
         assert_eq!(legacy.effective_bind_address(), "0.0.0.0");
+    }
+
+    #[test]
+    fn test_atomic_save_and_backup_recovery_prevents_node_loss() {
+        let dir = std::env::temp_dir().join(format!("prom-cfg-bak-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.yaml");
+
+        let mut cfg = AppConfig::default();
+        cfg.outbounds.push(OutboundConfig::Socks5 {
+            name: "KeepMe-Node".to_string(),
+            server: "203.0.113.9".to_string(),
+            port: 1080,
+            username: None,
+            password: None,
+            exit_ip: None,
+            country_code: Some("US".to_string()),
+            subscription_id: None,
+            detour: None,
+        });
+        cfg.rules = vec![
+            "DOMAIN-SUFFIX,claude.ai,KeepMe-Node".to_string(),
+            "FINAL,DIRECT".to_string(),
+        ];
+        cfg.save_to_path(&cfg_path).unwrap();
+        assert!(AppConfig::backup_config_path(&cfg_path).exists());
+
+        // Simulate corrupted/truncated primary config.yaml -> must recover `KeepMe-Node` from `.bak`!
+        fs::write(&cfg_path, "inbound: [corrupted").unwrap();
+        let recovered = AppConfig::load_from_path(&cfg_path).unwrap();
+        assert_eq!(recovered.outbounds.len(), 1);
+        assert_eq!(recovered.outbounds[0].name(), "KeepMe-Node");
+
+        // Simulate missing primary config.yaml -> must also recover `KeepMe-Node` from `.bak`!
+        fs::remove_file(&cfg_path).unwrap();
+        let recovered2 = AppConfig::load_from_path(&cfg_path).unwrap();
+        assert_eq!(recovered2.outbounds.len(), 1);
+        assert_eq!(recovered2.outbounds[0].name(), "KeepMe-Node");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

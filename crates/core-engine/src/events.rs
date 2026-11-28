@@ -249,11 +249,11 @@ impl EventStore {
     }
 
     fn persist_locked(&self, list: &[RouterEvent]) {
-        if let Some(parent) = self.storage_path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
         if let Ok(json) = serde_json::to_string_pretty(list) {
-            let _ = fs::write(&self.storage_path, json);
+            let _ = core_config::write_file_atomic_preserving_user(
+                &self.storage_path,
+                json.as_bytes(),
+            );
         }
     }
 }

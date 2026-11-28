@@ -21,6 +21,7 @@ import {
   Route,
   Search,
   Server,
+  Shield,
   SlidersHorizontal,
   Sun,
   Trash2,
@@ -413,8 +414,7 @@ const BUILTIN_RULE_ITEMS: ReadonlyArray<{
     title: "局域网与私有地址直连",
     expr: "PRIVATE-NET",
     target: "DIRECT",
-    description:
-      "覆盖 RFC1918 (10/8、172.16/12、192.168/16)、CGNAT (100.64/10)、链路本地与 .local / .lan 域名，保障内网设备、NAS 与路由器管理页直连互通。",
+    description: "覆盖内网私有网段与 .local 域名，保障局域网设备、NAS 与路由器直连互通",
   },
   {
     key: "reject_ads",
@@ -422,8 +422,7 @@ const BUILTIN_RULE_ITEMS: ReadonlyArray<{
     title: "广告与追踪域名拦截",
     expr: "GEOSITE,CATEGORY-ADS",
     target: "REJECT",
-    description:
-      "基于权威广告规则集在建连前直接拦截常见网页广告、移动 SDK 埋点与遥测追踪域名。",
+    description: "在连接建立前静默阻断常见网页广告、移动 SDK 埋点与遥测追踪域名",
   },
   {
     key: "apple_cn_direct",
@@ -431,8 +430,7 @@ const BUILTIN_RULE_ITEMS: ReadonlyArray<{
     title: "Apple 大陆 CDN 服务直连",
     expr: "GEOSITE,APPLE-CN",
     target: "DIRECT",
-    description:
-      "仅精确匹配 Apple 中国大陆镜像与软件更新 CDN 域名，加速 App Store 与系统更新下载，不影响 Apple Intelligence 等海外服务。",
+    description: "加速 App Store 与系统更新下载，不影响 Apple Intelligence 等海外服务",
   },
   {
     key: "geosite_cn_direct",
@@ -440,17 +438,15 @@ const BUILTIN_RULE_ITEMS: ReadonlyArray<{
     title: "中国大陆常见域名直连",
     expr: "GEOSITE,CN",
     target: "DIRECT",
-    description:
-      "覆盖 .cn 顶级域及 Loyalsoldier 大陆权威域名白名单（纯域名匹配、零 DNS 查询）；归属不明或海外域名直接交由自定义规则处理。",
+    description: "匹配 .cn 及大陆权威白名单域名（零 DNS 查询），其余域名交由自定义规则",
   },
   {
     key: "geoip_cn_direct",
     priority: 5,
     title: "中国大陆 IP 网段直连",
-    expr: "GEOIP,CN,no-resolve",
+    expr: "GEOIP,CN · no-resolve",
     target: "DIRECT",
-    description:
-      "仅当连接目标本身已是纯 IP 且命中大陆权威 CIDR 网段时直连；对域名请求严格启用 no-resolve，绝不触发本地 DNS 解析以防泄漏。",
+    description: "仅对纯 IP 请求匹配大陆网段，对域名请求绝不触发本地 DNS 解析",
   },
   {
     key: "block_quic",
@@ -458,8 +454,7 @@ const BUILTIN_RULE_ITEMS: ReadonlyArray<{
     title: "QUIC (UDP 443) 阻断降级",
     expr: "PROTOCOL,QUIC",
     target: "REJECT",
-    description:
-      "在 TUN 模式下拦截 UDP 443 端口的 HTTP/3 (QUIC) 流量，促使浏览器平滑回退至受完整分流规则精准接管的 TCP HTTPS。",
+    description: "TUN 模式下拦截 UDP 443 握手，促使浏览器平滑回退至受控的 TCP HTTPS",
   },
 ];
 
@@ -739,7 +734,17 @@ export default function App() {
 
     const connectWs = () => {
       ws = new WebSocket(DAEMON_WS);
-      ws.onopen = () => setWsConnected(true);
+      ws.onopen = () => {
+        setWsConnected(true);
+        // Always sync authoritative `AppConfig` whenever daemon starts / reconnects!
+        Promise.all([api.getStatus(), api.getConfig(), api.getEvents()])
+          .then(([st, cfg, evts]) => {
+            setStatus(st);
+            setConfig(cfg);
+            setEvents(evts);
+          })
+          .catch(() => {});
+      };
       ws.onmessage = (ev) => {
         try {
           const data = JSON.parse(ev.data) as TelemetryEvent;
@@ -958,25 +963,9 @@ export default function App() {
   };
 
   const handleDeleteStandaloneNode = async (name: string) => {
-    if (!config) return;
-    const updatedRules = config.rules.flatMap((r) => {
-      const parsed = parseTopRule(r);
-      if (parsed.target !== name) return [r];
-      if (parsed.isFinal) return ["FINAL,DIRECT"];
-      return [];
-    });
-    const nextCfg: AppConfig = {
-      ...config,
-      outbounds: config.outbounds
-        .filter((o) => o.name !== name)
-        .map((o) => (o.detour === name ? { ...o, detour: undefined } : o)),
-      subscriptions: (config.subscriptions ?? []).map((s) =>
-        s.detour === name ? { ...s, detour: undefined } : s
-      ),
-      rules: updatedRules,
-    };
     try {
-      setConfig(await api.saveConfig(nextCfg));
+      setConfig(await api.deleteOutbound(name));
+      setEvents(await api.getEvents());
       if (openedPeer?.kind === "node" && openedPeer.name === name) {
         setOpenedPeer(null);
       }
@@ -990,43 +979,12 @@ export default function App() {
     originalName: string,
     updatedNode: OutboundConfig
   ) => {
-    if (!config) return;
     const newName = updatedNode.name.trim();
     if (!newName) {
       notify("err", "节点名称不能为空");
       return;
     }
-    const nextOutbounds = config.outbounds.map((o) => {
-      if (o.name === originalName) return updatedNode;
-      if (newName !== originalName && o.detour === originalName) {
-        return { ...o, detour: newName };
-      }
-      return o;
-    });
-    const nextSubscriptions =
-      newName === originalName
-        ? config.subscriptions
-        : (config.subscriptions ?? []).map((s) =>
-            s.detour === originalName ? { ...s, detour: newName } : s
-          );
-    const nextRules =
-      newName === originalName
-        ? config.rules
-        : config.rules.map((r) => {
-            const p = parseTopRule(r);
-            if (p.target !== originalName) return r;
-            return formatTopRule({ ...p, target: newName });
-          });
-    const nextGlobal =
-      config.selected_global === originalName ? newName : config.selected_global;
-
-    const saved = await api.saveConfig({
-      ...config,
-      selected_global: nextGlobal,
-      outbounds: nextOutbounds,
-      subscriptions: nextSubscriptions,
-      rules: nextRules,
-    });
+    const saved = await api.upsertOutbound(originalName, updatedNode);
     setConfig(saved);
     setEvents(await api.getEvents());
     setOpenedPeer({ kind: "node", name: newName });
@@ -1248,7 +1206,7 @@ export default function App() {
     else rules.push(formatted);
 
     try {
-      setConfig(await api.saveConfig({ ...config, rules }));
+      setConfig(await api.saveCustomRules(rules));
       setNewRuleValue("");
     } catch (err: unknown) {
       notify("err", err instanceof Error ? err.message : String(err));
@@ -1284,7 +1242,7 @@ export default function App() {
     });
 
     const nextRules = [formatted, ...remaining];
-    let latestCfg = await api.saveConfig({ ...config, rules: nextRules });
+    let latestCfg = await api.saveCustomRules(nextRules);
 
     let stage2ToastSuffix = "";
     if (stage2) {
@@ -1330,7 +1288,7 @@ export default function App() {
     rules.splice(targetIdx, 0, moved);
     try {
       setEditingRuleIdx(null);
-      setConfig(await api.saveConfig({ ...config, rules }));
+      setConfig(await api.saveCustomRules(rules));
     } catch (err: unknown) {
       notify("err", err instanceof Error ? err.message : String(err));
     }
@@ -1371,7 +1329,7 @@ export default function App() {
     const rules = [...config.rules];
     rules[index] = formatted;
     try {
-      setConfig(await api.saveConfig({ ...config, rules }));
+      setConfig(await api.saveCustomRules(rules));
       setEditingRuleIdx(null);
       notify("ok", editRuleIsFinal ? `已更新兜底路由为「${editRuleTarget}」` : "规则已更新");
     } catch (err: unknown) {
@@ -1385,10 +1343,7 @@ export default function App() {
     try {
       setEditingRuleIdx(null);
       setConfig(
-        await api.saveConfig({
-          ...config,
-          rules: config.rules.filter((_, idx) => idx !== index),
-        })
+        await api.saveCustomRules(config.rules.filter((_, idx) => idx !== index))
       );
     } catch (err: unknown) {
       notify("err", err instanceof Error ? err.message : String(err));
@@ -2909,15 +2864,15 @@ export default function App() {
           )}
 
           {/* ==============================================================
-              VIEW 3: TOP-LEVEL ROUTING RULES (Custom Rules | Built-in Rules)
+              VIEW 3: TOP-LEVEL ROUTING RULES (Claude Projects / Capabilities Paradigm)
              ============================================================== */}
           {tab === "rules" && (
-            <div className="mx-auto w-full max-w-4xl space-y-5 pt-2">
+            <div className="mx-auto w-full max-w-4xl space-y-4 pt-2">
               <header className="flex flex-wrap items-center justify-between gap-3">
                 <div>
                   <h2 className="cl-heading text-2xl font-medium">分流规则</h2>
                   <p className="mt-1 text-xs" style={{ color: "var(--text-secondary)" }}>
-                    执行优先级：本机回环保护 → 已开启的内置规则 → 自定义规则 → FINAL 兜底
+                    匹配顺序：本机回环 → 内置规则 → 自定义规则 → 兜底路由
                   </p>
                 </div>
 
@@ -2993,144 +2948,94 @@ export default function App() {
               )}
 
               {rulesSubTab === "builtin" ? (
-                <div className="space-y-4">
-                  {/* Priority, Immutability & Zero-DNS-Leak Notice Banner */}
+                <div className="space-y-3.5">
+                  {/* Quiet Editorial Guardrail Bar (Preserves all essential priority, immutability & zero-DNS-leak hints!) */}
                   <div
-                    className="cl-card space-y-1.5 p-4 text-xs leading-relaxed"
-                    style={{
-                      backgroundColor: "var(--bg-subtle)",
-                      borderColor: "var(--border-strong)",
-                    }}
+                    className="cl-well flex items-start gap-2.5 px-4 py-2.5 text-xs leading-relaxed"
+                    style={{ color: "var(--text-secondary)" }}
                   >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="font-semibold" style={{ color: "var(--text-primary)" }}>
-                        内置分流规则说明（高优先级 · 零 DNS 泄漏保护）
-                      </span>
-                      <span className="cl-pill-accent whitespace-nowrap px-2 py-0.5 font-mono text-[10.5px]">
-                        优先级高于自定义规则 · 仅可开关不可删除
-                      </span>
-                    </div>
-                    <p style={{ color: "var(--text-secondary)" }}>
-                      1. <strong>执行优先级</strong>：已开启的内置规则会在「自定义规则」之前按下方 #1 → #6 顺序优先匹配；内置规则为系统预置项，<strong>不可删除</strong>，目标出口严格限定为 <code className="font-mono">DIRECT</code> 或 <code className="font-mono">REJECT</code>。
-                    </p>
-                    <p style={{ color: "var(--text-secondary)" }}>
-                      2. <strong>防污染与零 DNS 泄漏 (<code className="font-mono">no-resolve</code>)</strong>：仅对明确属于中国大陆的域名及纯 IP 请求执行直连；对于归属不明确的域名与 IP <strong>绝不自行发起本地 DNS 解析</strong>，直接交由「自定义规则」处理。
-                    </p>
-                  </div>
-
-                  {/* Authoritative Ruleset Telemetry & Hot-Reload Bar */}
-                  <div className="cl-card flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-xs">
-                    <div className="space-y-1">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-medium">
-                          数据源：{status?.builtin_ruleset?.source_label ?? "内置权威基准库 (Loyalsoldier)"}
-                        </span>
+                    <Shield
+                      className="mt-0.5 h-3.5 w-3.5 shrink-0"
+                      style={{ color: "var(--accent)" }}
+                    />
+                    <div className="min-w-0 flex-1 space-y-0.5">
+                      <div className="flex flex-wrap items-center gap-x-1.5">
                         <span
-                          className="font-mono text-[11px]"
-                          style={{ color: "var(--text-muted)" }}
+                          className="font-medium"
+                          style={{ color: "var(--text-primary)" }}
                         >
-                          {status?.builtin_ruleset?.updated_at_ms
-                            ? `更新于 ${new Date(
-                                status.builtin_ruleset.updated_at_ms
-                              ).toLocaleString("zh-CN", { hour12: false })}`
-                            : "编译期内嵌离线基准（含海外哨兵防污染校验）"}
+                          优先级高于「自定义规则」
+                        </span>
+                        <span>·</span>
+                        <span>
+                          系统预置项仅支持开关切换、不可删除，目标出口严格限定为{" "}
+                          <code className="font-mono text-[11px]">DIRECT</code> 或{" "}
+                          <code className="font-mono text-[11px]">REJECT</code>
                         </span>
                       </div>
-
-                      {status?.builtin_ruleset && (
-                        <div
-                          className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] tabular-nums"
-                          style={{ color: "var(--text-secondary)" }}
-                        >
-                          <span>
-                            大陆域名{" "}
-                            {status.builtin_ruleset.geosite_cn_count.toLocaleString()}
-                          </span>
-                          <span>·</span>
-                          <span>
-                            大陆网段{" "}
-                            {status.builtin_ruleset.geoip_cn_count.toLocaleString()}
-                          </span>
-                          <span>·</span>
-                          <span>
-                            Apple CN{" "}
-                            {status.builtin_ruleset.apple_cn_count.toLocaleString()}
-                          </span>
-                          <span>·</span>
-                          <span>
-                            广告规则{" "}
-                            {status.builtin_ruleset.ads_count.toLocaleString()}
-                          </span>
-                        </div>
-                      )}
+                      <div>
+                        零 DNS 泄漏 (<code className="font-mono text-[11px]">no-resolve</code>)：仅明确归属中国大陆的域名与纯 IP 走直连；归属不明的目标绝不发起本地 DNS 解析，直接交由自定义规则处理。
+                      </div>
                     </div>
-
-                    <button
-                      type="button"
-                      disabled={busyAction === "refresh-builtin-db"}
-                      onClick={handleRefreshBuiltinRulesets}
-                      className="cl-btn-secondary flex shrink-0 items-center gap-1.5 whitespace-nowrap px-3 py-1.5 text-xs disabled:opacity-50"
-                    >
-                      <RefreshCw
-                        className={`h-3.5 w-3.5 ${
-                          busyAction === "refresh-builtin-db" ? "animate-spin" : ""
-                        }`}
-                      />
-                      <span>
-                        {busyAction === "refresh-builtin-db"
-                          ? "正在拉取并校验..."
-                          : "更新规则库"}
-                      </span>
-                    </button>
                   </div>
 
-                  {/* Non-Deletable Built-in Rule Switches */}
-                  <div className="cl-card divide-y overflow-hidden">
+                  {/* Cohesive Claude Capabilities Sheet + Integrated Ruleset Status Footer */}
+                  <section className="cl-card divide-y overflow-hidden">
                     {BUILTIN_RULE_ITEMS.map((item) => {
                       const enabled = effectiveBuiltinRules[item.key];
                       const busy = busyAction === `builtin-${item.key}`;
                       return (
                         <div
                           key={item.key}
-                          className="flex items-center justify-between gap-4 px-5 py-4 text-xs transition-colors"
-                          style={{
-                            borderColor: "var(--border-subtle)",
-                            opacity: enabled ? 1 : 0.72,
-                          }}
+                          className="flex items-center justify-between gap-4 px-5 py-3.5 transition-colors"
+                          style={{ borderColor: "var(--border-subtle)" }}
                         >
-                          <div className="min-w-0 flex-1 space-y-1">
-                            <div className="flex flex-wrap items-center gap-2">
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-2">
                               <span
-                                className="font-mono text-[11px] tabular-nums"
+                                className="w-5 shrink-0 font-mono text-[11px] tabular-nums"
                                 style={{ color: "var(--text-muted)" }}
                               >
-                                #{item.priority}
-                              </span>
-                              <span className="text-[13.5px] font-semibold">
-                                {item.title}
-                              </span>
-                              <span className="cl-pill whitespace-nowrap px-2 py-0.5 font-mono text-[10px]">
-                                {item.expr}
+                                0{item.priority}
                               </span>
                               <span
-                                className={`whitespace-nowrap px-2 py-0.5 font-mono text-[10.5px] font-medium ${
-                                  item.target === "DIRECT"
-                                    ? "cl-pill-ok"
-                                    : "cl-pill-danger"
-                                }`}
+                                className="text-[13.5px] font-medium"
+                                style={{
+                                  color: enabled
+                                    ? "var(--text-primary)"
+                                    : "var(--text-secondary)",
+                                }}
                               >
-                                → {item.target}
+                                {item.title}
+                              </span>
+                              <span
+                                className="truncate font-mono text-[11px]"
+                                style={{ color: "var(--text-muted)" }}
+                              >
+                                {item.expr}
                               </span>
                             </div>
-                            <p
-                              className="leading-relaxed"
+                            <div
+                              className="mt-0.5 truncate pl-7 text-xs"
                               style={{ color: "var(--text-secondary)" }}
+                              title={item.description}
                             >
                               {item.description}
-                            </p>
+                            </div>
                           </div>
 
-                          <div className="flex shrink-0 items-center gap-2">
+                          <div className="flex shrink-0 items-center gap-3">
+                            <span
+                              className={`w-[58px] py-0.5 text-center font-mono text-[10.5px] font-medium ${
+                                item.target === "DIRECT"
+                                  ? "cl-pill-ok"
+                                  : "cl-pill-danger"
+                              }`}
+                              style={{ opacity: enabled ? 1 : 0.55 }}
+                            >
+                              {item.target}
+                            </span>
+
                             <ClaudeSwitch
                               checked={enabled}
                               disabled={busy}
@@ -3140,7 +3045,65 @@ export default function App() {
                         </div>
                       );
                     })}
-                  </div>
+
+                    {/* Calm Integrated Ruleset Footer (Matches Overview Telemetry Strip) */}
+                    <div
+                      className="flex flex-wrap items-center justify-between gap-3 px-5 py-2.5 text-[11.5px]"
+                      style={{
+                        backgroundColor: "var(--bg-subtle)",
+                        borderColor: "var(--border-subtle)",
+                        color: "var(--text-secondary)",
+                      }}
+                    >
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                        <span className="font-medium" style={{ color: "var(--text-primary)" }}>
+                          {status?.builtin_ruleset?.source_label ??
+                            "Loyalsoldier 权威防污染库"}
+                        </span>
+                        {status?.builtin_ruleset && (
+                          <span
+                            className="font-mono text-[11px] tabular-nums"
+                            style={{ color: "var(--text-muted)" }}
+                          >
+                            CN 域名{" "}
+                            {status.builtin_ruleset.geosite_cn_count.toLocaleString()} · CN 网段{" "}
+                            {status.builtin_ruleset.geoip_cn_count.toLocaleString()} · Apple{" "}
+                            {status.builtin_ruleset.apple_cn_count.toLocaleString()} · 广告{" "}
+                            {status.builtin_ruleset.ads_count.toLocaleString()}
+                          </span>
+                        )}
+                        {status?.builtin_ruleset?.updated_at_ms && (
+                          <span
+                            className="font-mono text-[11px]"
+                            style={{ color: "var(--text-muted)" }}
+                          >
+                            ·{" "}
+                            {new Date(
+                              status.builtin_ruleset.updated_at_ms
+                            ).toLocaleTimeString("zh-CN", { hour12: false })}
+                          </span>
+                        )}
+                      </div>
+
+                      <button
+                        type="button"
+                        disabled={busyAction === "refresh-builtin-db"}
+                        onClick={handleRefreshBuiltinRulesets}
+                        className="cl-btn-secondary inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap px-2.5 py-1 text-[11px] disabled:opacity-50"
+                      >
+                        <RefreshCw
+                          className={`h-3 w-3 ${
+                            busyAction === "refresh-builtin-db" ? "animate-spin" : ""
+                          }`}
+                        />
+                        <span>
+                          {busyAction === "refresh-builtin-db"
+                            ? "校验更新中..."
+                            : "更新规则库"}
+                        </span>
+                      </button>
+                    </div>
+                  </section>
                 </div>
               ) : (
                 <>
@@ -3150,7 +3113,7 @@ export default function App() {
                       style={{ color: "var(--text-secondary)" }}
                     >
                       <span>
-                        已启用 <strong>{enabledBuiltinCount}</strong> 条高优先级内置规则（优先于下方自定义规则执行，归属不明的域名与 IP 自动进入下方列表）。
+                        已启用 <strong>{enabledBuiltinCount}</strong> 条高优先级内置规则 · 未命中流量按下方自定义规则顺序匹配
                       </span>
                       <button
                         type="button"
@@ -3937,11 +3900,9 @@ export default function App() {
               const added = await api.importUri(rawLink);
               let latestCfg = await api.getConfig();
               if (detour) {
-                latestCfg = await api.saveConfig({
-                  ...latestCfg,
-                  outbounds: latestCfg.outbounds.map((o) =>
-                    o.name === added.name ? { ...o, detour } : o
-                  ),
+                latestCfg = await api.upsertOutbound(added.name, {
+                  ...added,
+                  detour,
                 });
               }
               setConfig(latestCfg);
@@ -3951,10 +3912,7 @@ export default function App() {
             setShowAddModal(false);
           }}
           onCreateManual={async (newNode) => {
-            const saved = await api.saveConfig({
-              ...config,
-              outbounds: [...config.outbounds, newNode],
-            });
+            const saved = await api.upsertOutbound(null, newNode);
             setConfig(saved);
             setOpenedPeer({ kind: "node", name: newNode.name });
             setShowAddModal(false);
@@ -5582,7 +5540,7 @@ function SettingsModal({
                     color: "var(--text-secondary)",
                   }}
                 >
-                  v{updateInfo?.current_version ?? "0.1.0-beta.5"}
+                  v{updateInfo?.current_version ?? "0.1.0-beta.6"}
                 </span>
                 {checkedUpToDate && !updateInfo?.has_update && (
                   <span className="text-[11px]" style={{ color: "var(--ok-text)" }}>
