@@ -937,6 +937,10 @@ pub async fn download_and_install_update_impl(app: AppHandle) -> Result<()> {
         #[serde(default)]
         is_root: bool,
         #[serde(default)]
+        service_mode: bool,
+        #[serde(default)]
+        standby: bool,
+        #[serde(default)]
         tun_enabled: bool,
     }
 
@@ -961,6 +965,7 @@ pub async fn download_and_install_update_impl(app: AppHandle) -> Result<()> {
     let _ = app.emit("prometheus-daemon-closing", ());
 
     let was_root = live_probe.as_ref().map(|p| p.is_root).unwrap_or(false);
+    let was_service_mode = live_probe.as_ref().map(|p| p.service_mode).unwrap_or(false);
     let was_tun = live_probe.as_ref().map(|p| p.tun_enabled).unwrap_or(false);
     let old_daemon_pid = live_probe.as_ref().map(|p| p.pid).unwrap_or(0);
 
@@ -969,8 +974,9 @@ pub async fn download_and_install_update_impl(app: AppHandle) -> Result<()> {
         // 1. Atomically swap `.app` bundle on disk FIRST (macOS APFS allows replacing running bundle cleanly).
         replace_macos_app_bundle(&extracted_app, &target_app)?;
 
-        // 2. Ask the running `root` daemon to shut down its old `utun`/ports and directly spawn
-        //    the new `prometheus-daemon` binary as `root` (with `--enable-tun` if TUN was active)!
+        // 2. Ask the running `root` daemon to shut down its old `utun`/ports and either:
+        //    - let macOS LaunchDaemon (`KeepAlive = true`) respawn the new binary as `root`, or
+        //    - directly spawn the new `prometheus-daemon` binary as `root` (with `--enable-tun` if TUN was active).
         //    Result: ZERO password prompt, ZERO cross-UID 30s `TIME_WAIT`, and TUN stays active!
         let new_daemon_bin = target_app.join("Contents/MacOS/prometheus-daemon");
         let handoff_payload = serde_json::json!({
@@ -989,15 +995,31 @@ pub async fn download_and_install_update_impl(app: AppHandle) -> Result<()> {
         .unwrap_or(false);
 
         if handoff_accepted {
-            // Wait up to ~6.5s for the newly handed-off `root` daemon (+ TUN interface) to come ready
-            for _ in 0..55 {
+            // Wait up to ~8s for the newly handed-off / launchd-respawned `root` daemon (+ TUN) to come ready
+            let mut activated_new = false;
+            for _ in 0..65 {
                 tokio::time::sleep(Duration::from_millis(120)).await;
                 if let Ok(r) = crate::send_daemon_http_once("GET", "/api/status", None).await {
                     if r.status == 200 {
                         if let Ok(np) = serde_json::from_str::<LiveDaemonStatusProbe>(&r.body) {
-                            let new_proc = old_daemon_pid == 0 || (np.pid != 0 && np.pid != old_daemon_pid);
-                            if new_proc && (!was_tun || np.tun_enabled) {
-                                break;
+                            let new_proc =
+                                old_daemon_pid == 0 || (np.pid != 0 && np.pid != old_daemon_pid);
+                            if new_proc {
+                                if (np.standby || was_service_mode) && !activated_new {
+                                    activated_new = true;
+                                    let act_body =
+                                        serde_json::json!({ "preserve_tun": was_tun }).to_string();
+                                    let _ = crate::send_daemon_http_once(
+                                        "POST",
+                                        "/api/service/activate",
+                                        Some(&act_body),
+                                    )
+                                    .await;
+                                    continue;
+                                }
+                                if !np.standby && (!was_tun || np.tun_enabled) {
+                                    break;
+                                }
                             }
                         }
                     }

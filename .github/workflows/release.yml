@@ -88,7 +88,7 @@ jobs:
             - **两级订阅项目与分流引擎**：支持按域名/IP-CIDR/本地进程名与完整二进制路径（`PROCESS-NAME` / `PROCESS-PATH`）分流；订阅内支持按国家/地区自动优选（`REGION:<CC>`）、同国自动容灾与离线阻断保护。
             - **单连接双口径测速**：单次连接同时测量**平衡延迟**（复用暖隧道单次往返耗时，剔除首次握手开销）与**真实延迟**（冷启动完整首包耗时），并自动识别落地 IP 与归属地。
             - **长连接与网络切换高可用**：内置背压感知双向流式转发状态机、有界半关闭僵尸隧道回收、双端高频 TCP Keepalive 以及本机 Wi-Fi 瞬断/换 IP 秒级自愈。
-            - **原生桌面与菜单栏托盘体验**：独立内置 `prometheus-daemon` Sidecar，支持无边框菜单栏快捷托盘、深浅色自适应、退出自动清理系统网络配置，以及**应用内一键检查更新、SHA256 校验与自动替换重启**。
+            - **原生桌面、开机自启与免密 TUN 后台服务**：独立内置 `prometheus-daemon` Sidecar，支持无边框菜单栏快捷托盘、深浅色自适应、macOS `LaunchAgent` 静默登录自启、一次性授权安装 `LaunchDaemon` 免密 TUN 系统服务（重启/开关 TUN 零密码弹窗，退出自动待命并还原系统网络），以及**应用内一键检查更新、SHA256 校验与自动替换重启**。
 
             > **macOS 首次打开说明**：本构建已完成 Apple Silicon Bundle 级 Ad-Hoc 签名密封（`_CodeSignature`）。由于暂未附带 Apple Developer 公证，通过浏览器下载并拖入 `/Applications` 后，若系统因下载隔离属性拦截提示“已损坏”或“无法验证开发者”，请在终端执行一次 `xattr -cr /Applications/Prometheus.app` 即可直接打开。
           files: |

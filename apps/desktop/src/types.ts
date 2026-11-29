@@ -213,6 +213,8 @@ export interface EngineStatus {
   pid?: number;
   version?: string;
   is_root: boolean;
+  service_mode?: boolean;
+  standby?: boolean;
   config_path: string;
   mixed_port: number;
   bind_address?: string;
@@ -277,4 +279,15 @@ export interface UpdateProgressPayload {
   total_bytes: number;
   percent: number;
   message: string;
+}
+
+export interface SystemServiceStatus {
+  supported: boolean;
+  launch_at_login: boolean;
+  service_installed: boolean;
+  service_running: boolean;
+  service_needs_repair: boolean;
+  app_path: string;
+  can_install: boolean;
+  block_reason?: string | null;
 }

@@ -41,6 +41,7 @@ struct DaemonState {
     engine: Arc<Engine>,
     shutdown_notify: Arc<Notify>,
     initial_exe_path: PathBuf,
+    service_mode: bool,
     handoff_plan: Arc<Mutex<Option<HandoffPlan>>>,
 }
 
@@ -57,6 +58,7 @@ async fn main() -> Result<()> {
     let mut api_port: u16 = 19090;
     let mut config_path = AppConfig::default_config_path();
     let mut enable_tun = false;
+    let mut service_mode = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -73,11 +75,22 @@ async fn main() -> Result<()> {
                 enable_tun = true;
                 i += 1;
             }
+            "--service-mode" => {
+                service_mode = true;
+                i += 1;
+            }
             _ => i += 1,
         }
     }
 
-    let engine = Engine::start_from_path(config_path.clone(), true).await?;
+    let start_in_standby = service_mode && !enable_tun;
+    let engine = Engine::start_from_path_with_options(
+        config_path.clone(),
+        true,
+        service_mode,
+        start_in_standby,
+    )
+    .await?;
     if enable_tun {
         if let Err(e) = engine.set_tun_enabled(true).await {
             error!("--enable-tun 启动失败: {:#}", e);
@@ -95,6 +108,7 @@ async fn main() -> Result<()> {
         engine: engine.clone(),
         shutdown_notify: shutdown_notify.clone(),
         initial_exe_path,
+        service_mode,
         handoff_plan: handoff_plan.clone(),
     };
 
@@ -144,6 +158,8 @@ async fn main() -> Result<()> {
             post(post_refresh_builtin_rulesets),
         )
         .route("/api/rules/test", post(post_test_rule))
+        .route("/api/service/activate", post(post_service_activate))
+        .route("/api/service/standby", post(post_service_standby))
         .route("/api/shutdown", post(post_shutdown))
         .route("/api/handoff-update", post(post_handoff_update))
         .route("/ws/events", get(ws_events))
@@ -153,10 +169,12 @@ async fn main() -> Result<()> {
     let bind_addr = SocketAddr::from(([127, 0, 0, 1], api_port));
     let listener = tokio::net::TcpListener::bind(bind_addr).await?;
     info!(
-        "prometheus-daemon 控制面已就绪: http://{} (PID={}, euid={}, 配置文件: {})",
+        "prometheus-daemon 控制面已就绪: http://{} (PID={}, euid={}, service_mode={}, standby={}, 配置文件: {})",
         bind_addr,
         std::process::id(),
         current_euid(),
+        service_mode,
+        start_in_standby,
         config_path.display()
     );
 
@@ -731,13 +749,72 @@ async fn post_test_rule(
     Json(st.engine.test_rule(&req.target, req.process_name))
 }
 
-async fn post_shutdown(State(st): State<DaemonState>) -> Json<serde_json::Value> {
+fn verify_local_origin(headers: &HeaderMap) -> std::result::Result<(), ApiError> {
+    if let Some(origin) = headers.get("origin").and_then(|v| v.to_str().ok()) {
+        let allowed = matches!(
+            origin,
+            "tauri://localhost"
+                | "https://tauri.localhost"
+                | "http://tauri.localhost"
+                | "http://localhost:1420"
+                | "http://127.0.0.1:1420"
+        );
+        if !allowed {
+            return Err(ApiError {
+                status: StatusCode::FORBIDDEN,
+                code: "FORBIDDEN_ORIGIN",
+                message: "拒绝非客户端来源的特权控制请求".to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
+#[derive(Deserialize, Default)]
+struct ServiceActivateReq {
+    #[serde(default)]
+    preserve_tun: Option<bool>,
+}
+
+async fn post_service_activate(
+    State(st): State<DaemonState>,
+    headers: HeaderMap,
+    payload: Option<Json<ServiceActivateReq>>,
+) -> std::result::Result<Json<EngineStatus>, ApiError> {
+    verify_local_origin(&headers)?;
+    let override_tun = payload.and_then(|Json(req)| req.preserve_tun);
+    let status = st
+        .engine
+        .activate_from_standby(override_tun)
+        .await
+        .map_err(ApiError::from_anyhow)?;
+    Ok(Json(status))
+}
+
+async fn post_service_standby(
+    State(st): State<DaemonState>,
+    headers: HeaderMap,
+) -> std::result::Result<Json<EngineStatus>, ApiError> {
+    verify_local_origin(&headers)?;
+    let status = st
+        .engine
+        .enter_standby()
+        .await
+        .map_err(ApiError::from_anyhow)?;
+    Ok(Json(status))
+}
+
+async fn post_shutdown(
+    State(st): State<DaemonState>,
+    headers: HeaderMap,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    verify_local_origin(&headers)?;
     let notify = st.shutdown_notify.clone();
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(40)).await;
         notify.notify_waiters();
     });
-    Json(json!({ "ok": true }))
+    Ok(Json(json!({ "ok": true })))
 }
 
 #[derive(Deserialize)]
@@ -752,24 +829,7 @@ async fn post_handoff_update(
     headers: HeaderMap,
     Json(req): Json<HandoffUpdateReq>,
 ) -> std::result::Result<Json<serde_json::Value>, ApiError> {
-    // Reject cross-site browser requests (`Origin` header present and not local Tauri WebView)
-    if let Some(origin) = headers.get("origin").and_then(|v| v.to_str().ok()) {
-        let allowed = matches!(
-            origin,
-            "tauri://localhost"
-                | "https://tauri.localhost"
-                | "http://tauri.localhost"
-                | "http://localhost:1420"
-                | "http://127.0.0.1:1420"
-        );
-        if !allowed {
-            return Err(ApiError {
-                status: StatusCode::FORBIDDEN,
-                code: "FORBIDDEN_ORIGIN",
-                message: "拒绝非客户端来源的特权交接请求".to_string(),
-            });
-        }
-    }
+    verify_local_origin(&headers)?;
 
     let candidate = PathBuf::from(req.target_daemon_bin.trim());
     let canonical_apps_bin =
@@ -797,10 +857,16 @@ async fn post_handoff_update(
         }
     }
 
-    *st.handoff_plan.lock() = Some(HandoffPlan {
-        target_daemon_bin: candidate,
-        preserve_tun: req.preserve_tun,
-    });
+    // When managed by macOS LaunchDaemon (`KeepAlive = true`), exiting cleanly lets `launchd`
+    // immediately respawn the newly replaced binary at `initial_exe_path` as `root` with zero
+    // double-spawn race!
+    let managed_by_launchd = st.service_mode && candidate == st.initial_exe_path;
+    if !managed_by_launchd {
+        *st.handoff_plan.lock() = Some(HandoffPlan {
+            target_daemon_bin: candidate,
+            preserve_tun: req.preserve_tun,
+        });
+    }
 
     let notify = st.shutdown_notify.clone();
     tokio::spawn(async move {
@@ -812,6 +878,7 @@ async fn post_handoff_update(
         "ok": true,
         "old_pid": std::process::id(),
         "is_root": current_euid() == 0,
+        "managed_by_launchd": managed_by_launchd,
     })))
 }
 

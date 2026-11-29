@@ -32,7 +32,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncWriteExt;
@@ -80,6 +80,10 @@ pub struct EngineStatus {
     #[serde(default)]
     pub version: String,
     pub is_root: bool,
+    #[serde(default)]
+    pub service_mode: bool,
+    #[serde(default)]
+    pub standby: bool,
     pub config_path: String,
     pub mixed_port: u16,
     pub bind_address: String,
@@ -129,6 +133,9 @@ pub struct Engine {
 
     mixed_handle: AsyncMutex<Option<MixedInboundHandle>>,
     tun_handle: AsyncMutex<Option<TunHandle>>,
+    lifecycle_lock: AsyncMutex<()>,
+    service_mode: bool,
+    standby: AtomicBool,
     system_proxy_active: Mutex<bool>,
     _watcher: Mutex<Option<RecommendedWatcher>>,
     last_self_save_ms: AtomicU64,
@@ -145,14 +152,40 @@ pub struct Engine {
 
 impl Engine {
     pub async fn start_from_path(config_path: PathBuf, watch_file: bool) -> Result<Arc<Self>> {
+        Self::start_from_path_with_options(config_path, watch_file, false, false).await
+    }
+
+    pub async fn start_from_path_with_options(
+        config_path: PathBuf,
+        watch_file: bool,
+        service_mode: bool,
+        start_in_standby: bool,
+    ) -> Result<Arc<Self>> {
         let cfg = AppConfig::load_from_path(&config_path)?;
-        Self::start_with_config(config_path, cfg, watch_file).await
+        Self::start_with_config_options(
+            config_path,
+            cfg,
+            watch_file,
+            service_mode,
+            start_in_standby,
+        )
+        .await
     }
 
     pub async fn start_with_config(
         config_path: PathBuf,
         cfg: AppConfig,
         watch_file: bool,
+    ) -> Result<Arc<Self>> {
+        Self::start_with_config_options(config_path, cfg, watch_file, false, false).await
+    }
+
+    pub async fn start_with_config_options(
+        config_path: PathBuf,
+        cfg: AppConfig,
+        watch_file: bool,
+        service_mode: bool,
+        start_in_standby: bool,
     ) -> Result<Arc<Self>> {
         cfg.validate()?;
 
@@ -212,6 +245,9 @@ impl Engine {
             net_mgr,
             mixed_handle: AsyncMutex::new(None),
             tun_handle: AsyncMutex::new(None),
+            lifecycle_lock: AsyncMutex::new(()),
+            service_mode,
+            standby: AtomicBool::new(start_in_standby),
             system_proxy_active: Mutex::new(false),
             _watcher: Mutex::new(None),
             last_self_save_ms: AtomicU64::new(0),
@@ -225,16 +261,20 @@ impl Engine {
             event_tx,
         });
 
-        engine.restart_mixed_listener().await?;
+        if start_in_standby {
+            info!("Prometheus Engine 已进入系统服务待命模式（未接管网络，等待桌面客户端激活）");
+        } else {
+            engine.restart_mixed_listener().await?;
 
-        if cfg.inbound.system_proxy {
-            if let Err(e) = engine.set_system_proxy(true).await {
-                warn!("启动时自动开启系统代理失败: {:#}", e);
+            if cfg.inbound.system_proxy {
+                if let Err(e) = engine.set_system_proxy(true).await {
+                    warn!("启动时自动开启系统代理失败: {:#}", e);
+                }
             }
-        }
-        if cfg.inbound.tun.enabled && MacosNetManager::is_root() {
-            if let Err(e) = engine.set_tun_enabled(true).await {
-                warn!("启动时自动开启 TUN 失败: {:#}", e);
+            if cfg.inbound.tun.enabled && MacosNetManager::is_root() {
+                if let Err(e) = engine.set_tun_enabled(true).await {
+                    warn!("启动时自动开启 TUN 失败: {:#}", e);
+                }
             }
         }
 
@@ -493,7 +533,7 @@ impl Engine {
         self.router.update_from_config(&new_cfg)?;
         *self.config.write() = new_cfg;
 
-        if port_changed {
+        if port_changed && !self.is_standby() {
             self.restart_mixed_listener().await?;
             if *self.system_proxy_active.lock() {
                 let port = self.config.read().inbound.mixed_port;
@@ -1299,10 +1339,12 @@ impl Engine {
             cfg.inbound.bind_address = next_bind.clone();
         }
 
-        if let Err(err) = self.restart_mixed_listener().await {
-            self.config.write().inbound = prev_inbound;
-            let _ = self.restart_mixed_listener().await;
-            return Err(err);
+        if !self.is_standby() {
+            if let Err(err) = self.restart_mixed_listener().await {
+                self.config.write().inbound = prev_inbound;
+                let _ = self.restart_mixed_listener().await;
+                return Err(err);
+            }
         }
 
         let cfg = self.config.read().clone();
@@ -1316,8 +1358,91 @@ impl Engine {
         Ok(())
     }
 
-    pub async fn set_system_proxy(&self, enabled: bool) -> Result<()> {
+    pub fn is_service_mode(&self) -> bool {
+        self.service_mode
+    }
+
+    pub fn is_standby(&self) -> bool {
+        self.standby.load(Ordering::SeqCst)
+    }
+
+    /// Leaves LaunchDaemon standby mode (idempotent), reloading latest config from disk,
+    /// starting the Mixed inbound listener, and restoring System Proxy & TUN without prompting.
+    pub async fn activate_from_standby(
+        self: &Arc<Self>,
+        override_tun: Option<bool>,
+    ) -> Result<EngineStatus> {
+        let _guard = self.lifecycle_lock.lock().await;
+        let was_standby = self.is_standby();
+        let has_mixed = self.mixed_handle.lock().await.is_some();
+
+        if was_standby || !has_mixed {
+            if self.config_path.exists() {
+                if let Ok(fresh_cfg) = AppConfig::load_from_path(&self.config_path) {
+                    if let Err(e) = self.apply_config_in_memory(fresh_cfg).await {
+                        warn!("激活服务模式时重载配置失败，沿用内存配置: {:#}", e);
+                    }
+                }
+            }
+            if self.mixed_handle.lock().await.is_none() {
+                self.restart_mixed_listener().await?;
+            }
+            self.standby.store(false, Ordering::SeqCst);
+
+            let cfg = self.config.read().clone();
+            if cfg.inbound.system_proxy && !*self.system_proxy_active.lock() {
+                if let Err(e) = self.set_system_proxy(true).await {
+                    warn!("激活服务模式时恢复系统代理失败: {:#}", e);
+                }
+            }
+            let want_tun = override_tun.unwrap_or(cfg.inbound.tun.enabled);
+            if want_tun && MacosNetManager::is_root() && self.tun_handle.lock().await.is_none() {
+                if let Err(e) = self.set_tun_enabled(true).await {
+                    warn!("激活服务模式时开启 TUN 失败: {:#}", e);
+                }
+            }
+            info!("Prometheus Engine 已从待命态激活");
+        } else if override_tun == Some(true)
+            && MacosNetManager::is_root()
+            && self.tun_handle.lock().await.is_none()
+        {
+            if let Err(e) = self.set_tun_enabled(true).await {
+                warn!("服务激活请求补启 TUN 失败: {:#}", e);
+            }
+        }
+
+        Ok(self.status().await)
+    }
+
+    /// Enters LaunchDaemon standby mode: cleanly disables System Proxy, stops TUN & Mixed inbound
+    /// without mutating persisted `system_proxy`/`tun.enabled` preferences, while keeping `:19090` alive.
+    pub async fn enter_standby(self: &Arc<Self>) -> Result<EngineStatus> {
+        let _guard = self.lifecycle_lock.lock().await;
+        self.standby.store(true, Ordering::SeqCst);
+        self.dns.fake_pool().flush_if_dirty();
+        if let Some(mixed) = self.mixed_handle.lock().await.take() {
+            mixed.stop_and_wait().await;
+        }
+        if *self.system_proxy_active.lock() {
+            let _ = self.net_mgr.disable_system_proxy();
+            *self.system_proxy_active.lock() = false;
+        }
+        if let Some(tun) = self.tun_handle.lock().await.take() {
+            self.dialer.set_tun_active(false);
+            tun.stop().await;
+        }
+        info!("Prometheus Engine 已进入待命态，系统代理与 TUN 路由已安全回滚");
+        Ok(self.status().await)
+    }
+
+    pub async fn set_system_proxy(self: &Arc<Self>, enabled: bool) -> Result<()> {
         if enabled {
+            if self.is_standby() {
+                if self.mixed_handle.lock().await.is_none() {
+                    self.restart_mixed_listener().await?;
+                }
+                self.standby.store(false, Ordering::SeqCst);
+            }
             let port = self
                 .mixed_listen_addr()
                 .await
@@ -1336,6 +1461,12 @@ impl Engine {
     }
 
     pub async fn set_tun_enabled(self: &Arc<Self>, enabled: bool) -> Result<()> {
+        if enabled && self.is_standby() {
+            if self.mixed_handle.lock().await.is_none() {
+                self.restart_mixed_listener().await?;
+            }
+            self.standby.store(false, Ordering::SeqCst);
+        }
         let mut guard = self.tun_handle.lock().await;
         if enabled {
             if guard.is_some() {
@@ -1512,6 +1643,8 @@ impl Engine {
             pid: std::process::id(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             is_root: MacosNetManager::is_root(),
+            service_mode: self.service_mode,
+            standby: self.is_standby(),
             config_path: self.config_path.display().to_string(),
             mixed_port,
             bind_address,

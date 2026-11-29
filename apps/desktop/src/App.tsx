@@ -49,6 +49,7 @@ import type {
   SubDefaultMode,
   SubInternalRule,
   SubscriptionConfig,
+  SystemServiceStatus,
   TelemetryEvent,
   UpdateCheckInfo,
   UpdateProgressPayload,
@@ -1853,12 +1854,30 @@ export default function App() {
                   style={{ borderColor: "var(--border-subtle)" }}
                 >
                   <div>
-                    <div className="flex items-center gap-2 text-sm font-medium">
+                    <div className="flex flex-wrap items-center gap-2 text-sm font-medium">
                       <span>TUN 虚拟网卡</span>
                       {status?.tun_interface && (
                         <span className="cl-pill-ok px-1.5 py-0.5 font-mono text-[10px]">
                           {status.tun_interface}
                         </span>
+                      )}
+                      {status?.service_mode && status?.is_root ? (
+                        <span className="cl-pill-ok px-1.5 py-0.5 text-[10px]">
+                          免密服务
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setShowSettingsModal(true)}
+                          className="rounded-md px-1.5 py-0.5 text-[10.5px] font-normal transition hover:opacity-80"
+                          style={{
+                            backgroundColor: "var(--bg-subtle)",
+                            color: "var(--text-secondary)",
+                          }}
+                          title="前往设置一次性安装 macOS 后台免密服务，之后开关 TUN 与重启均无需再输密码"
+                        >
+                          配置免密服务 →
+                        </button>
                       )}
                     </div>
                     <div
@@ -3884,6 +3903,7 @@ export default function App() {
           updateInfo={updateInfo}
           onUpdateInfoChange={setUpdateInfo}
           onNotify={notify}
+          onRefreshAll={refreshAll}
           onClose={() => setShowSettingsModal(false)}
           onSavedConfig={(cfg) => {
             setConfig(cfg);
@@ -5433,6 +5453,7 @@ function SettingsModal({
   updateInfo,
   onUpdateInfoChange,
   onNotify,
+  onRefreshAll,
   onClose,
   onSavedConfig,
   onError,
@@ -5445,6 +5466,7 @@ function SettingsModal({
   updateInfo: UpdateCheckInfo | null;
   onUpdateInfoChange: (info: UpdateCheckInfo) => void;
   onNotify: (type: "ok" | "err", msg: string) => void;
+  onRefreshAll: () => Promise<void>;
   onClose: () => void;
   onSavedConfig: (cfg: AppConfig) => void;
   onError: (msg: string) => void;
@@ -5455,6 +5477,10 @@ function SettingsModal({
   const [installingUpdate, setInstallingUpdate] = useState(false);
   const [updateProgress, setUpdateProgress] = useState<UpdateProgressPayload | null>(null);
   const [checkedUpToDate, setCheckedUpToDate] = useState(false);
+  const [serviceStatus, setServiceStatus] = useState<SystemServiceStatus | null>(null);
+  const [serviceBusy, setServiceBusy] = useState<"autostart" | "install" | "uninstall" | null>(
+    null
+  );
 
   useEffect(() => {
     api
@@ -5462,7 +5488,66 @@ function SettingsModal({
       .then((r) => setRawYaml(r.content))
       .catch((e) => onError(e instanceof Error ? e.message : String(e)))
       .finally(() => setLoading(false));
+    api
+      .getSystemServiceStatus()
+      .then((st) => setServiceStatus(st))
+      .catch(() => {});
   }, [onError]);
+
+  const handleToggleLaunchAtLogin = async () => {
+    if (!serviceStatus || serviceBusy) return;
+    const next = !serviceStatus.launch_at_login;
+    setServiceBusy("autostart");
+    try {
+      const updated = await api.setLaunchAtLogin(next);
+      setServiceStatus(updated);
+      onNotify("ok", next ? "已开启登录时自动启动（静默常驻菜单栏）" : "已关闭开机自动启动");
+    } catch (e: unknown) {
+      onError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setServiceBusy(null);
+    }
+  };
+
+  const handleInstallTunService = async () => {
+    if (serviceBusy) return;
+    setServiceBusy("install");
+    try {
+      onNotify("ok", "请在授权窗口输入管理员密码以安装 macOS 免密 TUN 后台服务...");
+      const updated = await api.installTunService();
+      setServiceStatus(updated);
+      await onRefreshAll();
+      onNotify("ok", "免密 TUN 后台服务已安装并激活，此后开关 TUN 与重启均无需再输密码");
+    } catch (e: unknown) {
+      onError(e instanceof Error ? e.message : String(e));
+      api
+        .getSystemServiceStatus()
+        .then((st) => setServiceStatus(st))
+        .catch(() => {});
+    } finally {
+      setServiceBusy(null);
+    }
+  };
+
+  const handleUninstallTunService = async () => {
+    if (serviceBusy) return;
+    setServiceBusy("uninstall");
+    try {
+      onNotify("ok", "请在授权窗口确认卸载系统后台服务...");
+      const updated = await api.uninstallTunService();
+      setServiceStatus(updated);
+      await onRefreshAll();
+      onNotify("ok", "已卸载免密 TUN 后台服务并切换回普通用户模式");
+    } catch (e: unknown) {
+      onError(e instanceof Error ? e.message : String(e));
+      api
+        .getSystemServiceStatus()
+        .then((st) => setServiceStatus(st))
+        .catch(() => {});
+    } finally {
+      setServiceBusy(null);
+    }
+  };
 
   useEffect(() => {
     let unlisten: (() => void) | null = null;
@@ -5563,7 +5648,7 @@ function SettingsModal({
                     color: "var(--text-secondary)",
                   }}
                 >
-                  v{updateInfo?.current_version ?? "0.1.0-beta.9"}
+                  v{updateInfo?.current_version ?? "0.1.0-beta.10"}
                 </span>
                 {checkedUpToDate && !updateInfo?.has_update && (
                   <span className="text-[11px]" style={{ color: "var(--ok-text)" }}>
@@ -5668,6 +5753,112 @@ function SettingsModal({
             </div>
           )}
         </div>
+
+        {/* Autostart & Passwordless TUN LaunchDaemon Section */}
+        {serviceStatus?.supported && (
+          <div
+            className="mb-5 space-y-4 pb-5"
+            style={{ borderBottom: "1px solid var(--border-subtle)" }}
+          >
+            {/* Login Autostart */}
+            <div className="flex items-center justify-between gap-4">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <span className="text-sm font-medium">登录时自动启动</span>
+                  {serviceStatus.launch_at_login && (
+                    <span className="cl-pill-ok px-1.5 py-0.5 text-[10px]">已开启</span>
+                  )}
+                </div>
+                <div className="mt-0.5 leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+                  开机登录 macOS 时静默启动并常驻菜单栏托盘，不弹出主窗口
+                </div>
+              </div>
+              <ClaudeSwitch
+                checked={serviceStatus.launch_at_login}
+                disabled={
+                  installingUpdate ||
+                  serviceBusy !== null ||
+                  (!serviceStatus.launch_at_login && !serviceStatus.can_install)
+                }
+                onChange={handleToggleLaunchAtLogin}
+              />
+            </div>
+
+            {/* Passwordless TUN LaunchDaemon */}
+            <div className="flex items-start justify-between gap-4">
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-sm font-medium">免密 TUN 后台服务</span>
+                  {serviceStatus.service_running && !serviceStatus.service_needs_repair ? (
+                    <span className="cl-pill-ok px-1.5 py-0.5 text-[10px]">
+                      运行中 · root
+                    </span>
+                  ) : serviceStatus.service_needs_repair ? (
+                    <span
+                      className="rounded-md px-1.5 py-0.5 text-[10px] font-medium"
+                      style={{
+                        backgroundColor: "var(--accent-soft, rgba(217,119,87,0.14))",
+                        color: "var(--accent)",
+                      }}
+                    >
+                      需要修复
+                    </span>
+                  ) : (
+                    <span
+                      className="rounded-md px-1.5 py-0.5 text-[10px]"
+                      style={{
+                        backgroundColor: "var(--bg-subtle)",
+                        color: "var(--text-muted)",
+                      }}
+                    >
+                      未安装
+                    </span>
+                  )}
+                </div>
+                <div className="mt-0.5 leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+                  通过一次管理员授权注册系统 LaunchDaemon，此后开机、重开应用及反复开关 TUN 均无需再输密码；退出应用（Cmd+Q）时自动进入待命态并还原系统代理、DNS 与 IPv6
+                </div>
+                {!serviceStatus.can_install && serviceStatus.block_reason && (
+                  <div className="mt-1.5 text-[11px]" style={{ color: "var(--accent)" }}>
+                    {serviceStatus.block_reason}
+                  </div>
+                )}
+              </div>
+
+              <div className="flex shrink-0 items-center gap-2 pt-0.5">
+                {(!serviceStatus.service_installed || serviceStatus.service_needs_repair) && (
+                  <button
+                    type="button"
+                    onClick={handleInstallTunService}
+                    disabled={
+                      installingUpdate || serviceBusy !== null || !serviceStatus.can_install
+                    }
+                    className="cl-btn-primary flex items-center gap-1.5 whitespace-nowrap px-3 py-1.5"
+                  >
+                    <Shield className="h-3.5 w-3.5" />
+                    <span>
+                      {serviceBusy === "install"
+                        ? "正在安装..."
+                        : serviceStatus.service_needs_repair
+                          ? "修复并重装"
+                          : "安装免密服务"}
+                    </span>
+                  </button>
+                )}
+                {serviceStatus.service_installed && (
+                  <button
+                    type="button"
+                    onClick={handleUninstallTunService}
+                    disabled={installingUpdate || serviceBusy !== null}
+                    className="cl-btn-secondary whitespace-nowrap px-3 py-1.5"
+                  >
+                    {serviceBusy === "uninstall" ? "正在卸载..." : "卸载服务"}
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
 
         {/* Appearance Row */}
         <div

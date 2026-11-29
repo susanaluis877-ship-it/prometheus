@@ -963,3 +963,90 @@ async fn test_e2e_proxy_chaining_direct_fallback_and_builtin_rules() {
     engine.shutdown().await;
     let _ = std::fs::remove_dir_all(tmp_dir);
 }
+
+#[tokio::test]
+async fn test_service_mode_standby_activate_cycle() {
+    let target_addr = spawn_target_http_server().await;
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "prometheus-e2e-service-standby-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let cfg_path = tmp_dir.join("config.yaml");
+
+    let free_port = {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let mut cfg = AppConfig::default();
+    cfg.inbound.mixed_port = free_port;
+    cfg.inbound.system_proxy = false;
+    cfg.inbound.tun.enabled = true; // Verify standby never wipes persisted TUN preference
+    cfg.mode = RoutingMode::Direct;
+    cfg.rules = vec!["FINAL,DIRECT".to_string()];
+
+    // 1. Start in LaunchDaemon service standby mode -> MUST NOT bind Mixed inbound yet!
+    let engine = Engine::start_with_config_options(cfg_path, cfg, false, true, true)
+        .await
+        .expect("start engine in service standby mode");
+
+    let st_boot = engine.status().await;
+    assert!(st_boot.service_mode);
+    assert!(st_boot.standby);
+    assert!(engine.mixed_listen_addr().await.is_none());
+
+    // 2. Activate from standby -> binds Mixed inbound and forwards traffic cleanly!
+    let st_active = engine.activate_from_standby(None).await.unwrap();
+    assert!(st_active.service_mode);
+    assert!(!st_active.standby);
+    let mixed_addr = engine
+        .mixed_listen_addr()
+        .await
+        .expect("mixed inbound bound after activate");
+
+    let r1 = request_via_mixed_http_proxy(
+        mixed_addr,
+        &target_addr.ip().to_string(),
+        target_addr.port(),
+        "/service-active-1",
+    )
+    .await
+    .unwrap();
+    assert!(r1.contains("PONG:/service-active-1"));
+
+    // 3. Re-calling activate while already active is idempotent and keeps the same listener!
+    let st_idem = engine.activate_from_standby(None).await.unwrap();
+    assert!(!st_idem.standby);
+    assert_eq!(engine.mixed_listen_addr().await, Some(mixed_addr));
+
+    // 4. Enter standby (simulating desktop app Cmd+Q) -> closes Mixed inbound & preserves config!
+    let st_standby = engine.enter_standby().await.unwrap();
+    assert!(st_standby.service_mode);
+    assert!(st_standby.standby);
+    assert!(engine.mixed_listen_addr().await.is_none());
+    assert!(
+        engine.get_config().inbound.tun.enabled,
+        "entering standby must preserve persisted tun.enabled preference for next launch"
+    );
+
+    // 5. Re-activate (simulating reopening desktop app) -> seamlessly rebinds & serves traffic!
+    let st_reactivated = engine.activate_from_standby(None).await.unwrap();
+    assert!(!st_reactivated.standby);
+    let mixed_addr_2 = engine
+        .mixed_listen_addr()
+        .await
+        .expect("mixed inbound rebound after second activate");
+    let r2 = request_via_mixed_http_proxy(
+        mixed_addr_2,
+        &target_addr.ip().to_string(),
+        target_addr.port(),
+        "/service-active-2",
+    )
+    .await
+    .unwrap();
+    assert!(r2.contains("PONG:/service-active-2"));
+
+    engine.shutdown().await;
+    let _ = std::fs::remove_dir_all(tmp_dir);
+}

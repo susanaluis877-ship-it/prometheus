@@ -1443,11 +1443,15 @@ export default function TrayPopover() {
                   style={{ color: "var(--text-secondary)" }}
                 />
                 <span className="truncate">TUN 虚拟网卡</span>
-                {status?.tun_interface && (
+                {status?.tun_interface ? (
                   <span className="cl-pill-ok shrink-0 px-1.5 py-0.5 font-mono text-[9.5px]">
                     {status.tun_interface}
                   </span>
-                )}
+                ) : status?.service_mode && status?.is_root ? (
+                  <span className="cl-pill-ok shrink-0 px-1.5 py-0.5 text-[9.5px]">
+                    免密
+                  </span>
+                ) : null}
               </div>
               <CompactSwitch
                 checked={!!status?.tun_enabled}

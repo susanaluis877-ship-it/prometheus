@@ -11,6 +11,7 @@ import type {
   SubDefaultMode,
   SubInternalRule,
   SubscriptionSyncSummary,
+  SystemServiceStatus,
   UpdateCheckInfo,
 } from "./types";
 
@@ -84,6 +85,34 @@ export const api = {
 
   async elevateDaemonForTun(): Promise<void> {
     await invoke("elevate_daemon_for_tun");
+  },
+
+  async getSystemServiceStatus(): Promise<SystemServiceStatus> {
+    if (!isTauriRuntime()) {
+      return {
+        supported: false,
+        launch_at_login: false,
+        service_installed: false,
+        service_running: false,
+        service_needs_repair: false,
+        app_path: "/Applications/Prometheus.app",
+        can_install: false,
+        block_reason: "仅在桌面端运行时可用",
+      };
+    }
+    return invoke<SystemServiceStatus>("get_system_service_status");
+  },
+
+  async setLaunchAtLogin(enabled: boolean): Promise<SystemServiceStatus> {
+    return invoke<SystemServiceStatus>("set_launch_at_login", { enabled });
+  },
+
+  async installTunService(): Promise<SystemServiceStatus> {
+    return invoke<SystemServiceStatus>("install_tun_service");
+  },
+
+  async uninstallTunService(): Promise<SystemServiceStatus> {
+    return invoke<SystemServiceStatus>("uninstall_tun_service");
   },
 
   async checkAppUpdate(): Promise<UpdateCheckInfo> {

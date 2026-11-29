@@ -1,3 +1,4 @@
+mod service;
 mod updater;
 
 use core_config::AppConfig;
@@ -93,12 +94,53 @@ pub(crate) fn daemon_is_alive() -> bool {
     ok
 }
 
-fn daemon_post_simple(path: &str, json_body: &str) {
+/// Reads the initial status flags (`service_mode`, `standby`) synchronously with `SO_LINGER(0)`.
+fn daemon_get_status_flags_sync() -> Option<(bool, bool)> {
+    let addr = DAEMON_ADDR.parse::<SocketAddr>().ok()?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(250)).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(450)));
+    let _ = stream.write_all(
+        b"GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:19090\r\nConnection: keep-alive\r\n\r\n",
+    );
+    let mut buf = [0u8; 2048];
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        match stream.read(&mut buf[filled..]) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                filled += n;
+                let partial = String::from_utf8_lossy(&buf[..filled]);
+                if let Some(body_idx) = partial.find("\r\n\r\n") {
+                    let body_part = &partial[body_idx + 4..];
+                    if body_part.contains("\"standby\":true")
+                        || body_part.contains("\"standby\":false")
+                        || body_part.contains("\"config_path\"")
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    set_std_stream_zero_linger(&stream);
+    if filled == 0 {
+        return None;
+    }
+    let head = String::from_utf8_lossy(&buf[..filled]);
+    if !head.contains("200 OK") {
+        return None;
+    }
+    let service_mode = head.contains("\"service_mode\":true");
+    let standby = head.contains("\"standby\":true");
+    Some((service_mode, standby))
+}
+
+fn daemon_post_simple(path: &str, json_body: &str, read_timeout_ms: u64) {
     let Ok(addr) = DAEMON_ADDR.parse::<SocketAddr>() else {
         return;
     };
     if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(500)) {
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(read_timeout_ms)));
         let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
         let req = format!(
             "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
@@ -116,7 +158,16 @@ fn daemon_post_simple(path: &str, json_body: &str) {
 
 fn shutdown_daemon_once() {
     if !DAEMON_SHUTDOWN_SENT.swap(true, Ordering::SeqCst) {
-        daemon_post_simple("/api/shutdown", "{}");
+        let is_service_mode = daemon_get_status_flags_sync()
+            .map(|(svc, _)| svc)
+            .unwrap_or(false);
+        if is_service_mode {
+            // Keep LaunchDaemon alive in lightweight root standby while immediately restoring
+            // System Proxy, TUN routes, DNS, and IPv6!
+            daemon_post_simple("/api/service/standby", "{}", 2500);
+        } else {
+            daemon_post_simple("/api/shutdown", "{}", 600);
+        }
     }
 }
 
@@ -127,7 +178,7 @@ pub(crate) async fn shutdown_daemon_and_wait() {
         .unwrap_or(7890);
     let mixed_addr = SocketAddr::from(([127, 0, 0, 1], mixed_port));
 
-    daemon_post_simple("/api/shutdown", "{}");
+    daemon_post_simple("/api/shutdown", "{}", 600);
     for _ in 0..60 {
         let api_down = !daemon_is_alive();
         let mixed_down =
@@ -137,6 +188,26 @@ pub(crate) async fn shutdown_daemon_and_wait() {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+}
+
+#[tauri::command]
+async fn get_system_service_status() -> service::SystemServiceStatus {
+    service::get_system_service_status_impl().await
+}
+
+#[tauri::command]
+async fn set_launch_at_login(enabled: bool) -> Result<service::SystemServiceStatus, String> {
+    service::set_launch_at_login_impl(enabled).await
+}
+
+#[tauri::command]
+async fn install_tun_service() -> Result<service::SystemServiceStatus, String> {
+    service::install_tun_service_impl().await
+}
+
+#[tauri::command]
+async fn uninstall_tun_service() -> Result<service::SystemServiceStatus, String> {
+    service::uninstall_tun_service_impl().await
 }
 
 #[tauri::command]
@@ -240,9 +311,22 @@ fn read_last_daemon_error() -> Option<String> {
         })
 }
 
+async fn activate_if_standby_async() {
+    if let Ok(resp) = send_daemon_http_once("GET", "/api/status", None).await {
+        if resp.status == 200 && resp.body.contains("\"standby\":true") {
+            let _ = send_daemon_http_once("POST", "/api/service/activate", Some("{}")).await;
+        }
+    }
+}
+
 #[tauri::command]
 async fn ensure_daemon_running() -> Result<String, String> {
+    ensure_daemon_running_impl().await
+}
+
+pub(crate) async fn ensure_daemon_running_impl() -> Result<String, String> {
     if daemon_is_alive() {
+        activate_if_standby_async().await;
         DAEMON_SHUTDOWN_SENT.store(false, Ordering::SeqCst);
         return Ok(format!("http://{}", DAEMON_ADDR));
     }
@@ -252,11 +336,28 @@ async fn ensure_daemon_running() -> Result<String, String> {
 
     let _guard = DAEMON_SPAWN_LOCK.lock().await;
     if daemon_is_alive() {
+        activate_if_standby_async().await;
         DAEMON_SHUTDOWN_SENT.store(false, Ordering::SeqCst);
         return Ok(format!("http://{}", DAEMON_ADDR));
     }
     if DAEMON_TRANSITION_IN_PROGRESS.load(Ordering::SeqCst) {
         return Err("正在切换守护进程状态，请稍候...".to_string());
+    }
+
+    // If macOS LaunchDaemon is installed, give launchd a brief window (e.g. right after login
+    // or self-update respawn) to bring the root daemon up before falling back to an unprivileged spawn.
+    if service::launch_daemon_plist_exists() {
+        for _ in 0..16 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            if DAEMON_TRANSITION_IN_PROGRESS.load(Ordering::SeqCst) {
+                return Err("正在切换守护进程状态，请稍候...".to_string());
+            }
+            if daemon_is_alive() {
+                activate_if_standby_async().await;
+                DAEMON_SHUTDOWN_SENT.store(false, Ordering::SeqCst);
+                return Ok(format!("http://{}", DAEMON_ADDR));
+            }
+        }
     }
 
     let bin = resolve_daemon_binary()?;
@@ -637,6 +738,10 @@ pub fn run() {
             ensure_daemon_running,
             daemon_request,
             elevate_daemon_for_tun,
+            get_system_service_status,
+            set_launch_at_login,
+            install_tun_service,
+            uninstall_tun_service,
             check_app_update,
             download_and_install_update,
             set_window_theme,
@@ -645,9 +750,17 @@ pub fn run() {
             quit_app
         ])
         .setup(|app| {
-            // Spawn unprivileged daemon automatically on app launch
+            let is_autostart = std::env::args().any(|a| a == "--autostart");
+            if !is_autostart {
+                if let Some(main_win) = app.get_webview_window("main") {
+                    let _ = main_win.show();
+                    let _ = main_win.set_focus();
+                }
+            }
+
+            // Spawn unprivileged daemon (or activate installed LaunchDaemon) automatically on app launch
             tauri::async_runtime::spawn(async {
-                let _ = ensure_daemon_running().await;
+                let _ = ensure_daemon_running_impl().await;
             });
 
             // Pre-warm borderless transparent macOS Menu Bar Popover Window (`/?view=tray`)
