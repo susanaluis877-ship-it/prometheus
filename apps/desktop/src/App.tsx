@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { emit, listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -8,8 +8,10 @@ import {
   ArrowLeft,
   Bell,
   Check,
+  ChevronDown,
   ChevronRight,
   Copy,
+  Cpu,
   Download,
   FlaskConical,
   Layers,
@@ -235,6 +237,37 @@ function formatBytes(bytes: number): string {
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function formatRate(bytesPerSec: number): string {
+  if (bytesPerSec < 1) return "0 B/s";
+  if (bytesPerSec < 1024) return `${Math.round(bytesPerSec)} B/s`;
+  if (bytesPerSec < 1024 * 1024) return `${(bytesPerSec / 1024).toFixed(1)} KB/s`;
+  return `${(bytesPerSec / (1024 * 1024)).toFixed(2)} MB/s`;
+}
+
+const UNKNOWN_PROCESS_KEY = "__unknown__";
+
+function getConnProcessKey(c: ConnectionRecord): string {
+  const name = c.process_name?.trim();
+  return name && name.length > 0 ? name : UNKNOWN_PROCESS_KEY;
+}
+
+function getProcessDisplayName(key: string): string {
+  return key === UNKNOWN_PROCESS_KEY ? "未知 / 系统进程" : key;
+}
+
+interface ProcessTrafficSummary {
+  key: string;
+  label: string;
+  samplePath: string | null;
+  totalCount: number;
+  activeCount: number;
+  uploadBytes: number;
+  downloadBytes: number;
+  totalBytes: number;
+  upBps: number;
+  downBps: number;
 }
 
 interface ParsedTopRule {
@@ -650,9 +683,67 @@ export default function App() {
   const [rebindChoices, setRebindChoices] = useState<Record<string, string>>({});
   const [connFilter, setConnFilter] = useState("");
   const [connStatusFilter, setConnStatusFilter] = useState<ConnStatusFilter>("all");
+  const [connProcessFilter, setConnProcessFilter] = useState<string>("all");
+  const [processMenuOpen, setProcessMenuOpen] = useState(false);
+  const [processMenuQuery, setProcessMenuQuery] = useState("");
+  const processMenuRef = useRef<HTMLDivElement | null>(null);
+  const connPrevBytesRef = useRef<Map<number, { up: number; down: number; ts: number }>>(new Map());
+  const [processSpeedMap, setProcessSpeedMap] = useState<
+    Record<string, { upBps: number; downBps: number }>
+  >({});
   const [selectedConn, setSelectedConn] = useState<ConnectionRecord | null>(null);
   const [closingConnId, setClosingConnId] = useState<number | null>(null);
   const [closingAllConns, setClosingAllConns] = useState(false);
+  const [closingProcessConns, setClosingProcessConns] = useState(false);
+
+  // Close process picker popover on outside click or Escape
+  useEffect(() => {
+    if (!processMenuOpen) return;
+    const onPointerDown = (ev: MouseEvent) => {
+      if (processMenuRef.current && !processMenuRef.current.contains(ev.target as Node)) {
+        setProcessMenuOpen(false);
+      }
+    };
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") setProcessMenuOpen(false);
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [processMenuOpen]);
+
+  // Compute real-time per-process upload/download rates via per-connection positive deltas
+  // (immune to 200-item history rolloff or connection eviction)
+  useEffect(() => {
+    const now = Date.now();
+    const prevMap = connPrevBytesRef.current;
+    const nextMap = new Map<number, { up: number; down: number; ts: number }>();
+    const rates: Record<string, { upBps: number; downBps: number }> = {};
+
+    for (const c of connections) {
+      const prev = prevMap.get(c.id);
+      if (prev) {
+        const dtSec = (now - prev.ts) / 1000;
+        if (dtSec >= 0.2 && dtSec <= 6.0) {
+          const upDelta = Math.max(0, c.upload_bytes - prev.up);
+          const downDelta = Math.max(0, c.download_bytes - prev.down);
+          if (upDelta > 0 || downDelta > 0) {
+            const pKey = getConnProcessKey(c);
+            const cur = rates[pKey] ?? { upBps: 0, downBps: 0 };
+            cur.upBps += upDelta / dtSec;
+            cur.downBps += downDelta / dtSec;
+            rates[pKey] = cur;
+          }
+        }
+      }
+      nextMap.set(c.id, { up: c.upload_bytes, down: c.download_bytes, ts: now });
+    }
+    connPrevBytesRef.current = nextMap;
+    setProcessSpeedMap(rates);
+  }, [connections]);
 
   useEffect(() => {
     localStorage.setItem(THEME_STORAGE_KEY, themeMode);
@@ -916,21 +1007,105 @@ export default function App() {
     [effectiveBuiltinRules]
   );
 
+  const processSummaries = useMemo<ProcessTrafficSummary[]>(() => {
+    const map = new Map<string, ProcessTrafficSummary>();
+    for (const c of connections) {
+      const key = getConnProcessKey(c);
+      let entry = map.get(key);
+      if (!entry) {
+        const spd = processSpeedMap[key];
+        entry = {
+          key,
+          label: getProcessDisplayName(key),
+          samplePath: c.process_path ?? null,
+          totalCount: 0,
+          activeCount: 0,
+          uploadBytes: 0,
+          downloadBytes: 0,
+          totalBytes: 0,
+          upBps: spd?.upBps ?? 0,
+          downBps: spd?.downBps ?? 0,
+        };
+        map.set(key, entry);
+      }
+      entry.totalCount += 1;
+      if (isConnectionLive(c.status)) entry.activeCount += 1;
+      entry.uploadBytes += c.upload_bytes;
+      entry.downloadBytes += c.download_bytes;
+      entry.totalBytes += c.upload_bytes + c.download_bytes;
+      if (!entry.samplePath && c.process_path) {
+        entry.samplePath = c.process_path;
+      }
+    }
+    return Array.from(map.values()).sort((a, b) => {
+      // Keep unknown process group at the bottom so named apps stay effortless to scan
+      if (a.key === UNKNOWN_PROCESS_KEY && b.key !== UNKNOWN_PROCESS_KEY) return 1;
+      if (b.key === UNKNOWN_PROCESS_KEY && a.key !== UNKNOWN_PROCESS_KEY) return -1;
+      const aLive = a.activeCount > 0 ? 1 : 0;
+      const bLive = b.activeCount > 0 ? 1 : 0;
+      if (aLive !== bLive) return bLive - aLive;
+      const aRate = a.upBps + a.downBps;
+      const bRate = b.upBps + b.downBps;
+      if (aRate !== bRate) return bRate - aRate;
+      if (a.totalBytes !== b.totalBytes) return b.totalBytes - a.totalBytes;
+      if (a.totalCount !== b.totalCount) return b.totalCount - a.totalCount;
+      return a.label.localeCompare(b.label);
+    });
+  }, [connections, processSpeedMap]);
+
+  const selectedProcessSummary = useMemo<ProcessTrafficSummary | null>(() => {
+    if (connProcessFilter === "all") return null;
+    const found = processSummaries.find((p) => p.key === connProcessFilter);
+    if (found) return found;
+    return {
+      key: connProcessFilter,
+      label: getProcessDisplayName(connProcessFilter),
+      samplePath: null,
+      totalCount: 0,
+      activeCount: 0,
+      uploadBytes: 0,
+      downloadBytes: 0,
+      totalBytes: 0,
+      upBps: 0,
+      downBps: 0,
+    };
+  }, [connProcessFilter, processSummaries]);
+
+  const totalLiveConnCount = useMemo(
+    () => connections.reduce((acc, c) => acc + (isConnectionLive(c.status) ? 1 : 0), 0),
+    [connections]
+  );
+
+  const totalTrafficSummary = useMemo(() => {
+    let uploadBytes = 0;
+    let downloadBytes = 0;
+    for (const c of connections) {
+      uploadBytes += c.upload_bytes;
+      downloadBytes += c.download_bytes;
+    }
+    return { uploadBytes, downloadBytes, totalBytes: uploadBytes + downloadBytes };
+  }, [connections]);
+
+  const processScopedConnections = useMemo(() => {
+    if (connProcessFilter === "all") return connections;
+    return connections.filter((c) => getConnProcessKey(c) === connProcessFilter);
+  }, [connections, connProcessFilter]);
+
   const connCounts = useMemo(() => {
     let active = 0;
     let closed = 0;
     let failed = 0;
-    for (const c of connections) {
+    for (const c of processScopedConnections) {
       if (isConnectionLive(c.status)) active += 1;
       else if (c.status === "error" || c.status === "rejected") failed += 1;
       else closed += 1;
     }
-    return { all: connections.length, active, closed, failed };
-  }, [connections]);
+    return { all: processScopedConnections.length, active, closed, failed };
+  }, [processScopedConnections]);
 
   const filteredConnections = useMemo(() => {
     const q = connFilter.trim().toLowerCase();
-    return connections.filter((c) => {
+    return processScopedConnections.filter((c) => {
       if (connStatusFilter === "active" && !isConnectionLive(c.status)) return false;
       if (connStatusFilter === "closed" && c.status !== "closed") return false;
       if (
@@ -952,7 +1127,7 @@ export default function App() {
         getConnectionStatusMeta(c.status).label.includes(q)
       );
     });
-  }, [connections, connFilter, connStatusFilter]);
+  }, [processScopedConnections, connFilter, connStatusFilter]);
 
   const handleCloseConnection = useCallback(
     async (conn: ConnectionRecord) => {
@@ -973,6 +1148,37 @@ export default function App() {
       }
     },
     [closingConnId, notify]
+  );
+
+  const handleCloseProcessConnections = useCallback(
+    async (procKey: string, procLabel: string) => {
+      if (closingProcessConns) return;
+      const targets = connections.filter(
+        (c) => getConnProcessKey(c) === procKey && isConnectionLive(c.status)
+      );
+      if (targets.length === 0) {
+        notify("ok", `${procLabel} 当前没有活跃连接`);
+        return;
+      }
+      setClosingProcessConns(true);
+      try {
+        const settled = await Promise.allSettled(targets.map((c) => api.closeConnection(c.id)));
+        const closedCount = settled.filter(
+          (r) => r.status === "fulfilled" && r.value.closed
+        ).length;
+        notify(
+          "ok",
+          closedCount > 0
+            ? `已断开 ${procLabel} 的 ${closedCount} 条活动连接`
+            : `${procLabel} 的活动连接已结束`
+        );
+      } catch (e: unknown) {
+        notify("err", e instanceof Error ? e.message : String(e));
+      } finally {
+        setClosingProcessConns(false);
+      }
+    },
+    [closingProcessConns, connections, notify]
   );
 
   const handleCloseAllConnections = useCallback(async () => {
@@ -3635,7 +3841,7 @@ export default function App() {
                     </p>
                   </div>
 
-                  {connCounts.active > 0 && (
+                  {totalLiveConnCount > 0 && (
                     <button
                       type="button"
                       disabled={closingAllConns}
@@ -3648,14 +3854,14 @@ export default function App() {
                       <span
                         className="font-mono text-[11px] tabular-nums opacity-70"
                       >
-                        {connCounts.active}
+                        {totalLiveConnCount}
                       </span>
                     </button>
                   )}
                 </header>
 
-                {/* Unified Editorial Filter Bar: Claude Segmented Status Filter + Search */}
-                <div className="flex flex-wrap items-center justify-between gap-3">
+                {/* Unified Editorial Filter Bar: Claude Segmented Status Filter + Process Picker + Search */}
+                <div className="flex flex-wrap items-center justify-between gap-2.5">
                   <div className="cl-segmented inline-flex text-xs">
                     {(
                       [
@@ -3701,21 +3907,398 @@ export default function App() {
                     })}
                   </div>
 
-                  <div className="relative">
-                    <Search
-                      className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5"
-                      style={{ color: "var(--text-muted)" }}
-                    />
-                    <input
-                      value={connFilter}
-                      onChange={(e) => setConnFilter(e.target.value)}
-                      placeholder="过滤域名 / IP / 进程 / 节点 / 状态..."
-                      className="cl-input w-64 py-1.5 pl-8 pr-3 text-xs"
-                    />
+                  <div className="flex flex-wrap items-center gap-2">
+                    {/* Claude Editorial Process Picker Popover */}
+                    <div className="relative" ref={processMenuRef}>
+                      <div
+                        className="inline-flex items-center rounded-[10px] text-xs transition"
+                        style={
+                          selectedProcessSummary
+                            ? {
+                                backgroundColor: "var(--accent-soft)",
+                                border: "1px solid color-mix(in srgb, var(--accent-text) 24%, transparent)",
+                                color: "var(--accent-text)",
+                              }
+                            : {
+                                backgroundColor: "var(--bg-card)",
+                                border: "1px solid var(--border-strong)",
+                                color: "var(--text-primary)",
+                              }
+                        }
+                      >
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setProcessMenuOpen((prev) => !prev);
+                            setProcessMenuQuery("");
+                          }}
+                          className="inline-flex items-center gap-1.5 py-1.5 pl-2.5 pr-2 font-medium"
+                          title="按发起进程筛选连接与实时流量"
+                        >
+                          {selectedProcessSummary ? (
+                            <span
+                              className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                                selectedProcessSummary.activeCount > 0 ? "animate-pulse" : ""
+                              }`}
+                              style={{
+                                backgroundColor:
+                                  selectedProcessSummary.activeCount > 0
+                                    ? "var(--ok-text)"
+                                    : "var(--accent-text)",
+                                opacity: selectedProcessSummary.activeCount > 0 ? 1 : 0.6,
+                              }}
+                            />
+                          ) : (
+                            <Cpu
+                              className="h-3.5 w-3.5 shrink-0"
+                              style={{ color: "var(--text-muted)" }}
+                            />
+                          )}
+                          <span className="max-w-[132px] truncate">
+                            {selectedProcessSummary ? selectedProcessSummary.label : "全部进程"}
+                          </span>
+                          {!selectedProcessSummary && processSummaries.length > 0 && (
+                            <span
+                              className="font-mono text-[10.5px] tabular-nums"
+                              style={{ color: "var(--text-muted)" }}
+                            >
+                              {processSummaries.length}
+                            </span>
+                          )}
+                          <ChevronDown
+                            className={`h-3.5 w-3.5 shrink-0 opacity-60 transition-transform ${
+                              processMenuOpen ? "rotate-180" : ""
+                            }`}
+                          />
+                        </button>
+
+                        {selectedProcessSummary && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setConnProcessFilter("all");
+                              setProcessMenuOpen(false);
+                            }}
+                            className="mr-1 inline-flex h-5 w-5 items-center justify-center rounded-md opacity-70 transition hover:opacity-100"
+                            title="清除进程筛选"
+                          >
+                            <X className="h-3 w-3" />
+                          </button>
+                        )}
+                      </div>
+
+                      {processMenuOpen && (() => {
+                        const pq = processMenuQuery.trim().toLowerCase();
+                        const visibleProcesses = pq
+                          ? processSummaries.filter(
+                              (p) =>
+                                p.label.toLowerCase().includes(pq) ||
+                                (p.samplePath ?? "").toLowerCase().includes(pq)
+                            )
+                          : processSummaries;
+                        return (
+                          <div
+                            className="cl-card absolute right-0 z-30 mt-1.5 w-80 overflow-hidden"
+                            style={{
+                              boxShadow: "0 12px 32px rgba(0, 0, 0, 0.14)",
+                            }}
+                          >
+                            {processSummaries.length > 5 && (
+                              <div
+                                className="p-2"
+                                style={{ borderBottom: "1px solid var(--border-subtle)" }}
+                              >
+                                <div className="relative">
+                                  <Search
+                                    className="pointer-events-none absolute left-2.5 top-2 h-3 w-3"
+                                    style={{ color: "var(--text-muted)" }}
+                                  />
+                                  <input
+                                    autoFocus
+                                    value={processMenuQuery}
+                                    onChange={(e) => setProcessMenuQuery(e.target.value)}
+                                    placeholder="搜索进程名或路径..."
+                                    className="cl-input w-full py-1 pl-7 pr-2.5 text-[11.5px]"
+                                  />
+                                </div>
+                              </div>
+                            )}
+
+                            <div className="max-h-72 overflow-y-auto divide-y">
+                              {!pq && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setConnProcessFilter("all");
+                                    setProcessMenuOpen(false);
+                                  }}
+                                  className="flex w-full items-center justify-between gap-3 px-3 py-2 text-left text-xs transition-colors hover:bg-[var(--bg-subtle)]"
+                                  style={{
+                                    borderColor: "var(--border-subtle)",
+                                    backgroundColor:
+                                      connProcessFilter === "all" ? "var(--bg-subtle)" : undefined,
+                                  }}
+                                >
+                                  <div className="flex min-w-0 items-center gap-2">
+                                    <Check
+                                      className="h-3.5 w-3.5 shrink-0"
+                                      style={{
+                                        color: "var(--accent-text)",
+                                        opacity: connProcessFilter === "all" ? 1 : 0,
+                                      }}
+                                    />
+                                    <div className="min-w-0">
+                                      <div className="font-medium">全部进程</div>
+                                      <div
+                                        className="font-mono text-[10.5px] tabular-nums"
+                                        style={{ color: "var(--text-muted)" }}
+                                      >
+                                        {processSummaries.length} 个进程 · {connections.length} 条连接
+                                      </div>
+                                    </div>
+                                  </div>
+                                  <div
+                                    className="shrink-0 text-right font-mono text-[10.5px] tabular-nums"
+                                    style={{ color: "var(--text-secondary)" }}
+                                  >
+                                    {formatBytes(totalTrafficSummary.totalBytes)}
+                                  </div>
+                                </button>
+                              )}
+
+                              {visibleProcesses.map((p) => {
+                                const isSel = connProcessFilter === p.key;
+                                const hasLiveRate = p.upBps + p.downBps >= 1;
+                                return (
+                                  <button
+                                    key={p.key}
+                                    type="button"
+                                    onClick={() => {
+                                      setConnProcessFilter(p.key);
+                                      setProcessMenuOpen(false);
+                                    }}
+                                    className="flex w-full items-center justify-between gap-3 px-3 py-2 text-left text-xs transition-colors hover:bg-[var(--bg-subtle)]"
+                                    style={{
+                                      borderColor: "var(--border-subtle)",
+                                      backgroundColor: isSel ? "var(--bg-subtle)" : undefined,
+                                    }}
+                                    title={p.samplePath ?? p.label}
+                                  >
+                                    <div className="flex min-w-0 items-center gap-2">
+                                      <span
+                                        className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                                          p.activeCount > 0 ? "animate-pulse" : ""
+                                        }`}
+                                        style={{
+                                          backgroundColor:
+                                            p.activeCount > 0
+                                              ? "var(--ok-text)"
+                                              : "var(--text-muted)",
+                                          opacity: p.activeCount > 0 ? 1 : 0.35,
+                                        }}
+                                      />
+                                      <div className="min-w-0">
+                                        <div
+                                          className="truncate font-medium"
+                                          style={{
+                                            color: isSel
+                                              ? "var(--accent-text)"
+                                              : "var(--text-primary)",
+                                          }}
+                                        >
+                                          {p.label}
+                                        </div>
+                                        <div
+                                          className="mt-0.5 font-mono text-[10.5px] tabular-nums"
+                                          style={{ color: "var(--text-muted)" }}
+                                        >
+                                          {p.activeCount > 0
+                                            ? `${p.activeCount} 活跃 · 共 ${p.totalCount} 条`
+                                            : `${p.totalCount} 条连接`}
+                                        </div>
+                                      </div>
+                                    </div>
+
+                                    <div className="shrink-0 text-right font-mono tabular-nums">
+                                      <div
+                                        className="text-[10.5px]"
+                                        style={{ color: "var(--text-secondary)" }}
+                                      >
+                                        ↑ {formatBytes(p.uploadBytes)} · ↓ {formatBytes(p.downloadBytes)}
+                                      </div>
+                                      {hasLiveRate && (
+                                        <div
+                                          className="mt-0.5 text-[10px]"
+                                          style={{ color: "var(--ok-text)" }}
+                                        >
+                                          {formatRate(p.upBps)} / {formatRate(p.downBps)}
+                                        </div>
+                                      )}
+                                    </div>
+                                  </button>
+                                );
+                              })}
+
+                              {visibleProcesses.length === 0 && (
+                                <div
+                                  className="px-3 py-6 text-center text-[11.5px]"
+                                  style={{ color: "var(--text-muted)" }}
+                                >
+                                  未找到匹配的进程
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })()}
+                    </div>
+
+                    <div className="relative">
+                      <Search
+                        className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5"
+                        style={{ color: "var(--text-muted)" }}
+                      />
+                      <input
+                        value={connFilter}
+                        onChange={(e) => setConnFilter(e.target.value)}
+                        placeholder="过滤域名 / IP / 节点 / 状态..."
+                        className="cl-input w-52 py-1.5 pl-8 pr-7 text-xs"
+                      />
+                      {connFilter && (
+                        <button
+                          type="button"
+                          onClick={() => setConnFilter("")}
+                          className="absolute right-2 top-1.5 inline-flex h-4 w-4 items-center justify-center rounded opacity-55 transition hover:opacity-100"
+                          style={{ color: "var(--text-secondary)" }}
+                          title="清除搜索词"
+                        >
+                          <X className="h-3 w-3" />
+                        </button>
+                      )}
+                    </div>
                   </div>
                 </div>
 
                 <div className="cl-card flex min-h-0 flex-1 flex-col overflow-hidden">
+                  {/* Quiet Focused Process Real-Time Traffic Strip (only shown when a process is selected) */}
+                  {selectedProcessSummary && (
+                    <div
+                      className="flex shrink-0 flex-wrap items-center justify-between gap-3 px-4 py-2.5 text-xs"
+                      style={{
+                        backgroundColor: "var(--bg-card)",
+                        borderBottom: "1px solid var(--border-subtle)",
+                      }}
+                    >
+                      <div className="flex min-w-0 items-center gap-2.5">
+                        <span
+                          className={`h-2 w-2 shrink-0 rounded-full ${
+                            selectedProcessSummary.activeCount > 0 ? "animate-pulse" : ""
+                          }`}
+                          style={{
+                            backgroundColor:
+                              selectedProcessSummary.activeCount > 0
+                                ? "var(--ok-text)"
+                                : "var(--text-muted)",
+                            opacity: selectedProcessSummary.activeCount > 0 ? 1 : 0.45,
+                          }}
+                        />
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2">
+                            <span className="truncate text-[13px] font-medium">
+                              {selectedProcessSummary.label}
+                            </span>
+                            <span
+                              className="cl-pill px-1.5 py-0.5 font-mono text-[10.5px] tabular-nums"
+                              style={{
+                                color:
+                                  selectedProcessSummary.activeCount > 0
+                                    ? "var(--ok-text)"
+                                    : "var(--text-secondary)",
+                              }}
+                            >
+                              {selectedProcessSummary.activeCount} 活跃 / {selectedProcessSummary.totalCount} 条
+                            </span>
+                          </div>
+                          {selectedProcessSummary.samplePath && (
+                            <div
+                              className="mt-0.5 truncate font-mono text-[10.5px]"
+                              style={{ color: "var(--text-muted)" }}
+                              title={selectedProcessSummary.samplePath}
+                            >
+                              {formatCompactProcessPath(selectedProcessSummary.samplePath)}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-4">
+                        <div className="text-right font-mono tabular-nums">
+                          <div className="text-[10px]" style={{ color: "var(--text-muted)" }}>
+                            实时速率
+                          </div>
+                          <div
+                            className="mt-0.5 text-[11.5px] font-medium"
+                            style={{
+                              color:
+                                selectedProcessSummary.upBps + selectedProcessSummary.downBps >= 1
+                                  ? "var(--ok-text)"
+                                  : "var(--text-secondary)",
+                            }}
+                          >
+                            ↑ {formatRate(selectedProcessSummary.upBps)} · ↓{" "}
+                            {formatRate(selectedProcessSummary.downBps)}
+                          </div>
+                        </div>
+
+                        <div className="text-right font-mono tabular-nums">
+                          <div className="text-[10px]" style={{ color: "var(--text-muted)" }}>
+                            进程流量 (当前列表)
+                          </div>
+                          <div
+                            className="mt-0.5 text-[11.5px] font-medium"
+                            style={{ color: "var(--text-primary)" }}
+                          >
+                            ↑ {formatBytes(selectedProcessSummary.uploadBytes)} · ↓{" "}
+                            {formatBytes(selectedProcessSummary.downloadBytes)}
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-1.5">
+                          {selectedProcessSummary.activeCount > 0 && (
+                            <button
+                              type="button"
+                              disabled={closingProcessConns}
+                              onClick={() =>
+                                handleCloseProcessConnections(
+                                  selectedProcessSummary.key,
+                                  selectedProcessSummary.label
+                                )
+                              }
+                              className="cl-btn-secondary inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium transition hover:border-[var(--danger-text)] hover:text-[var(--danger-text)] disabled:opacity-50"
+                              title="断开该进程当前所有活跃连接"
+                            >
+                              <Unplug className="h-3 w-3 shrink-0" />
+                              <span>
+                                {closingProcessConns
+                                  ? "断开中..."
+                                  : `断开 (${selectedProcessSummary.activeCount})`}
+                              </span>
+                            </button>
+                          )}
+
+                          <button
+                            type="button"
+                            onClick={() => setConnProcessFilter("all")}
+                            className="cl-btn-ghost inline-flex h-6 w-6 items-center justify-center"
+                            title="退出进程筛选"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
                   {/* Sticky Proportional Grid Header */}
                   <div
                     className="grid shrink-0 grid-cols-[104px_minmax(0,1.4fr)_minmax(0,1fr)_minmax(0,1.15fr)_148px] items-center gap-3 px-4 py-2.5 text-[11px] font-medium"
@@ -3829,11 +4412,32 @@ export default function App() {
                             ) : null}
                           </div>
 
-                          {/* Col 3: Initiator Process Name + Compact Path */}
+                          {/* Col 3: Initiator Process Name (click to filter process traffic) + Compact Path */}
                           <div className="min-w-0" title={c.process_path ?? c.source}>
                             {c.process_name ? (
                               <>
-                                <div className="truncate font-medium">{c.process_name}</div>
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    const pKey = getConnProcessKey(c);
+                                    setConnProcessFilter((prev) => (prev === pKey ? "all" : pKey));
+                                  }}
+                                  className="block max-w-full truncate text-left font-medium transition-colors hover:text-[var(--accent-text)] hover:underline"
+                                  style={{
+                                    color:
+                                      connProcessFilter === getConnProcessKey(c)
+                                        ? "var(--accent-text)"
+                                        : undefined,
+                                  }}
+                                  title={
+                                    connProcessFilter === getConnProcessKey(c)
+                                      ? `点击取消筛选 ${c.process_name}`
+                                      : `点击仅查看 ${c.process_name} 的实时流量`
+                                  }
+                                >
+                                  {c.process_name}
+                                </button>
                                 {c.process_path && (
                                   <div
                                     className="mt-0.5 truncate font-mono text-[10.5px]"
@@ -3954,17 +4558,26 @@ export default function App() {
                         <span>
                           {connFilter.trim()
                             ? "没有符合过滤条件的连接记录"
+                            : selectedProcessSummary
+                            ? connStatusFilter === "active"
+                              ? `${selectedProcessSummary.label} 当前没有活跃连接`
+                              : connStatusFilter === "failed"
+                              ? `${selectedProcessSummary.label} 近期没有异常或被拦截的连接`
+                              : `${selectedProcessSummary.label} 暂无连接记录`
                             : connStatusFilter === "active"
                             ? "当前没有正在活动的连接"
                             : connStatusFilter === "failed"
                             ? "近期没有失败或被拦截的请求"
                             : "暂无网络请求记录"}
                         </span>
-                        {(connStatusFilter !== "all" || connFilter.trim()) && (
+                        {(connStatusFilter !== "all" ||
+                          connProcessFilter !== "all" ||
+                          connFilter.trim()) && (
                           <button
                             type="button"
                             onClick={() => {
                               setConnStatusFilter("all");
+                              setConnProcessFilter("all");
                               setConnFilter("");
                             }}
                             className="cl-btn-ghost px-2.5 py-1 text-[11px]"
@@ -3997,6 +4610,10 @@ export default function App() {
             latencyMode={latencyMode}
             disconnecting={closingConnId === liveSelected.id}
             onDisconnect={() => handleCloseConnection(liveSelected)}
+            onFilterProcess={(procKey) => {
+              setConnProcessFilter(procKey);
+              setSelectedConn(null);
+            }}
             onClose={() => setSelectedConn(null)}
             onCopy={(text, label) => {
               navigator.clipboard?.writeText(text).catch(() => {});
@@ -5279,6 +5896,7 @@ function ConnectionRuleDrawer({
   latencyMode,
   disconnecting,
   onDisconnect,
+  onFilterProcess,
   onClose,
   onCopy,
   onSaveRule,
@@ -5291,6 +5909,7 @@ function ConnectionRuleDrawer({
   latencyMode: LatencyDisplayMode;
   disconnecting?: boolean;
   onDisconnect?: () => void;
+  onFilterProcess?: (procKey: string) => void;
   onClose: () => void;
   onCopy: (text: string, label: string) => void;
   onSaveRule: (
@@ -5614,17 +6233,30 @@ function ConnectionRuleDrawer({
                     </span>
                   )}
                 </div>
-                {conn.process_path && (
-                  <button
-                    type="button"
-                    onClick={() => onCopy(conn.process_path!, "进程路径")}
-                    className="flex items-center gap-1 rounded px-1.5 py-0.5 opacity-65 hover:opacity-100"
-                    style={{ color: "var(--text-secondary)" }}
-                  >
-                    <Copy className="h-3 w-3" />
-                    <span>复制路径</span>
-                  </button>
-                )}
+                <div className="flex items-center gap-2">
+                  {conn.process_name && onFilterProcess && (
+                    <button
+                      type="button"
+                      onClick={() => onFilterProcess(getConnProcessKey(conn))}
+                      className="flex items-center gap-1 rounded px-1.5 py-0.5 font-medium opacity-85 transition hover:opacity-100"
+                      style={{ color: "var(--accent-text)" }}
+                    >
+                      <Cpu className="h-3 w-3" />
+                      <span>仅看此进程</span>
+                    </button>
+                  )}
+                  {conn.process_path && (
+                    <button
+                      type="button"
+                      onClick={() => onCopy(conn.process_path!, "进程路径")}
+                      className="flex items-center gap-1 rounded px-1.5 py-0.5 opacity-65 hover:opacity-100"
+                      style={{ color: "var(--text-secondary)" }}
+                    >
+                      <Copy className="h-3 w-3" />
+                      <span>复制路径</span>
+                    </button>
+                  )}
+                </div>
               </div>
 
               <div className="mt-1 font-medium">
