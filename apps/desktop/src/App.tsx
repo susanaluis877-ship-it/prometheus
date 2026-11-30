@@ -25,6 +25,7 @@ import {
   SlidersHorizontal,
   Sun,
   Trash2,
+  Unplug,
   X,
 } from "lucide-react";
 import { api, ApiClientError, DAEMON_WS } from "./api";
@@ -57,6 +58,7 @@ import type {
 } from "./types";
 
 type NavTab = "overview" | "outbounds" | "rules" | "activity";
+type ConnStatusFilter = "all" | "active" | "closed" | "failed";
 type ThemeMode = "light" | "dark" | "system";
 type SelectedPeer = { kind: "sub"; id: string } | { kind: "node"; name: string };
 
@@ -346,6 +348,77 @@ function formatTime24h(tsMs: number): string {
   return new Date(tsMs).toLocaleTimeString("en-GB", { hour12: false });
 }
 
+function isConnectionLive(status: string): boolean {
+  return status === "active" || status === "connecting";
+}
+
+function formatConnDuration(startMs: number, endMs?: number | null, nowMs?: number): string {
+  const end = endMs ?? nowMs ?? Date.now();
+  const deltaMs = Math.max(0, end - startMs);
+  if (deltaMs < 1000) {
+    return endMs != null ? `${deltaMs}ms` : "<1s";
+  }
+  const totalSec = Math.floor(deltaMs / 1000);
+  if (totalSec < 60) return `${totalSec}s`;
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  if (mins < 60) return `${mins}m ${secs.toString().padStart(2, "0")}s`;
+  const hrs = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return `${hrs}h ${remMins.toString().padStart(2, "0")}m`;
+}
+
+function getConnectionStatusMeta(status: string): {
+  label: string;
+  dotColor: string;
+  textColor: string;
+  pillClass: string;
+  pulse: boolean;
+} {
+  switch (status) {
+    case "active":
+      return {
+        label: "活跃中",
+        dotColor: "var(--ok-text)",
+        textColor: "var(--ok-text)",
+        pillClass: "cl-pill-ok",
+        pulse: true,
+      };
+    case "connecting":
+      return {
+        label: "握手中",
+        dotColor: "var(--accent)",
+        textColor: "var(--accent-text)",
+        pillClass: "cl-pill-accent",
+        pulse: true,
+      };
+    case "rejected":
+      return {
+        label: "已拦截",
+        dotColor: "var(--danger-text)",
+        textColor: "var(--danger-text)",
+        pillClass: "cl-pill-danger",
+        pulse: false,
+      };
+    case "error":
+      return {
+        label: "失败",
+        dotColor: "var(--danger-text)",
+        textColor: "var(--danger-text)",
+        pillClass: "cl-pill-danger",
+        pulse: false,
+      };
+    default:
+      return {
+        label: "已关闭",
+        dotColor: "var(--text-muted)",
+        textColor: "var(--text-secondary)",
+        pillClass: "cl-pill",
+        pulse: false,
+      };
+  }
+}
+
 function formatCompactProcessPath(procPath?: string | null): string {
   if (!procPath) return "";
   const idx = procPath.indexOf(".app/Contents/");
@@ -576,7 +649,10 @@ export default function App() {
   // Event remediation selections & Activity filter / Request Inspector Drawer
   const [rebindChoices, setRebindChoices] = useState<Record<string, string>>({});
   const [connFilter, setConnFilter] = useState("");
+  const [connStatusFilter, setConnStatusFilter] = useState<ConnStatusFilter>("all");
   const [selectedConn, setSelectedConn] = useState<ConnectionRecord | null>(null);
+  const [closingConnId, setClosingConnId] = useState<number | null>(null);
+  const [closingAllConns, setClosingAllConns] = useState(false);
 
   useEffect(() => {
     localStorage.setItem(THEME_STORAGE_KEY, themeMode);
@@ -840,19 +916,82 @@ export default function App() {
     [effectiveBuiltinRules]
   );
 
+  const connCounts = useMemo(() => {
+    let active = 0;
+    let closed = 0;
+    let failed = 0;
+    for (const c of connections) {
+      if (isConnectionLive(c.status)) active += 1;
+      else if (c.status === "error" || c.status === "rejected") failed += 1;
+      else closed += 1;
+    }
+    return { all: connections.length, active, closed, failed };
+  }, [connections]);
+
   const filteredConnections = useMemo(() => {
     const q = connFilter.trim().toLowerCase();
-    if (!q) return connections;
-    return connections.filter(
-      (c) =>
+    return connections.filter((c) => {
+      if (connStatusFilter === "active" && !isConnectionLive(c.status)) return false;
+      if (connStatusFilter === "closed" && c.status !== "closed") return false;
+      if (
+        connStatusFilter === "failed" &&
+        c.status !== "error" &&
+        c.status !== "rejected"
+      ) {
+        return false;
+      }
+      if (!q) return true;
+      return (
         c.destination.toLowerCase().includes(q) ||
         (c.resolved_ip ?? "").toLowerCase().includes(q) ||
         c.outbound.toLowerCase().includes(q) ||
         c.matched_rule.toLowerCase().includes(q) ||
         (c.process_name ?? "").toLowerCase().includes(q) ||
-        (c.process_path ?? "").toLowerCase().includes(q)
-    );
-  }, [connections, connFilter]);
+        (c.process_path ?? "").toLowerCase().includes(q) ||
+        (c.error_message ?? "").toLowerCase().includes(q) ||
+        getConnectionStatusMeta(c.status).label.includes(q)
+      );
+    });
+  }, [connections, connFilter, connStatusFilter]);
+
+  const handleCloseConnection = useCallback(
+    async (conn: ConnectionRecord) => {
+      if (closingConnId === conn.id) return;
+      setClosingConnId(conn.id);
+      try {
+        const res = await api.closeConnection(conn.id);
+        const host = splitDestinationHostPort(conn.destination).host;
+        if (res.closed) {
+          notify("ok", `已断开连接 ${host}`);
+        } else {
+          notify("ok", `连接 ${host} 已结束`);
+        }
+      } catch (e: unknown) {
+        notify("err", e instanceof Error ? e.message : String(e));
+      } finally {
+        setClosingConnId(null);
+      }
+    },
+    [closingConnId, notify]
+  );
+
+  const handleCloseAllConnections = useCallback(async () => {
+    if (closingAllConns) return;
+    setClosingAllConns(true);
+    try {
+      const res = await api.closeAllConnections();
+      notify(
+        "ok",
+        res.closed_count > 0
+          ? `已断开 ${res.closed_count} 条活动连接`
+          : "当前没有正在活动的连接"
+      );
+    } catch (e: unknown) {
+      notify("err", e instanceof Error ? e.message : String(e));
+    } finally {
+      setClosingAllConns(false);
+    }
+  }, [closingAllConns, notify]);
 
   const effectiveAllowLan = useMemo(() => {
     if (status?.allow_lan !== undefined) return status.allow_lan;
@@ -3482,234 +3621,395 @@ export default function App() {
           )}
 
           {/* ==============================================================
-              VIEW 4: ACTIVITY (Clean Proportional Grid + Hover Action + Drawer)
+              VIEW 4: ACTIVITY (Claude Editorial Connection Stream + Status Filter)
              ============================================================== */}
-          {tab === "activity" && (
-            <div className="mx-auto flex h-full w-full max-w-4xl flex-col space-y-4 pt-2">
-              <header className="flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <h2 className="cl-heading text-2xl font-medium">连接动态</h2>
-                  <p className="mt-0.5 text-xs" style={{ color: "var(--text-secondary)" }}>
-                    实时捕获本地发起进程与目标域名 / IP，点击任意请求即可查看完整路径并一键添加分流规则
-                  </p>
-                </div>
+          {tab === "activity" && (() => {
+            const nowMs = Date.now();
+            return (
+              <div className="mx-auto flex h-full w-full max-w-4xl flex-col space-y-3.5 pt-2">
+                <header className="flex flex-wrap items-end justify-between gap-3">
+                  <div>
+                    <h2 className="cl-heading text-2xl font-medium">连接动态</h2>
+                    <p className="mt-0.5 text-xs" style={{ color: "var(--text-secondary)" }}>
+                      实时观测活动连接与历史路由轨迹，点击任意条目查看详情、断开连接或一键建规
+                    </p>
+                  </div>
 
-                <div className="relative">
-                  <Search
-                    className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5"
-                    style={{ color: "var(--text-muted)" }}
-                  />
-                  <input
-                    value={connFilter}
-                    onChange={(e) => setConnFilter(e.target.value)}
-                    placeholder="过滤域名 / IP / 进程名或路径 / 节点..."
-                    className="cl-input w-64 py-1.5 pl-8 pr-3 text-xs"
-                  />
-                </div>
-              </header>
-
-              <div className="cl-card flex min-h-0 flex-1 flex-col overflow-hidden">
-                {/* Sticky Proportional Grid Header */}
-                <div
-                  className="grid shrink-0 grid-cols-[68px_minmax(0,1.45fr)_minmax(0,1.1fr)_minmax(0,1.15fr)_120px] items-center gap-3 px-4 py-2.5 text-[11px] font-medium"
-                  style={{
-                    backgroundColor: "var(--bg-subtle)",
-                    color: "var(--text-secondary)",
-                    borderBottom: "1px solid var(--border-subtle)",
-                  }}
-                >
-                  <span>时间</span>
-                  <span>目标域名 / IP</span>
-                  <span>发起进程</span>
-                  <span>出站与命中规则</span>
-                  <span className="text-right">流量</span>
-                </div>
-
-                {/* Scrollable Stream Rows */}
-                <div className="flex-1 divide-y overflow-y-auto">
-                  {filteredConnections.map((c) => {
-                    const activeRow = selectedConn?.id === c.id;
-                    const dest = splitDestinationHostPort(c.destination);
-                    return (
-                      <div
-                        key={c.id}
-                        onClick={() => setSelectedConn(c)}
-                        className="group grid cursor-pointer grid-cols-[68px_minmax(0,1.45fr)_minmax(0,1.1fr)_minmax(0,1.15fr)_120px] items-center gap-3 px-4 py-2.5 text-xs transition-colors"
-                        style={{
-                          borderColor: "var(--border-subtle)",
-                          backgroundColor: activeRow ? "var(--bg-subtle)" : undefined,
-                        }}
-                        onMouseEnter={(e) => {
-                          if (!activeRow) {
-                            e.currentTarget.style.backgroundColor = "var(--bg-subtle)";
-                          }
-                        }}
-                        onMouseLeave={(e) => {
-                          if (!activeRow) {
-                            e.currentTarget.style.backgroundColor = "transparent";
-                          }
-                        }}
+                  {connCounts.active > 0 && (
+                    <button
+                      type="button"
+                      disabled={closingAllConns}
+                      onClick={handleCloseAllConnections}
+                      className="cl-btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 text-xs transition hover:border-[var(--danger-text)] hover:text-[var(--danger-text)] disabled:opacity-50"
+                      title="立即断开当前所有活跃及握手中的连接"
+                    >
+                      <Unplug className="h-3.5 w-3.5" />
+                      <span>{closingAllConns ? "正在断开..." : "断开全部"}</span>
+                      <span
+                        className="font-mono text-[11px] tabular-nums opacity-70"
                       >
-                        {/* Col 1: Crisp 24h HH:mm:ss */}
-                        <span
-                          className=" whitespace-nowrap font-mono text-[11px] tabular-nums"
-                          style={{ color: "var(--text-muted)" }}
-                        >
-                          {formatTime24h(c.timestamp_ms)}
-                        </span>
+                        {connCounts.active}
+                      </span>
+                    </button>
+                  )}
+                </header>
 
-                        {/* Col 2: Hero Destination (Domain/IP + Port + Resolved IP) */}
-                        <div className="min-w-0" title={c.destination}>
-                          <div className="truncate font-mono text-[12px] font-medium">
-                            <span>{dest.host}</span>
-                            {dest.port && (
-                              <span style={{ color: "var(--text-muted)" }}>
-                                :{dest.port}
+                {/* Unified Editorial Filter Bar: Claude Segmented Status Filter + Search */}
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="cl-segmented inline-flex text-xs">
+                    {(
+                      [
+                        { id: "all", label: "全部", count: connCounts.all },
+                        { id: "active", label: "活跃中", count: connCounts.active },
+                        { id: "closed", label: "已关闭", count: connCounts.closed },
+                        { id: "failed", label: "异常", count: connCounts.failed },
+                      ] as const
+                    ).map((opt) => {
+                      const isSelected = connStatusFilter === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          data-active={isSelected}
+                          onClick={() => setConnStatusFilter(opt.id)}
+                          className="cl-segmented-item inline-flex items-center gap-1.5 px-3 py-1 font-medium"
+                        >
+                          {opt.id === "active" && opt.count > 0 && (
+                            <span
+                              className="h-1.5 w-1.5 rounded-full animate-pulse"
+                              style={{ backgroundColor: "var(--ok-text)" }}
+                            />
+                          )}
+                          <span>{opt.label}</span>
+                          {(opt.id === "active" || opt.count > 0) && (
+                            <span
+                              className="font-mono text-[10.5px] tabular-nums"
+                              style={{
+                                color:
+                                  opt.id === "active" && opt.count > 0
+                                    ? "var(--ok-text)"
+                                    : opt.id === "failed" && opt.count > 0
+                                    ? "var(--danger-text)"
+                                    : "var(--text-muted)",
+                              }}
+                            >
+                              {opt.count}
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div className="relative">
+                    <Search
+                      className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5"
+                      style={{ color: "var(--text-muted)" }}
+                    />
+                    <input
+                      value={connFilter}
+                      onChange={(e) => setConnFilter(e.target.value)}
+                      placeholder="过滤域名 / IP / 进程 / 节点 / 状态..."
+                      className="cl-input w-64 py-1.5 pl-8 pr-3 text-xs"
+                    />
+                  </div>
+                </div>
+
+                <div className="cl-card flex min-h-0 flex-1 flex-col overflow-hidden">
+                  {/* Sticky Proportional Grid Header */}
+                  <div
+                    className="grid shrink-0 grid-cols-[104px_minmax(0,1.4fr)_minmax(0,1fr)_minmax(0,1.15fr)_148px] items-center gap-3 px-4 py-2.5 text-[11px] font-medium"
+                    style={{
+                      backgroundColor: "var(--bg-subtle)",
+                      color: "var(--text-secondary)",
+                      borderBottom: "1px solid var(--border-subtle)",
+                    }}
+                  >
+                    <span>状态与时间</span>
+                    <span>目标域名 / IP</span>
+                    <span>发起进程</span>
+                    <span>出站与命中规则</span>
+                    <span className="text-right">流量</span>
+                  </div>
+
+                  {/* Scrollable Stream Rows */}
+                  <div className="flex-1 divide-y overflow-y-auto">
+                    {filteredConnections.map((c) => {
+                      const activeRow = selectedConn?.id === c.id;
+                      const dest = splitDestinationHostPort(c.destination);
+                      const live = isConnectionLive(c.status);
+                      const statusMeta = getConnectionStatusMeta(c.status);
+                      const durationText =
+                        live || (c.closed_at_ms != null && c.closed_at_ms - c.timestamp_ms >= 1000)
+                          ? formatConnDuration(c.timestamp_ms, c.closed_at_ms, nowMs)
+                          : null;
+
+                      return (
+                        <div
+                          key={c.id}
+                          onClick={() => setSelectedConn(c)}
+                          className="group grid cursor-pointer grid-cols-[104px_minmax(0,1.4fr)_minmax(0,1fr)_minmax(0,1.15fr)_148px] items-center gap-3 px-4 py-2.5 text-xs transition-colors"
+                          style={{
+                            borderColor: "var(--border-subtle)",
+                            backgroundColor: activeRow ? "var(--bg-subtle)" : undefined,
+                          }}
+                          onMouseEnter={(e) => {
+                            if (!activeRow) {
+                              e.currentTarget.style.backgroundColor = "var(--bg-subtle)";
+                            }
+                          }}
+                          onMouseLeave={(e) => {
+                            if (!activeRow) {
+                              e.currentTarget.style.backgroundColor = "transparent";
+                            }
+                          }}
+                        >
+                          {/* Col 1: Semantic Status Dot + Label & Crisp 24h Time / Live Duration */}
+                          <div
+                            className="min-w-0"
+                            title={c.error_message ? `${statusMeta.label}：${c.error_message}` : statusMeta.label}
+                          >
+                            <div className="flex items-center gap-1.5">
+                              <span
+                                className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                                  statusMeta.pulse ? "animate-pulse" : ""
+                                }`}
+                                style={{
+                                  backgroundColor: statusMeta.dotColor,
+                                  opacity: c.status === "closed" ? 0.45 : 1,
+                                }}
+                              />
+                              <span
+                                className="truncate text-[11px] font-medium"
+                                style={{ color: statusMeta.textColor }}
+                              >
+                                {statusMeta.label}
                               </span>
-                            )}
-                          </div>
-                          {c.resolved_ip && (
+                            </div>
                             <div
                               className="mt-0.5 truncate font-mono text-[10.5px] tabular-nums"
                               style={{ color: "var(--text-muted)" }}
                             >
-                              {c.resolved_ip}
+                              {formatTime24h(c.timestamp_ms)}
+                              {durationText ? ` · ${durationText}` : ""}
                             </div>
-                          )}
-                        </div>
+                          </div>
 
-                        {/* Col 3: Initiator Process Name + Compact Path */}
-                        <div className="min-w-0" title={c.process_path ?? c.source}>
-                          {c.process_name ? (
-                            <>
-                              <div className="truncate font-medium">{c.process_name}</div>
-                              {c.process_path && (
-                                <div
-                                  className="mt-0.5 truncate font-mono text-[10.5px]"
-                                  style={{ color: "var(--text-muted)" }}
-                                >
-                                  {formatCompactProcessPath(c.process_path)}
-                                </div>
+                          {/* Col 2: Hero Destination (Domain/IP + Port + Resolved IP / Error Summary) */}
+                          <div
+                            className="min-w-0"
+                            title={
+                              c.error_message
+                                ? `${c.destination}\n${c.error_message}`
+                                : c.destination
+                            }
+                          >
+                            <div className="truncate font-mono text-[12px] font-medium">
+                              <span>{dest.host}</span>
+                              {dest.port && (
+                                <span style={{ color: "var(--text-muted)" }}>
+                                  :{dest.port}
+                                </span>
                               )}
-                            </>
-                          ) : (
-                            <span
-                              className="truncate font-mono text-[11px]"
+                            </div>
+                            {c.resolved_ip ? (
+                              <div
+                                className="mt-0.5 truncate font-mono text-[10.5px] tabular-nums"
+                                style={{ color: "var(--text-muted)" }}
+                              >
+                                {c.resolved_ip}
+                              </div>
+                            ) : c.status === "error" && c.error_message ? (
+                              <div
+                                className="mt-0.5 truncate text-[10.5px]"
+                                style={{ color: "var(--danger-text)", opacity: 0.85 }}
+                              >
+                                {c.error_message}
+                              </div>
+                            ) : null}
+                          </div>
+
+                          {/* Col 3: Initiator Process Name + Compact Path */}
+                          <div className="min-w-0" title={c.process_path ?? c.source}>
+                            {c.process_name ? (
+                              <>
+                                <div className="truncate font-medium">{c.process_name}</div>
+                                {c.process_path && (
+                                  <div
+                                    className="mt-0.5 truncate font-mono text-[10.5px]"
+                                    style={{ color: "var(--text-muted)" }}
+                                  >
+                                    {formatCompactProcessPath(c.process_path)}
+                                  </div>
+                                )}
+                              </>
+                            ) : (
+                              <span
+                                className="truncate font-mono text-[11px]"
+                                style={{ color: "var(--text-muted)" }}
+                              >
+                                {c.source}
+                              </span>
+                            )}
+                          </div>
+
+                          {/* Col 4: Semantic Outbound Pill + De-duplicated Rule Summary */}
+                          <div className="min-w-0" title={c.matched_rule}>
+                            <div>
+                              <span
+                                className={`inline-block max-w-full truncate whitespace-nowrap px-2 py-0.5 font-mono text-[11px] font-medium ${
+                                  c.status === "rejected" || c.outbound.includes("REJECT")
+                                    ? "cl-pill-danger"
+                                    : c.outbound === "DIRECT"
+                                    ? "cl-pill-ok"
+                                    : c.outbound.startsWith("DIRECT (跳板降级)")
+                                    ? "cl-pill"
+                                    : "cl-pill-accent"
+                                }`}
+                                style={
+                                  c.outbound.startsWith("DIRECT (跳板降级)")
+                                    ? {
+                                        color: "#b45309",
+                                        backgroundColor: "rgba(217, 119, 6, 0.12)",
+                                        borderColor: "rgba(217, 119, 6, 0.28)",
+                                      }
+                                    : undefined
+                                }
+                              >
+                                {c.outbound}
+                              </span>
+                            </div>
+                            <div
+                              className="mt-0.5 truncate font-mono text-[10.5px]"
                               style={{ color: "var(--text-muted)" }}
                             >
-                              {c.source}
-                            </span>
-                          )}
-                        </div>
+                              {formatMatchedRuleShort(c.matched_rule)}
+                            </div>
+                          </div>
 
-                        {/* Col 4: Semantic Outbound Pill + De-duplicated Rule Summary */}
-                        <div className="min-w-0" title={c.matched_rule}>
-                          <div>
-                            <span
-                              className={`inline-block max-w-full truncate whitespace-nowrap px-2 py-0.5 font-mono text-[11px] font-medium ${
-                                c.status === "rejected" || c.outbound.includes("REJECT")
-                                  ? "cl-pill-danger"
-                                  : c.outbound === "DIRECT"
-                                  ? "cl-pill-ok"
-                                  : c.outbound.startsWith("DIRECT (跳板降级)")
-                                  ? "cl-pill"
-                                  : "cl-pill-accent"
+                          {/* Col 5: Resting Live Traffic -> Smooth Hover Single-Line Controls */}
+                          <div className="flex items-center justify-end whitespace-nowrap">
+                            <div
+                              className={`items-center gap-1 font-mono text-[11px] tabular-nums ${
+                                activeRow ? "hidden" : "flex group-hover:hidden"
                               }`}
-                              style={
-                                c.outbound.startsWith("DIRECT (跳板降级)")
-                                  ? {
-                                      color: "#b45309",
-                                      backgroundColor: "rgba(217, 119, 6, 0.12)",
-                                      borderColor: "rgba(217, 119, 6, 0.28)",
-                                    }
-                                  : undefined
-                              }
+                              style={{
+                                color: live ? "var(--text-primary)" : "var(--text-secondary)",
+                              }}
                             >
-                              {c.outbound}
-                            </span>
-                          </div>
-                          <div
-                            className="mt-0.5 truncate font-mono text-[10.5px]"
-                            style={{ color: "var(--text-muted)" }}
-                          >
-                            {formatMatchedRuleShort(c.matched_rule)}
+                              <span>
+                                {formatBytes(c.upload_bytes)} / {formatBytes(c.download_bytes)}
+                              </span>
+                              <ChevronRight
+                                className="h-3.5 w-3.5 shrink-0 opacity-45"
+                                style={{ color: "var(--text-muted)" }}
+                              />
+                            </div>
+
+                            <div
+                              className={`items-center gap-1.5 ${
+                                activeRow ? "inline-flex" : "hidden group-hover:inline-flex"
+                              }`}
+                            >
+                              {live && (
+                                <button
+                                  type="button"
+                                  disabled={closingConnId === c.id}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleCloseConnection(c);
+                                  }}
+                                  className="cl-btn-secondary inline-flex items-center gap-1 whitespace-nowrap rounded-full px-2 py-1 text-[11px] font-medium transition hover:border-[var(--danger-text)] hover:text-[var(--danger-text)] disabled:opacity-50"
+                                  title="断开此活动连接"
+                                >
+                                  <Unplug className="h-3 w-3 shrink-0" />
+                                  <span>{closingConnId === c.id ? "断开中" : "断开"}</span>
+                                </button>
+                              )}
+
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setSelectedConn(c);
+                                }}
+                                className={`inline-flex items-center gap-1 whitespace-nowrap rounded-full px-2.5 py-1 text-[11px] font-medium transition ${
+                                  activeRow ? "cl-pill-accent" : "cl-btn-secondary"
+                                }`}
+                              >
+                                <Plus className="h-3 w-3 shrink-0" />
+                                <span>{live ? "规则" : "设为规则"}</span>
+                              </button>
+                            </div>
                           </div>
                         </div>
+                      );
+                    })}
 
-                        {/* Col 5: Resting Traffic -> Smooth Hover Single-Line Action Pill (Never Wraps!) */}
-                        <div className="flex items-center justify-end whitespace-nowrap">
-                          <div
-                            className={`items-center gap-1 font-mono text-[11px] tabular-nums ${
-                              activeRow ? "hidden" : "flex group-hover:hidden"
-                            }`}
-                            style={{ color: "var(--text-secondary)" }}
-                          >
-                            <span>
-                              {formatBytes(c.upload_bytes)} / {formatBytes(c.download_bytes)}
-                            </span>
-                            <ChevronRight
-                              className="h-3.5 w-3.5 shrink-0 opacity-45"
-                              style={{ color: "var(--text-muted)" }}
-                            />
-                          </div>
-
+                    {filteredConnections.length === 0 && (
+                      <div
+                        className="flex flex-col items-center justify-center gap-2 py-16 text-center text-xs"
+                        style={{ color: "var(--text-muted)" }}
+                      >
+                        <span>
+                          {connFilter.trim()
+                            ? "没有符合过滤条件的连接记录"
+                            : connStatusFilter === "active"
+                            ? "当前没有正在活动的连接"
+                            : connStatusFilter === "failed"
+                            ? "近期没有失败或被拦截的请求"
+                            : "暂无网络请求记录"}
+                        </span>
+                        {(connStatusFilter !== "all" || connFilter.trim()) && (
                           <button
                             type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setSelectedConn(c);
+                            onClick={() => {
+                              setConnStatusFilter("all");
+                              setConnFilter("");
                             }}
-                            className={`items-center gap-1 whitespace-nowrap rounded-full px-2.5 py-1 text-[11px] font-medium transition ${
-                              activeRow
-                                ? "cl-pill-accent inline-flex"
-                                : "cl-btn-secondary hidden group-hover:inline-flex"
-                            }`}
+                            className="cl-btn-ghost px-2.5 py-1 text-[11px]"
+                            style={{ color: "var(--accent-text)" }}
                           >
-                            <Plus className="h-3 w-3 shrink-0" />
-                            <span>设为规则</span>
+                            查看全部连接
                           </button>
-                        </div>
+                        )}
                       </div>
-                    );
-                  })}
-
-                  {filteredConnections.length === 0 && (
-                    <div
-                      className="py-16 text-center text-xs"
-                      style={{ color: "var(--text-muted)" }}
-                    >
-                      暂无网络请求记录
-                    </div>
-                  )}
+                    )}
+                  </div>
                 </div>
               </div>
-            </div>
-          )}
+            );
+          })()}
         </main>
       </div>
 
       {/* ================================================================
           CONTEXTUAL SLIDE-OVER: CONNECTION INSPECTOR & QUICK RULE DRAWER
          ================================================================ */}
-      {selectedConn && (
-        <ConnectionRuleDrawer
-          conn={connections.find((x) => x.id === selectedConn.id) ?? selectedConn}
-          topLevelTargets={topLevelTargets}
-          subscriptions={subscriptions}
-          nodeTelemetry={status?.node_telemetry}
-          latencyMode={latencyMode}
-          onClose={() => setSelectedConn(null)}
-          onCopy={(text, label) => {
-            navigator.clipboard?.writeText(text).catch(() => {});
-            notify("ok", `已复制${label}`);
-          }}
-          onSaveRule={async (kind, pattern, target, stage2) => {
-            await handleUpsertPriorityRuleFromConn(kind, pattern, target, stage2);
-            setSelectedConn(null);
-          }}
-          onError={(m) => notify("err", m)}
-        />
-      )}
+      {selectedConn && (() => {
+        const liveSelected = connections.find((x) => x.id === selectedConn.id) ?? selectedConn;
+        return (
+          <ConnectionRuleDrawer
+            conn={liveSelected}
+            topLevelTargets={topLevelTargets}
+            subscriptions={subscriptions}
+            nodeTelemetry={status?.node_telemetry}
+            latencyMode={latencyMode}
+            disconnecting={closingConnId === liveSelected.id}
+            onDisconnect={() => handleCloseConnection(liveSelected)}
+            onClose={() => setSelectedConn(null)}
+            onCopy={(text, label) => {
+              navigator.clipboard?.writeText(text).catch(() => {});
+              notify("ok", `已复制${label}`);
+            }}
+            onSaveRule={async (kind, pattern, target, stage2) => {
+              await handleUpsertPriorityRuleFromConn(kind, pattern, target, stage2);
+              setSelectedConn(null);
+            }}
+            onError={(m) => notify("err", m)}
+          />
+        );
+      })()}
 
       {/* ================================================================
           CONTEXTUAL SLIDE-OVER: EVENT HISTORY & REMEDIATION DRAWER
@@ -4977,6 +5277,8 @@ function ConnectionRuleDrawer({
   subscriptions,
   nodeTelemetry,
   latencyMode,
+  disconnecting,
+  onDisconnect,
   onClose,
   onCopy,
   onSaveRule,
@@ -4987,6 +5289,8 @@ function ConnectionRuleDrawer({
   subscriptions: SubscriptionConfig[];
   nodeTelemetry?: Record<string, NodeRuntimeTelemetry>;
   latencyMode: LatencyDisplayMode;
+  disconnecting?: boolean;
+  onDisconnect?: () => void;
   onClose: () => void;
   onCopy: (text: string, label: string) => void;
   onSaveRule: (
@@ -5202,8 +5506,76 @@ function ConnectionRuleDrawer({
         </div>
 
         <div className="flex-1 space-y-5 overflow-y-auto pr-0.5">
-          {/* Section 1: Connection Attribution Details */}
+          {/* Section 1: Connection Attribution & Live Status Details */}
           <section className="cl-card divide-y">
+            {(() => {
+              const live = isConnectionLive(conn.status);
+              const meta = getConnectionStatusMeta(conn.status);
+              const dur = formatConnDuration(conn.timestamp_ms, conn.closed_at_ms);
+              return (
+                <div className="p-3.5" style={{ borderColor: "var(--border-subtle)" }}>
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span
+                        className={`${meta.pillClass} inline-flex items-center gap-1.5 px-2 py-0.5 text-[11px] font-medium`}
+                      >
+                        <span
+                          className={`h-1.5 w-1.5 rounded-full ${meta.pulse ? "animate-pulse" : ""}`}
+                          style={{
+                            backgroundColor: meta.dotColor,
+                            opacity: conn.status === "closed" ? 0.5 : 1,
+                          }}
+                        />
+                        <span>{meta.label}</span>
+                      </span>
+                      <span
+                        className="font-mono text-[11px] tabular-nums"
+                        style={{ color: "var(--text-secondary)" }}
+                      >
+                        {live ? `已持续 ${dur}` : `耗时 ${dur}`}
+                      </span>
+                    </div>
+
+                    {live && onDisconnect && (
+                      <button
+                        type="button"
+                        disabled={disconnecting}
+                        onClick={onDisconnect}
+                        className="cl-btn-secondary inline-flex shrink-0 items-center gap-1.5 px-2.5 py-1 text-[11px] transition hover:border-[var(--danger-text)] hover:text-[var(--danger-text)] disabled:opacity-50"
+                      >
+                        <Unplug className="h-3 w-3" />
+                        <span>{disconnecting ? "正在断开..." : "断开连接"}</span>
+                      </button>
+                    )}
+                  </div>
+
+                  <div
+                    className="mt-2 flex items-center justify-between font-mono text-[11px] tabular-nums"
+                    style={{ color: "var(--text-secondary)" }}
+                  >
+                    <span>开始于 {formatTime24h(conn.timestamp_ms)}</span>
+                    <span>
+                      ↑ {formatBytes(conn.upload_bytes)} · ↓ {formatBytes(conn.download_bytes)}
+                    </span>
+                  </div>
+
+                  {conn.error_message && (
+                    <div
+                      className="cl-well mt-2.5 break-all px-2.5 py-2 text-[11px] leading-relaxed"
+                      style={{
+                        color:
+                          conn.status === "error" || conn.status === "rejected"
+                            ? "var(--danger-text)"
+                            : "var(--text-secondary)",
+                      }}
+                    >
+                      {conn.error_message}
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+
             <div className="p-3.5" style={{ borderColor: "var(--border-subtle)" }}>
               <div className="flex items-center justify-between">
                 <span style={{ color: "var(--text-muted)" }}>
@@ -5648,7 +6020,7 @@ function SettingsModal({
                     color: "var(--text-secondary)",
                   }}
                 >
-                  v{updateInfo?.current_version ?? "0.1.0-beta.13"}
+                  v{updateInfo?.current_version ?? "0.1.0-beta.14"}
                 </span>
                 {checkedUpToDate && !updateInfo?.has_update && (
                   <span className="text-[11px]" style={{ color: "var(--ok-text)" }}>

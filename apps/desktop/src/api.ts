@@ -125,6 +125,16 @@ export const api = {
 
   getStatus: () => request<EngineStatus>("/api/status"),
   getConfig: () => request<AppConfig>("/api/config"),
+  closeConnection: (id: number) =>
+    request<{ ok: boolean; closed: boolean }>("/api/connections/close", {
+      method: "POST",
+      body: JSON.stringify({ id }),
+    }),
+  closeAllConnections: () =>
+    request<{ ok: boolean; closed_count: number }>("/api/connections/close-all", {
+      method: "POST",
+      body: "{}",
+    }),
   saveConfig: (cfg: AppConfig) =>
     request<AppConfig>("/api/config", {
       method: "PUT",

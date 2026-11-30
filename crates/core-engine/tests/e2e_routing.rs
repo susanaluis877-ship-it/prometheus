@@ -1050,3 +1050,152 @@ async fn test_service_mode_standby_activate_cycle() {
     engine.shutdown().await;
     let _ = std::fs::remove_dir_all(tmp_dir);
 }
+
+
+#[tokio::test]
+async fn test_active_connection_live_bytes_no_eviction_and_manual_close() {
+    // Echo server that stays open until client/proxy closes it
+    let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let echo_addr = echo_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = echo_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                loop {
+                    match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if sock.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "prometheus-e2e-active-conn-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let cfg_path = tmp_dir.join("config.yaml");
+
+    let free_port = {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let mut cfg = AppConfig::default();
+    cfg.inbound.mixed_port = free_port;
+    cfg.inbound.system_proxy = false;
+    cfg.inbound.tun.enabled = false;
+    cfg.mode = RoutingMode::Rule;
+    cfg.rules = vec![
+        "DOMAIN,blocked.test,REJECT".to_string(),
+        "FINAL,DIRECT".to_string(),
+    ];
+
+    let engine = Engine::start_with_config(cfg_path, cfg, false)
+        .await
+        .expect("start engine");
+    let mixed_addr = engine.mixed_listen_addr().await.unwrap();
+
+    // Open two persistent HTTP CONNECT tunnels to echo_addr
+    let open_tunnel = |mixed: SocketAddr, dest: SocketAddr| async move {
+        let mut s = TcpStream::connect(mixed).await.unwrap();
+        let req = format!(
+            "CONNECT {}:{} HTTP/1.1\r\nHost: {}:{}\r\n\r\n",
+            dest.ip(),
+            dest.port(),
+            dest.ip(),
+            dest.port()
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = [0u8; 128];
+        let n = s.read(&mut resp).await.unwrap();
+        assert!(String::from_utf8_lossy(&resp[..n]).contains("200"));
+        s
+    };
+
+    let mut tunnel1 = open_tunnel(mixed_addr, echo_addr).await;
+    let mut tunnel2 = open_tunnel(mixed_addr, echo_addr).await;
+
+    // Send live payload on tunnel1 and read echo while tunnel1 remains OPEN
+    let payload = b"hello-live-prometheus-stream-bytes";
+    tunnel1.write_all(payload).await.unwrap();
+    let mut echo_buf = vec![0u8; payload.len()];
+    tunnel1.read_exact(&mut echo_buf).await.unwrap();
+    assert_eq!(&echo_buf, payload);
+
+    // Flood 210 fast REJECT requests to overflow the 200-entry completed history queue
+    for _ in 0..210 {
+        let mut s = TcpStream::connect(mixed_addr).await.unwrap();
+        let _ = s
+            .write_all(b"CONNECT blocked.test:443 HTTP/1.1\r\nHost: blocked.test:443\r\n\r\n")
+            .await;
+        let mut r = [0u8; 128];
+        let _ = s.read(&mut r).await;
+    }
+
+    // Both active tunnels MUST still be visible (never evicted by 210 history entries!)
+    // AND tunnel1 MUST already report live non-zero upload & download bytes while still active!
+    let conns = engine.recent_connections();
+    let active_conns: Vec<_> = conns.iter().filter(|c| c.status == "active").collect();
+    assert_eq!(active_conns.len(), 2);
+    assert_eq!(engine.status().await.traffic.active_connections, 2);
+
+    let live_with_bytes = active_conns
+        .iter()
+        .find(|c| c.upload_bytes >= payload.len() as u64 && c.download_bytes >= payload.len() as u64)
+        .expect("active tunnel1 must report live ticking upload/download bytes before close");
+    let t1_id = live_with_bytes.id;
+    assert!(live_with_bytes.closed_at_ms.is_none());
+
+    // Manually disconnect tunnel1 via Engine::close_connection(id)
+    assert!(engine.close_connection(t1_id));
+
+    // tunnel1 client socket should observe immediate EOF/closure
+    let mut eof_buf = [0u8; 16];
+    let closed_read = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        tunnel1.read(&mut eof_buf),
+    )
+    .await
+    .expect("tunnel1 must close promptly after close_connection");
+    assert!(matches!(closed_read, Ok(0) | Err(_)));
+
+    // Wait briefly for cleanup guard to move tunnel1 into history
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    let conns_after_one = engine.recent_connections();
+    assert_eq!(
+        conns_after_one.iter().filter(|c| c.status == "active").count(),
+        1
+    );
+    let closed_t1 = conns_after_one
+        .iter()
+        .find(|c| c.id == t1_id)
+        .expect("closed tunnel1 moved into history");
+    assert_eq!(closed_t1.status, "closed");
+    assert!(closed_t1.closed_at_ms.is_some());
+    assert_eq!(closed_t1.error_message.as_deref(), Some("已手动断开"));
+    assert!(closed_t1.upload_bytes >= payload.len() as u64);
+    assert!(closed_t1.download_bytes >= payload.len() as u64);
+
+    // Manually disconnect all remaining active connections (tunnel2)
+    assert_eq!(engine.close_all_connections(), 1);
+    let closed_read_2 = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        tunnel2.read(&mut eof_buf),
+    )
+    .await
+    .expect("tunnel2 must close promptly after close_all_connections");
+    assert!(matches!(closed_read_2, Ok(0) | Err(_)));
+
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    assert_eq!(engine.status().await.traffic.active_connections, 0);
+
+    engine.shutdown().await;
+    let _ = std::fs::remove_dir_all(tmp_dir);
+}

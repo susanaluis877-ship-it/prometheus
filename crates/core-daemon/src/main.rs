@@ -120,6 +120,8 @@ async fn main() -> Result<()> {
     let app = Router::new()
         .route("/api/status", get(get_status))
         .route("/api/connections", get(get_connections))
+        .route("/api/connections/close", post(post_close_connection))
+        .route("/api/connections/close-all", post(post_close_all_connections))
         .route("/api/config", get(get_config).put(put_config))
         .route("/api/config/raw", get(get_raw_config).put(put_raw_config))
         .route("/api/mode", post(post_mode))
@@ -262,6 +264,30 @@ async fn get_status(State(st): State<DaemonState>) -> Json<EngineStatus> {
 
 async fn get_connections(State(st): State<DaemonState>) -> Json<Vec<ConnectionRecord>> {
     Json(st.engine.recent_connections())
+}
+
+#[derive(Deserialize)]
+struct CloseConnectionReq {
+    id: u64,
+}
+
+async fn post_close_connection(
+    State(st): State<DaemonState>,
+    headers: HeaderMap,
+    Json(req): Json<CloseConnectionReq>,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    verify_local_origin(&headers)?;
+    let closed = st.engine.close_connection(req.id);
+    Ok(Json(json!({ "ok": true, "closed": closed })))
+}
+
+async fn post_close_all_connections(
+    State(st): State<DaemonState>,
+    headers: HeaderMap,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    verify_local_origin(&headers)?;
+    let closed_count = st.engine.close_all_connections();
+    Ok(Json(json!({ "ok": true, "closed_count": closed_count })))
 }
 
 async fn get_events(State(st): State<DaemonState>) -> Json<Vec<RouterEvent>> {

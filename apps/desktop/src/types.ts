@@ -237,6 +237,7 @@ export interface EngineStatus {
 export interface ConnectionRecord {
   id: number;
   timestamp_ms: number;
+  closed_at_ms?: number | null;
   inbound: string;
   source: string;
   process_pid?: number | null;
@@ -247,6 +248,7 @@ export interface ConnectionRecord {
   matched_rule: string;
   outbound: string;
   status: string;
+  error_message?: string | null;
   upload_bytes: number;
   download_bytes: number;
 }

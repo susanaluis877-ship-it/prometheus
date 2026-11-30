@@ -36,7 +36,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncWriteExt;
-use tokio::sync::{broadcast, Mutex as AsyncMutex};
+use tokio::sync::{broadcast, Mutex as AsyncMutex, Notify};
 use tracing::{info, warn};
 use uuid::Uuid;
 
@@ -46,6 +46,8 @@ const MAX_RECENT_CONNECTIONS: usize = 200;
 pub struct ConnectionRecord {
     pub id: u64,
     pub timestamp_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed_at_ms: Option<u64>,
     pub inbound: String,
     pub source: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -58,9 +60,57 @@ pub struct ConnectionRecord {
     pub resolved_ip: Option<String>,
     pub matched_rule: String,
     pub outbound: String,
+    /// Connection lifecycle state: `"connecting"` | `"active"` | `"closed"` | `"error"` | `"rejected"`
     pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
     pub upload_bytes: u64,
     pub download_bytes: u64,
+}
+
+struct ActiveConnectionEntry {
+    record: ConnectionRecord,
+    upload_bytes: Arc<AtomicU64>,
+    download_bytes: Arc<AtomicU64>,
+    cancel: Arc<Notify>,
+    cancelled: Arc<AtomicBool>,
+}
+
+/// Ensures an in-flight connection entry is never leaked in `active_conn_entries` if a task aborts.
+struct ActiveConnDropGuard<'a> {
+    engine: &'a Engine,
+    id: u64,
+    finished: bool,
+}
+
+impl<'a> ActiveConnDropGuard<'a> {
+    fn new(engine: &'a Engine, id: u64) -> Self {
+        Self {
+            engine,
+            id,
+            finished: false,
+        }
+    }
+
+    fn finish(mut self, up: u64, down: u64, status: &str, error_message: Option<String>) {
+        self.finished = true;
+        self.engine
+            .finish_connection_metrics(self.id, up, down, status, error_message);
+    }
+}
+
+impl Drop for ActiveConnDropGuard<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.engine.finish_connection_metrics(
+                self.id,
+                0,
+                0,
+                "closed",
+                Some("连接已中断".to_string()),
+            );
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -146,6 +196,7 @@ pub struct Engine {
     download_total: AtomicU64,
     upload_speed: AtomicU64,
     download_speed: AtomicU64,
+    active_conn_entries: Mutex<HashMap<u64, ActiveConnectionEntry>>,
     connections: Mutex<VecDeque<ConnectionRecord>>,
     event_tx: broadcast::Sender<TelemetryEvent>,
 }
@@ -261,6 +312,7 @@ impl Engine {
             download_total: AtomicU64::new(0),
             upload_speed: AtomicU64::new(0),
             download_speed: AtomicU64::new(0),
+            active_conn_entries: Mutex::new(HashMap::with_capacity(64)),
             connections: Mutex::new(VecDeque::with_capacity(MAX_RECENT_CONNECTIONS)),
             event_tx,
         });
@@ -1468,6 +1520,7 @@ impl Engine {
     pub async fn enter_standby(self: &Arc<Self>) -> Result<EngineStatus> {
         let _guard = self.lifecycle_lock.lock().await;
         self.standby.store(true, Ordering::SeqCst);
+        let _ = self.close_all_connections();
         self.dns.fake_pool().flush_if_dirty();
         if let Some(mixed) = self.mixed_handle.lock().await.take() {
             mixed.stop_and_wait().await;
@@ -1717,17 +1770,58 @@ impl Engine {
                 download_total: self.download_total.load(Ordering::Relaxed),
                 upload_speed: self.upload_speed.load(Ordering::Relaxed),
                 download_speed: self.download_speed.load(Ordering::Relaxed),
-                active_connections: self.active_conns.load(Ordering::Relaxed),
+                active_connections: self.active_conn_entries.lock().len(),
             },
         }
     }
 
+    /// Returns ALL live in-flight connections (`connecting` / `active`, with real-time ticking byte
+    /// counters, guaranteed never evicted by history limits) followed by up to 200 completed records.
     pub fn recent_connections(&self) -> Vec<ConnectionRecord> {
-        self.connections.lock().iter().cloned().collect()
+        let mut active_list: Vec<ConnectionRecord> = {
+            let guard = self.active_conn_entries.lock();
+            guard
+                .values()
+                .map(|entry| {
+                    let mut rec = entry.record.clone();
+                    rec.upload_bytes = entry.upload_bytes.load(Ordering::Relaxed);
+                    rec.download_bytes = entry.download_bytes.load(Ordering::Relaxed);
+                    rec
+                })
+                .collect()
+        };
+        active_list.sort_by(|a, b| b.id.cmp(&a.id));
+
+        let history_list: Vec<ConnectionRecord> = self.connections.lock().iter().cloned().collect();
+        active_list.extend(history_list);
+        active_list
+    }
+
+    /// Signals a specific active or connecting flow to terminate immediately.
+    pub fn close_connection(&self, id: u64) -> bool {
+        let guard = self.active_conn_entries.lock();
+        if let Some(entry) = guard.get(&id) {
+            entry.cancelled.store(true, Ordering::SeqCst);
+            entry.cancel.notify_waiters();
+            return true;
+        }
+        false
+    }
+
+    /// Signals ALL currently active or connecting flows to terminate immediately.
+    pub fn close_all_connections(&self) -> usize {
+        let guard = self.active_conn_entries.lock();
+        let count = guard.len();
+        for entry in guard.values() {
+            entry.cancelled.store(true, Ordering::SeqCst);
+            entry.cancel.notify_waiters();
+        }
+        count
     }
 
     pub async fn shutdown(&self) {
         info!("正在执行 Prometheus Engine 安全停机与系统网络回滚...");
+        let _ = self.close_all_connections();
         self.dns.fake_pool().flush_if_dirty();
         // Release Mixed HTTP/SOCKS5 inbound port (`7890`) FIRST so a relaunched daemon
         // never hits `Address already in use` while TUN routes/IPv6 are being restored!
@@ -1744,7 +1838,7 @@ impl Engine {
         }
     }
 
-    fn record_connection(&self, rec: ConnectionRecord) {
+    fn record_history_connection(&self, rec: ConnectionRecord) {
         let mut guard = self.connections.lock();
         if guard.len() >= MAX_RECENT_CONNECTIONS {
             guard.pop_back();
@@ -1752,7 +1846,37 @@ impl Engine {
         guard.push_front(rec);
     }
 
+    fn register_active_connection(
+        &self,
+        rec: ConnectionRecord,
+    ) -> (Arc<AtomicU64>, Arc<AtomicU64>, Arc<Notify>, Arc<AtomicBool>) {
+        let id = rec.id;
+        let up = Arc::new(AtomicU64::new(rec.upload_bytes));
+        let down = Arc::new(AtomicU64::new(rec.download_bytes));
+        let cancel = Arc::new(Notify::new());
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let entry = ActiveConnectionEntry {
+            record: rec,
+            upload_bytes: up.clone(),
+            download_bytes: down.clone(),
+            cancel: cancel.clone(),
+            cancelled: cancelled.clone(),
+        };
+        let mut guard = self.active_conn_entries.lock();
+        guard.insert(id, entry);
+        self.active_conns.store(guard.len(), Ordering::Relaxed);
+        (up, down, cancel, cancelled)
+    }
+
     fn update_connection_outbound(&self, id: u64, outbound_chain: &str, status: &str) {
+        let mut active_guard = self.active_conn_entries.lock();
+        if let Some(entry) = active_guard.get_mut(&id) {
+            entry.record.outbound = outbound_chain.to_string();
+            entry.record.status = status.to_string();
+            return;
+        }
+        drop(active_guard);
+
         let mut guard = self.connections.lock();
         if let Some(item) = guard.iter_mut().find(|r| r.id == id) {
             item.outbound = outbound_chain.to_string();
@@ -1760,12 +1884,45 @@ impl Engine {
         }
     }
 
-    fn finish_connection_metrics(&self, id: u64, up: u64, down: u64, status: &str) {
+    fn finish_connection_metrics(
+        &self,
+        id: u64,
+        up: u64,
+        down: u64,
+        status: &str,
+        error_message: Option<String>,
+    ) {
+        let finished_rec = {
+            let mut active_guard = self.active_conn_entries.lock();
+            let removed = active_guard.remove(&id);
+            self.active_conns
+                .store(active_guard.len(), Ordering::Relaxed);
+            removed.map(|mut entry| {
+                let live_up = entry.upload_bytes.load(Ordering::Relaxed);
+                let live_down = entry.download_bytes.load(Ordering::Relaxed);
+                entry.record.upload_bytes = up.max(live_up);
+                entry.record.download_bytes = down.max(live_down);
+                entry.record.status = status.to_string();
+                entry.record.closed_at_ms = Some(current_epoch_ms());
+                entry.record.error_message = error_message.clone();
+                entry.record
+            })
+        };
+
+        if let Some(rec) = finished_rec {
+            self.record_history_connection(rec);
+            return;
+        }
+
         let mut guard = self.connections.lock();
         if let Some(item) = guard.iter_mut().find(|r| r.id == id) {
             item.upload_bytes = up;
             item.download_bytes = down;
             item.status = status.to_string();
+            item.closed_at_ms = Some(current_epoch_ms());
+            if error_message.is_some() {
+                item.error_message = error_message;
+            }
         }
     }
 
@@ -2279,9 +2436,10 @@ impl InboundDispatcher for Engine {
                 if matches!(target, TargetAddr::Ip(_, _)) {
                     let mut ctx = RouteContext::from_target(&target, Some(src_addr));
                     ctx.populate_process_info();
-                    self.record_connection(ConnectionRecord {
+                    self.record_history_connection(ConnectionRecord {
                         id,
                         timestamp_ms: ts_ms,
+                        closed_at_ms: Some(ts_ms),
                         inbound: inbound_tag.to_string(),
                         source: src_addr.to_string(),
                         process_pid: ctx.process_pid,
@@ -2292,6 +2450,7 @@ impl InboundDispatcher for Engine {
                         matched_rule: "STALE-FAKEIP (过期虚拟IP快速重解析)".to_string(),
                         outbound: "REJECT".to_string(),
                         status: "rejected".to_string(),
+                        error_message: Some("过期虚拟 IP 快速断开以触发重解析".to_string()),
                         upload_bytes: 0,
                         download_bytes: 0,
                     });
@@ -2314,9 +2473,10 @@ impl InboundDispatcher for Engine {
             None
         };
         if is_target_self_inbound(&target, current_mixed, cfg_mixed_port, current_lan_ip) {
-            self.record_connection(ConnectionRecord {
+            self.record_history_connection(ConnectionRecord {
                 id,
                 timestamp_ms: ts_ms,
+                closed_at_ms: Some(ts_ms),
                 inbound: inbound_tag.to_string(),
                 source: src_addr.to_string(),
                 process_pid: None,
@@ -2327,6 +2487,7 @@ impl InboundDispatcher for Engine {
                 matched_rule: "LOOP-GUARD (自身代理端口)".to_string(),
                 outbound: "REJECT".to_string(),
                 status: "rejected".to_string(),
+                error_message: Some("检测到指向自身代理监听端口的回环请求".to_string()),
                 upload_bytes: 0,
                 download_bytes: 0,
             });
@@ -2340,9 +2501,10 @@ impl InboundDispatcher for Engine {
         // Guard 2: O(1) detection if one of `ProtectedDialer`'s own outbound sockets re-entered Inbound (e.g. TUN)!
         if self.dialer.is_own_outbound_flow(src_addr.port(), target.port()) {
             let _ = self.dialer.refresh_physical_interface();
-            self.record_connection(ConnectionRecord {
+            self.record_history_connection(ConnectionRecord {
                 id,
                 timestamp_ms: ts_ms,
+                closed_at_ms: Some(ts_ms),
                 inbound: inbound_tag.to_string(),
                 source: src_addr.to_string(),
                 process_pid: None,
@@ -2353,6 +2515,7 @@ impl InboundDispatcher for Engine {
                 matched_rule: "LOOP-GUARD (出站回流拦截)".to_string(),
                 outbound: "REJECT".to_string(),
                 status: "rejected".to_string(),
+                error_message: Some("引擎自身出站流量回流拦截".to_string()),
                 upload_bytes: 0,
                 download_bytes: 0,
             });
@@ -2410,40 +2573,79 @@ impl InboundDispatcher for Engine {
             _ => None,
         };
 
-        let initial_status = if decision.target == "REJECT" {
-            "rejected"
-        } else {
-            "active"
-        };
+        // Fast-path REJECT rule straight to completed history without entering the active pool
+        if decision.target == "REJECT" {
+            self.record_history_connection(ConnectionRecord {
+                id,
+                timestamp_ms: ts_ms,
+                closed_at_ms: Some(ts_ms),
+                inbound: inbound_tag.to_string(),
+                source: src_addr.to_string(),
+                process_pid: ctx.process_pid,
+                process_name: ctx.process_name.clone(),
+                process_path: ctx.process_path.clone(),
+                destination: target.to_string(),
+                resolved_ip: resolved_ip_str,
+                matched_rule: decision.matched_rule.clone(),
+                outbound: decision.target.clone(),
+                status: "rejected".to_string(),
+                error_message: Some("被分流规则 REJECT 拦截".to_string()),
+                upload_bytes: 0,
+                download_bytes: 0,
+            });
+            write_inbound_connect_error(inbound_tag, &mut client_stream, true).await;
+            bail!("连接已被规则 REJECT 拦截: {}", target);
+        }
 
-        self.record_connection(ConnectionRecord {
-            id,
-            timestamp_ms: ts_ms,
-            inbound: inbound_tag.to_string(),
-            source: src_addr.to_string(),
-            process_pid: ctx.process_pid,
-            process_name: ctx.process_name.clone(),
-            process_path: ctx.process_path.clone(),
-            destination: target.to_string(),
-            resolved_ip: resolved_ip_str,
-            matched_rule: decision.matched_rule.clone(),
-            outbound: decision.target.clone(),
-            status: initial_status.to_string(),
-            upload_bytes: 0,
-            download_bytes: 0,
-        });
+        let (conn_up, conn_down, conn_cancel, conn_cancelled) =
+            self.register_active_connection(ConnectionRecord {
+                id,
+                timestamp_ms: ts_ms,
+                closed_at_ms: None,
+                inbound: inbound_tag.to_string(),
+                source: src_addr.to_string(),
+                process_pid: ctx.process_pid,
+                process_name: ctx.process_name.clone(),
+                process_path: ctx.process_path.clone(),
+                destination: target.to_string(),
+                resolved_ip: resolved_ip_str,
+                matched_rule: decision.matched_rule.clone(),
+                outbound: decision.target.clone(),
+                status: "connecting".to_string(),
+                error_message: None,
+                upload_bytes: 0,
+                download_bytes: 0,
+            });
+        let conn_guard = ActiveConnDropGuard::new(self, id);
 
         // Dispatch either to a Stage-2 Subscription Sub-Router OR a Top-Level Standalone Node!
         let mut remote_stream =
             if let Some(sub_rt) = self.outbounds.get_subscription_by_name(&decision.target) {
-                match self.connect_via_subscription(&sub_rt, &mut ctx, &target).await {
-                    Ok((s, chain_label)) => {
+                let connect_fut = self.connect_via_subscription(&sub_rt, &mut ctx, &target);
+                let cancel_wait = conn_cancel.notified();
+                tokio::pin!(cancel_wait);
+                let res = tokio::select! {
+                    r = connect_fut => Some(r),
+                    _ = &mut cancel_wait => None,
+                };
+                match res {
+                    None => {
+                        conn_guard.finish(0, 0, "closed", Some("已手动断开".to_string()));
+                        write_inbound_connect_error(inbound_tag, &mut client_stream, false).await;
+                        return Ok(());
+                    }
+                    Some(Ok((s, chain_label))) => {
                         self.update_connection_outbound(id, &chain_label, "active");
                         s
                     }
-                    Err((err, chain_label, status_label)) => {
+                    Some(Err((err, chain_label, status_label))) => {
                         self.update_connection_outbound(id, &chain_label, status_label);
-                        self.finish_connection_metrics(id, 0, 0, status_label);
+                        conn_guard.finish(
+                            0,
+                            0,
+                            status_label,
+                            Some(truncate_error_summary(&format!("{:#}", err))),
+                        );
                         write_inbound_connect_error(
                             inbound_tag,
                             &mut client_stream,
@@ -2456,7 +2658,7 @@ impl InboundDispatcher for Engine {
             } else if let Some(top_handler) = self.outbounds.get_top_node(&decision.target) {
                 let top_key = OutboundManager::top_node_key(&decision.target);
                 let top_detour = self.outbounds.get_top_detour(&decision.target);
-                let connect_res = tokio::time::timeout(
+                let connect_fut = tokio::time::timeout(
                     Duration::from_secs(12),
                     self.outbounds.connect_handler_with_detour(
                         false,
@@ -2468,22 +2670,30 @@ impl InboundDispatcher for Engine {
                         &target,
                         0,
                     ),
-                )
-                .await;
+                );
+                let cancel_wait = conn_cancel.notified();
+                tokio::pin!(cancel_wait);
+                let connect_res = tokio::select! {
+                    r = connect_fut => Some(r),
+                    _ = &mut cancel_wait => None,
+                };
                 match connect_res {
-                    Ok(Ok((s, chain_label))) => {
+                    None => {
+                        conn_guard.finish(0, 0, "closed", Some("已手动断开".to_string()));
+                        write_inbound_connect_error(inbound_tag, &mut client_stream, false).await;
+                        return Ok(());
+                    }
+                    Some(Ok(Ok((s, chain_label)))) => {
                         self.outbounds.mark_node_success(&top_key);
                         if let Some(ref dname) = top_detour {
                             if !chain_label.starts_with("DIRECT (跳板降级)") {
                                 self.events.resolve_relay_events_for_pair(&top_key, dname);
                             }
                         }
-                        if chain_label != decision.target {
-                            self.update_connection_outbound(id, &chain_label, "active");
-                        }
+                        self.update_connection_outbound(id, &chain_label, "active");
                         s
                     }
-                    Ok(Err(err)) => {
+                    Some(Ok(Err(err))) => {
                         let is_rejected = decision.target == "REJECT";
                         let status_label = if is_rejected {
                             "rejected"
@@ -2491,31 +2701,51 @@ impl InboundDispatcher for Engine {
                             self.outbounds.mark_node_failure(&top_key);
                             "error"
                         };
-                        self.finish_connection_metrics(id, 0, 0, status_label);
+                        conn_guard.finish(
+                            0,
+                            0,
+                            status_label,
+                            Some(truncate_error_summary(&format!("{:#}", err))),
+                        );
                         write_inbound_connect_error(inbound_tag, &mut client_stream, is_rejected)
                             .await;
                         return Err(err).with_context(|| {
                             format!("通过 '{}' 连接目标 '{}' 失败", decision.target, target)
                         });
                     }
-                    Err(_) => {
+                    Some(Err(_)) => {
                         self.outbounds.mark_node_failure(&top_key);
-                        self.finish_connection_metrics(id, 0, 0, "error");
+                        conn_guard.finish(0, 0, "error", Some("远端建连握手超时 (12s)".to_string()));
                         write_inbound_connect_error(inbound_tag, &mut client_stream, false).await;
                         bail!("通过 '{}' 连接目标 '{}' 握手超时", decision.target, target);
                     }
                 }
             } else {
-                self.finish_connection_metrics(id, 0, 0, "error");
+                conn_guard.finish(
+                    0,
+                    0,
+                    "error",
+                    Some(format!("未找到顶层节点或订阅: {}", decision.target)),
+                );
                 write_inbound_connect_error(inbound_tag, &mut client_stream, false).await;
                 bail!("未找到顶层节点或订阅: '{}'", decision.target);
             };
+
+        if conn_cancelled.load(Ordering::SeqCst) {
+            conn_guard.finish(0, 0, "closed", Some("已手动断开".to_string()));
+            return Ok(());
+        }
 
         // Send HTTP CONNECT `200 Connection Established` or SOCKS5 `0x05 0x00` ONLY AFTER
         // the upstream tunnel is genuinely established so downstream proxies (e.g. Surge) never
         // see false-positive `200 OK` followed by abrupt EOF when an outbound dial fails.
         if let Err(e) = write_inbound_connect_success(inbound_tag, &mut client_stream).await {
-            self.finish_connection_metrics(id, 0, 0, "error");
+            conn_guard.finish(
+                0,
+                0,
+                "error",
+                Some(truncate_error_summary(&format!("入站响应失败: {}", e))),
+            );
             return Err(e.into());
         }
 
@@ -2534,24 +2764,39 @@ impl InboundDispatcher for Engine {
             self.dialer.current_bound_ipv4()
         };
 
-        self.active_conns.fetch_add(1, Ordering::Relaxed);
-        let relay_fut = relay_bidirectional_counted(
+        let cancel_notified = conn_cancel.notified();
+        tokio::pin!(cancel_notified);
+        if conn_cancelled.load(Ordering::SeqCst) {
+            conn_guard.finish(0, 0, "closed", Some("已手动断开".to_string()));
+            return Ok(());
+        }
+
+        let relay_fut = relay_bidirectional_counted_with_conn(
             &mut client_stream,
             &mut remote_stream,
             &self.upload_total,
             &self.download_total,
+            Some(conn_up.as_ref()),
+            Some(conn_down.as_ref()),
             Duration::from_secs(15),
         );
+        tokio::pin!(relay_fut);
 
-        let relay_res = if let Some(expected_ip) = bound_local_ipv4 {
+        enum RelayOutcome {
+            Done(std::result::Result<(u64, u64), (std::io::Error, u64, u64)>),
+            ManualClose,
+        }
+
+        let outcome = if let Some(expected_ip) = bound_local_ipv4 {
             let mut net_watch = tokio::time::interval(Duration::from_secs(2));
             net_watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             // Consume initial immediate tick
             net_watch.tick().await;
-            tokio::pin!(relay_fut);
             loop {
                 tokio::select! {
-                    res = &mut relay_fut => break res,
+                    biased;
+                    _ = &mut cancel_notified => break RelayOutcome::ManualClose,
+                    res = &mut relay_fut => break RelayOutcome::Done(res),
                     _ = net_watch.tick() => {
                         if !host_still_owns_ipv4(expected_ip) {
                             let _ = self.dialer.refresh_physical_interface();
@@ -2559,33 +2804,62 @@ impl InboundDispatcher for Engine {
                                 "检测到物理网卡原 IP ({}) 已失效或断连，主动回收僵尸长连接 #{} ({})",
                                 expected_ip, id, target
                             );
-                            break Err((
+                            break RelayOutcome::Done(Err((
                                 std::io::Error::new(
                                     std::io::ErrorKind::AddrNotAvailable,
                                     format!("本地网卡 IP {} 已变更或断连", expected_ip),
                                 ),
-                                0,
-                                0,
-                            ));
+                                conn_up.load(Ordering::Relaxed),
+                                conn_down.load(Ordering::Relaxed),
+                            )));
                         }
                     }
                 }
             }
         } else {
-            relay_fut.await
+            tokio::select! {
+                biased;
+                _ = &mut cancel_notified => RelayOutcome::ManualClose,
+                res = &mut relay_fut => RelayOutcome::Done(res),
+            }
         };
-        self.active_conns.fetch_sub(1, Ordering::Relaxed);
 
-        match relay_res {
-            Ok((up, down)) => {
-                self.finish_connection_metrics(id, up, down, "closed");
+        match outcome {
+            RelayOutcome::ManualClose => {
+                let up = conn_up.load(Ordering::Relaxed);
+                let down = conn_down.load(Ordering::Relaxed);
+                conn_guard.finish(up, down, "closed", Some("已手动断开".to_string()));
                 Ok(())
             }
-            Err((e, up, down)) => {
-                self.finish_connection_metrics(id, up, down, "error");
+            RelayOutcome::Done(Ok((up, down))) => {
+                conn_guard.finish(up, down, "closed", None);
+                Ok(())
+            }
+            RelayOutcome::Done(Err((e, up, down))) => {
+                conn_guard.finish(
+                    up,
+                    down,
+                    "error",
+                    Some(truncate_error_summary(&e.to_string())),
+                );
                 Err(e.into())
             }
         }
+    }
+}
+
+fn truncate_error_summary(raw: &str) -> String {
+    let cleaned = raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ");
+    let chars: Vec<char> = cleaned.chars().collect();
+    if chars.len() > 160 {
+        format!("{}…", chars[..160].iter().collect::<String>())
+    } else {
+        cleaned
     }
 }
 
@@ -2674,6 +2948,7 @@ impl TransferHalf {
         reader: &mut R,
         writer: &mut W,
         global_counter: &AtomicU64,
+        conn_counter: Option<&AtomicU64>,
         made_progress: &mut bool,
     ) -> std::task::Poll<std::io::Result<()>>
     where
@@ -2703,6 +2978,9 @@ impl TransferHalf {
                         self.need_flush = true;
                         self.transferred += n as u64;
                         global_counter.fetch_add(n as u64, Ordering::Relaxed);
+                        if let Some(cc) = conn_counter {
+                            cc.fetch_add(n as u64, Ordering::Relaxed);
+                        }
                         *made_progress = true;
                     }
                 }
@@ -2801,6 +3079,31 @@ where
     A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + ?Sized,
     B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + ?Sized,
 {
+    relay_bidirectional_counted_with_conn(
+        client,
+        remote,
+        global_up,
+        global_down,
+        None,
+        None,
+        half_close_idle_timeout,
+    )
+    .await
+}
+
+pub async fn relay_bidirectional_counted_with_conn<A, B>(
+    client: &mut A,
+    remote: &mut B,
+    global_up: &AtomicU64,
+    global_down: &AtomicU64,
+    conn_up: Option<&AtomicU64>,
+    conn_down: Option<&AtomicU64>,
+    half_close_idle_timeout: Duration,
+) -> std::result::Result<(u64, u64), (std::io::Error, u64, u64)>
+where
+    A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + ?Sized,
+    B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + ?Sized,
+{
     use std::future::Future;
     use std::pin::Pin;
     use std::task::Poll;
@@ -2812,12 +3115,26 @@ where
     let res = std::future::poll_fn(|cx| {
         let mut made_progress = false;
 
-        let a_poll = c_to_r.poll_transfer(cx, client, remote, global_up, &mut made_progress);
+        let a_poll = c_to_r.poll_transfer(
+            cx,
+            client,
+            remote,
+            global_up,
+            conn_up,
+            &mut made_progress,
+        );
         if let Poll::Ready(Err(e)) = a_poll {
             return Poll::Ready(Err(e));
         }
 
-        let b_poll = r_to_c.poll_transfer(cx, remote, client, global_down, &mut made_progress);
+        let b_poll = r_to_c.poll_transfer(
+            cx,
+            remote,
+            client,
+            global_down,
+            conn_down,
+            &mut made_progress,
+        );
         if let Poll::Ready(Err(e)) = b_poll {
             return Poll::Ready(Err(e));
         }
