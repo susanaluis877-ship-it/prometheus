@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio_rustls::TlsConnector;
-use tracing::debug;
+use tracing::{debug, warn};
 use url::Url;
 
 #[derive(Debug, Clone)]
@@ -765,6 +765,40 @@ fn lookup_interface_gateway_v4(iface_name: &str) -> Option<IpAddr> {
     None
 }
 
+/// macOS `/sbin/route` frequently exits with status code `0` even when writing to the kernel
+/// routing socket fails (e.g. `route: writing to routing socket: not in table` or `File exists`).
+/// Inspecting stderr/stdout ensures failed `add`/`change` calls never masquerade as success.
+pub fn route_output_has_error(stderr: &str, stdout: &str) -> bool {
+    for text in [stderr, stdout] {
+        for line in text.lines() {
+            let lower = line.trim().to_ascii_lowercase();
+            if lower.starts_with("route:")
+                || lower.contains("writing to routing socket:")
+                || lower.contains("not in table")
+                || lower.contains("file exists")
+                || lower.contains("bad address")
+                || lower.contains("bad value")
+                || lower.contains("must be root")
+                || lower.contains("network is unreachable")
+                || lower.contains("invalid argument")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "macos")]
+fn route_cmd_succeeded(output: &std::process::Output) -> bool {
+    if !output.status.success() {
+        return false;
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    !route_output_has_error(&stderr, &stdout)
+}
+
 /// Ensures macOS `RTF_IFSCOPE` (`-ifscope`) routes exist on `iface_name` for `default`, `0.0.0.0/1`,
 /// and `128.0.0.0/1` so `IP_BOUND_IF` sockets never fail with `Errno 51: Network is unreachable`
 /// when unscoped `/1` TUN split routes are active in the XNU radix table.
@@ -782,38 +816,16 @@ pub fn ensure_macos_ifscope_routes(iface_name: &str, gateway: Option<IpAddr>) {
             });
 
         for dest in ["default", "0.0.0.0/1", "128.0.0.0/1"] {
-            if let Some(ref gw) = gw_v4 {
-                // Try `change` FIRST so repeated calls update in place instead of creating duplicate `-ifscope` routes
-                let change_ok = Command::new("route")
-                    .args(["-n", "change", "-net", "-ifscope", iface_name, dest, gw])
-                    .output()
-                    .map(|o| o.status.success())
-                    .unwrap_or(false);
-                if !change_ok {
-                    let _ = Command::new("route")
-                        .args(["-n", "add", "-net", "-ifscope", iface_name, dest, gw])
-                        .output();
-                }
-            } else {
-                let change_ok = Command::new("route")
-                    .args([
-                        "-n",
-                        "change",
-                        "-net",
-                        "-ifscope",
-                        iface_name,
-                        dest,
-                        "-interface",
-                        iface_name,
-                    ])
-                    .output()
-                    .map(|o| o.status.success())
-                    .unwrap_or(false);
-                if !change_ok {
-                    let _ = Command::new("route")
+            let run_route = |verb: &str| -> std::io::Result<std::process::Output> {
+                if let Some(ref gw) = gw_v4 {
+                    Command::new("route")
+                        .args(["-n", verb, "-net", "-ifscope", iface_name, dest, gw])
+                        .output()
+                } else {
+                    Command::new("route")
                         .args([
                             "-n",
-                            "add",
+                            verb,
                             "-net",
                             "-ifscope",
                             iface_name,
@@ -821,7 +833,47 @@ pub fn ensure_macos_ifscope_routes(iface_name: &str, gateway: Option<IpAddr>) {
                             "-interface",
                             iface_name,
                         ])
-                        .output();
+                        .output()
+                }
+            };
+
+            // Try `add` first so missing `-ifscope` routes are guaranteed to be created;
+            // fall back to `change` when an existing scoped entry triggers `File exists`,
+            // and finally `delete` + `add` if gateway/flag shape changed.
+            let add_ok = run_route("add")
+                .map(|o| route_cmd_succeeded(&o))
+                .unwrap_or(false);
+            if add_ok {
+                continue;
+            }
+            let change_ok = run_route("change")
+                .map(|o| route_cmd_succeeded(&o))
+                .unwrap_or(false);
+            if change_ok {
+                continue;
+            }
+            let _ = Command::new("route")
+                .args(["-n", "delete", "-net", "-ifscope", iface_name, dest])
+                .output();
+            match run_route("add") {
+                Ok(out) if route_cmd_succeeded(&out) => {}
+                Ok(out) => {
+                    let err_txt = String::from_utf8_lossy(&out.stderr);
+                    let out_txt = String::from_utf8_lossy(&out.stdout);
+                    warn!(
+                        "设置物理网卡 {} 的 -ifscope 路由 {} (gw={:?}) 失败: stderr='{}' stdout='{}'",
+                        iface_name,
+                        dest,
+                        gw_v4,
+                        err_txt.trim(),
+                        out_txt.trim()
+                    );
+                }
+                Err(e) => {
+                    warn!(
+                        "执行 route 设置 {} 的 -ifscope 路由 {} 失败: {}",
+                        iface_name, dest, e
+                    );
                 }
             }
         }
@@ -1060,15 +1112,44 @@ pub fn lookup_macos_route_if_index(dst_v4: Ipv4Addr) -> Option<u32> {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn test_route_output_error_detection_handles_macos_zero_exit_failures() {
+        assert!(route_output_has_error(
+            "route: writing to routing socket: not in table\n",
+            ""
+        ));
+        assert!(route_output_has_error(
+            "route: writing to routing socket: File exists\n",
+            "add net 0.0.0.0: gateway 192.168.1.2: File exists\n"
+        ));
+        assert!(route_output_has_error("route: bad address: invalid\n", ""));
+        assert!(!route_output_has_error(
+            "",
+            "add net 0.0.0.0: gateway 192.168.1.2 scope en1\n"
+        ));
+        assert!(!route_output_has_error(
+            "",
+            "change net 128.0.0.0: gateway 192.168.1.2 scope en1\n"
+        ));
+    }
+
+    #[cfg(target_os = "macos")]
     #[test]
     fn test_macos_pf_route_rtm_get_lookup() {
         // Pure read-only kernel routing query (does not touch any interface or active TUN)
         let lo_idx = lookup_macos_route_if_index(Ipv4Addr::LOCALHOST).expect("route to 127.0.0.1");
         assert!(lo_idx > 0);
         assert!(is_loopback_if_index(lo_idx));
+
+        // Verify real macOS `/sbin/route` zero-exit `not in table` error is caught by `route_cmd_succeeded`
+        let out = Command::new("route")
+            .args(["-n", "get", "-ifscope", "lo0", "198.51.100.1"])
+            .output()
+            .expect("invoke macOS route get");
+        assert!(!route_cmd_succeeded(&out));
     }
 }

@@ -1,6 +1,7 @@
 use anyhow::{anyhow, bail, Context, Result};
 use core_outbound::dialer::{
-    detect_macos_default_interface, ensure_macos_ifscope_routes, PhysicalInterface,
+    detect_macos_default_interface, ensure_macos_ifscope_routes, route_output_has_error,
+    PhysicalInterface,
 };
 use ipnet::Ipv4Net;
 use parking_lot::Mutex;
@@ -999,14 +1000,21 @@ fn run_cmd(bin: &str, args: &[&str]) -> Result<()> {
         .args(args)
         .output()
         .with_context(|| format!("执行命令失败: {} {:?}", bin, args))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let route_err = bin == "route" && route_output_has_error(&stderr, &stdout);
+    if !output.status.success() || route_err {
+        let detail = if !stderr.trim().is_empty() {
+            stderr.trim()
+        } else {
+            stdout.trim()
+        };
         return Err(anyhow!(
             "命令 `{} {}` 退出码 {:?}: {}",
             bin,
             args.join(" "),
             output.status.code(),
-            stderr.trim()
+            detail
         ));
     }
     Ok(())
