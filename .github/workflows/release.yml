@@ -1,10 +1,14 @@
 name: Release
 
+# Manual trigger only: releases are normally built locally (sanitized) and published directly
+# to GitHub Releases; avoiding automatic `push: tags` prevents CI from overwriting published assets.
 on:
-  push:
-    tags:
-      - "v*"
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build & publish (e.g. v0.1.0-beta.18; defaults to current ref)"
+        required: false
+        type: string
 
 permissions:
   contents: write
@@ -43,7 +47,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          TAG="${GITHUB_REF_NAME}"
+          TAG="${{ inputs.tag || github.ref_name }}"
           APP_PATH="target/release/bundle/macos/Prometheus.app"
           mkdir -p dist-release dmg-staging
 
@@ -71,14 +75,15 @@ jobs:
           cat dist-release/SHA256SUMS.txt
 
       - name: Create GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(inputs.tag || github.ref_name, 'v')
         uses: softprops/action-gh-release@v2
         with:
-          name: "Prometheus ${{ github.ref_name }}"
-          prerelease: ${{ contains(github.ref_name, '-') }}
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          name: "Prometheus ${{ inputs.tag || github.ref_name }}"
+          prerelease: ${{ contains(inputs.tag || github.ref_name, '-') }}
           generate_release_notes: true
           body: |
-            ## Prometheus ${{ github.ref_name }} (Beta)
+            ## Prometheus ${{ inputs.tag || github.ref_name }} (Beta)
 
             基于 **Rust + Tauri v2** 构建的高性能桌面网络路由与分流客户端首个 Beta 预发布版本。
 
