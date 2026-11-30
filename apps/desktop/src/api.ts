@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { fmt, getMessages } from "./i18n";
 import type {
   AppConfig,
   BuiltinRulesConfig,
@@ -52,7 +53,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
         // ignore
       }
       throw new ApiClientError(
-        payload.error || `请求失败 (${ipcRes.status})`,
+        payload.error || fmt(getMessages().common.requestFailed, { status: ipcRes.status }),
         payload.code
       );
     }
@@ -72,7 +73,10 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     } catch {
       // ignore
     }
-    throw new ApiClientError(payload.error || `请求失败 (${res.status})`, payload.code);
+    throw new ApiClientError(
+      payload.error || fmt(getMessages().common.requestFailed, { status: res.status }),
+      payload.code
+    );
   }
   return res.json() as Promise<T>;
 }
@@ -97,7 +101,7 @@ export const api = {
         service_needs_repair: false,
         app_path: "/Applications/Prometheus.app",
         can_install: false,
-        block_reason: "仅在桌面端运行时可用",
+        block_reason: getMessages().common.desktopOnly,
       };
     }
     return invoke<SystemServiceStatus>("get_system_service_status");

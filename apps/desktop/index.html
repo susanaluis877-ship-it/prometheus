@@ -18,6 +18,14 @@
               window.matchMedia &&
               window.matchMedia("(prefers-color-scheme: dark)").matches);
           document.documentElement.classList.toggle("dark", isDark);
+          var langPref = localStorage.getItem("prometheus-language") || "system";
+          var resolvedLang =
+            langPref === "zh-CN" || langPref === "en"
+              ? langPref
+              : ((navigator.language || "en").toLowerCase().indexOf("zh") === 0
+                  ? "zh-CN"
+                  : "en");
+          document.documentElement.lang = resolvedLang;
         } catch (_) {}
       })();
     </script>

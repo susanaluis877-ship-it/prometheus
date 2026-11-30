@@ -32,6 +32,17 @@ import {
 } from "lucide-react";
 import { api, ApiClientError, DAEMON_WS } from "./api";
 import {
+  countryNameShort,
+  fmt as i18nFmt,
+  formatCountry,
+  getMessages,
+  localizeDaemonText,
+  localizeUpdateProgress,
+  SUPPORTED_LANGUAGES,
+  useI18n,
+  type ResolvedLocale,
+} from "./i18n";
+import {
   formatLatencyTooltip,
   LATENCY_MODE_EVENT,
   LATENCY_MODE_STORAGE_KEY,
@@ -65,47 +76,6 @@ type ThemeMode = "light" | "dark" | "system";
 type SelectedPeer = { kind: "sub"; id: string } | { kind: "node"; name: string };
 
 const THEME_STORAGE_KEY = "prometheus-theme";
-
-const COUNTRY_LABELS: Record<string, string> = {
-  HK: "香港",
-  TW: "台湾",
-  JP: "日本",
-  SG: "新加坡",
-  KR: "韩国",
-  US: "美国",
-  CA: "加拿大",
-  GB: "英国",
-  DE: "德国",
-  FR: "法国",
-  NL: "荷兰",
-  IT: "意大利",
-  CH: "瑞士",
-  RU: "俄罗斯",
-  UA: "乌克兰",
-  TR: "土耳其",
-  AU: "澳大利亚",
-  IN: "印度",
-  MY: "马来西亚",
-  TH: "泰国",
-  VN: "越南",
-  PH: "菲律宾",
-  ID: "印尼",
-  BR: "巴西",
-  KZ: "哈萨克",
-  CN: "中国",
-};
-
-function formatCountry(cc?: string | null): string {
-  if (!cc) return "";
-  const up = cc.toUpperCase();
-  return COUNTRY_LABELS[up] ? `${COUNTRY_LABELS[up]} · ${up}` : up;
-}
-
-function countryNameShort(cc: string): string {
-  const up = cc.toUpperCase();
-  if (up === "OTHER") return "其他";
-  return COUNTRY_LABELS[up] ?? up;
-}
 
 const REGION_PRIORITY_ORDER = [
   "HK",
@@ -163,7 +133,8 @@ export interface SubRegionGroup {
 function groupSubNodesByRegion(
   sub: SubscriptionConfig,
   telemetry?: Record<string, NodeRuntimeTelemetry>,
-  latencyMode: LatencyDisplayMode = "balanced"
+  latencyMode: LatencyDisplayMode = "balanced",
+  locale?: ResolvedLocale
 ): SubRegionGroup[] {
   const buckets = new Map<string, EnrichedSubNode[]>();
 
@@ -203,7 +174,7 @@ function groupSubNodesByRegion(
       list.find((x) => x.latencyMs != null)?.latencyMs ?? null;
     groups.push({
       code,
-      label: countryNameShort(code),
+      label: countryNameShort(code, locale),
       nodes: list,
       bestLatencyMs,
     });
@@ -223,11 +194,18 @@ function groupSubNodesByRegion(
   return groups;
 }
 
-function formatSubRuleTargetLabel(ir: SubInternalRule): string {
-  if (ir.target === "AUTO") return "全订阅 · 自动最快";
+function formatSubRuleTargetLabel(
+  ir: SubInternalRule,
+  locale?: ResolvedLocale
+): string {
+  const ob = getMessages(locale).outbounds;
+  if (ir.target === "AUTO") return ob.subTargetAllAuto;
   if (ir.target.startsWith("REGION:")) {
     const cc = ir.target.slice("REGION:".length).toUpperCase();
-    return `${countryNameShort(cc)} (${cc}) · 自动最快`;
+    return i18nFmt(ob.subTargetRegionAuto, {
+      region: countryNameShort(cc, locale),
+      code: cc,
+    });
   }
   return ir.target_country ? `[${ir.target_country}] ${ir.target}` : ir.target;
 }
@@ -253,8 +231,8 @@ function getConnProcessKey(c: ConnectionRecord): string {
   return name && name.length > 0 ? name : UNKNOWN_PROCESS_KEY;
 }
 
-function getProcessDisplayName(key: string): string {
-  return key === UNKNOWN_PROCESS_KEY ? "未知 / 系统进程" : key;
+function getProcessDisplayName(key: string, locale?: ResolvedLocale): string {
+  return key === UNKNOWN_PROCESS_KEY ? getMessages(locale).common.unknownProcess : key;
 }
 
 interface ProcessTrafficSummary {
@@ -401,17 +379,21 @@ function formatConnDuration(startMs: number, endMs?: number | null, nowMs?: numb
   return `${hrs}h ${remMins.toString().padStart(2, "0")}m`;
 }
 
-function getConnectionStatusMeta(status: string): {
+function getConnectionStatusMeta(
+  status: string,
+  locale?: ResolvedLocale
+): {
   label: string;
   dotColor: string;
   textColor: string;
   pillClass: string;
   pulse: boolean;
 } {
+  const st = getMessages(locale).status;
   switch (status) {
     case "active":
       return {
-        label: "活跃中",
+        label: st.active,
         dotColor: "var(--ok-text)",
         textColor: "var(--ok-text)",
         pillClass: "cl-pill-ok",
@@ -419,7 +401,7 @@ function getConnectionStatusMeta(status: string): {
       };
     case "connecting":
       return {
-        label: "握手中",
+        label: st.connecting,
         dotColor: "var(--accent)",
         textColor: "var(--accent-text)",
         pillClass: "cl-pill-accent",
@@ -427,7 +409,7 @@ function getConnectionStatusMeta(status: string): {
       };
     case "rejected":
       return {
-        label: "已拦截",
+        label: st.rejected,
         dotColor: "var(--danger-text)",
         textColor: "var(--danger-text)",
         pillClass: "cl-pill-danger",
@@ -435,7 +417,7 @@ function getConnectionStatusMeta(status: string): {
       };
     case "error":
       return {
-        label: "失败",
+        label: st.error,
         dotColor: "var(--danger-text)",
         textColor: "var(--danger-text)",
         pillClass: "cl-pill-danger",
@@ -443,7 +425,7 @@ function getConnectionStatusMeta(status: string): {
       };
     default:
       return {
-        label: "已关闭",
+        label: st.closed,
         dotColor: "var(--text-muted)",
         textColor: "var(--text-secondary)",
         pillClass: "cl-pill",
@@ -463,31 +445,35 @@ function formatCompactProcessPath(procPath?: string | null): string {
   return procPath;
 }
 
-function formatMatchedRuleShort(rawRule: string): string {
+function formatMatchedRuleShort(
+  rawRule: string,
+  locale?: ResolvedLocale
+): string {
+  const mr = getMessages(locale).matchedRule;
   const trimmed = rawRule.trim();
   if (trimmed.startsWith("[内置]")) {
-    if (trimmed.includes("PRIVATE-NET")) return "内置 · 局域网直连";
-    if (trimmed.includes("CATEGORY-ADS")) return "内置 · 广告拦截";
-    if (trimmed.includes("APPLE-CN")) return "内置 · Apple大陆直连";
-    if (trimmed.includes("GEOSITE,CN")) return "内置 · 大陆域名直连";
-    if (trimmed.includes("GEOIP,CN")) return "内置 · 大陆IP直连";
-    if (trimmed.includes("PROTOCOL,QUIC")) return "内置 · QUIC阻断";
+    if (trimmed.includes("PRIVATE-NET")) return mr.builtinPrivate;
+    if (trimmed.includes("CATEGORY-ADS")) return mr.builtinAds;
+    if (trimmed.includes("APPLE-CN")) return mr.builtinAppleCn;
+    if (trimmed.includes("GEOSITE,CN")) return mr.builtinGeositeCn;
+    if (trimmed.includes("GEOIP,CN")) return mr.builtinGeoipCn;
+    if (trimmed.includes("PROTOCOL,QUIC")) return mr.builtinQuic;
     return trimmed;
   }
   if (trimmed.startsWith("FINAL,") || trimmed.startsWith("MATCH,")) {
-    return "FINAL · 默认兜底";
+    return mr.final;
   }
   if (trimmed.startsWith("LOOPBACK")) {
-    return "LOOPBACK · 本机直连";
+    return mr.loopback;
   }
   if (trimmed.startsWith("PROXY-SERVER-BYPASS")) {
-    return "BYPASS · 节点地址保护";
+    return mr.bypass;
   }
   if (trimmed.startsWith("STALE-FAKEIP")) {
-    return "FAKE-IP · 快速重解析";
+    return mr.fakeIp;
   }
-  if (trimmed === "MODE:GLOBAL") return "全局代理模式";
-  if (trimmed === "MODE:DIRECT") return "全局直连模式";
+  if (trimmed === "MODE:GLOBAL") return mr.modeGlobal;
+  if (trimmed === "MODE:DIRECT") return mr.modeDirect;
 
   const parts = trimmed.split(",").map((s) => s.trim());
   if (parts.length >= 3) {
@@ -513,58 +499,44 @@ const DEFAULT_BUILTIN_RULES: BuiltinRulesConfig = {
 const BUILTIN_RULE_ITEMS: ReadonlyArray<{
   key: keyof BuiltinRulesConfig;
   priority: number;
-  title: string;
   expr: string;
   target: "DIRECT" | "REJECT";
-  description: string;
 }> = [
   {
     key: "private_direct",
     priority: 1,
-    title: "局域网与私有地址直连",
     expr: "PRIVATE-NET",
     target: "DIRECT",
-    description: "覆盖内网私有网段与 .local 域名，保障局域网设备、NAS 与路由器直连互通",
   },
   {
     key: "reject_ads",
     priority: 2,
-    title: "广告与追踪域名拦截",
     expr: "GEOSITE,CATEGORY-ADS",
     target: "REJECT",
-    description: "在连接建立前静默阻断常见网页广告、移动 SDK 埋点与遥测追踪域名",
   },
   {
     key: "apple_cn_direct",
     priority: 3,
-    title: "Apple 大陆 CDN 服务直连",
     expr: "GEOSITE,APPLE-CN",
     target: "DIRECT",
-    description: "加速 App Store 与系统更新下载，不影响 Apple Intelligence 等海外服务",
   },
   {
     key: "geosite_cn_direct",
     priority: 4,
-    title: "中国大陆常见域名直连",
     expr: "GEOSITE,CN",
     target: "DIRECT",
-    description: "匹配 .cn 及大陆权威白名单域名（零 DNS 查询），其余域名交由自定义规则",
   },
   {
     key: "geoip_cn_direct",
     priority: 5,
-    title: "中国大陆 IP 网段直连",
     expr: "GEOIP,CN · no-resolve",
     target: "DIRECT",
-    description: "仅对纯 IP 请求匹配大陆网段，对域名请求绝不触发本地 DNS 解析",
   },
   {
     key: "block_quic",
     priority: 6,
-    title: "QUIC (UDP 443) 阻断降级",
     expr: "PROTOCOL,QUIC",
     target: "REJECT",
-    description: "TUN 模式下拦截 UDP 443 握手，促使浏览器平滑回退至受控的 TCP HTTPS",
   },
 ];
 
@@ -611,6 +583,7 @@ function applyResolvedDomTheme(isDark: boolean) {
 }
 
 export default function App() {
+  const { locale, m, fmt } = useI18n();
   const [themeMode, setThemeMode] = useState<ThemeMode>(() => {
     const saved = localStorage.getItem(THEME_STORAGE_KEY);
     if (saved === "light" || saved === "dark" || saved === "system") return saved;
@@ -1016,7 +989,7 @@ export default function App() {
         const spd = processSpeedMap[key];
         entry = {
           key,
-          label: getProcessDisplayName(key),
+          label: getProcessDisplayName(key, locale),
           samplePath: c.process_path ?? null,
           totalCount: 0,
           activeCount: 0,
@@ -1051,7 +1024,7 @@ export default function App() {
       if (a.totalCount !== b.totalCount) return b.totalCount - a.totalCount;
       return a.label.localeCompare(b.label);
     });
-  }, [connections, processSpeedMap]);
+  }, [connections, processSpeedMap, locale]);
 
   const selectedProcessSummary = useMemo<ProcessTrafficSummary | null>(() => {
     if (connProcessFilter === "all") return null;
@@ -1059,7 +1032,7 @@ export default function App() {
     if (found) return found;
     return {
       key: connProcessFilter,
-      label: getProcessDisplayName(connProcessFilter),
+      label: getProcessDisplayName(connProcessFilter, locale),
       samplePath: null,
       totalCount: 0,
       activeCount: 0,
@@ -1069,7 +1042,7 @@ export default function App() {
       upBps: 0,
       downBps: 0,
     };
-  }, [connProcessFilter, processSummaries]);
+  }, [connProcessFilter, processSummaries, locale]);
 
   const totalLiveConnCount = useMemo(
     () => connections.reduce((acc, c) => acc + (isConnectionLive(c.status) ? 1 : 0), 0),
@@ -1120,14 +1093,16 @@ export default function App() {
         c.destination.toLowerCase().includes(q) ||
         (c.resolved_ip ?? "").toLowerCase().includes(q) ||
         c.outbound.toLowerCase().includes(q) ||
+        localizeDaemonText(c.outbound, locale).toLowerCase().includes(q) ||
         c.matched_rule.toLowerCase().includes(q) ||
         (c.process_name ?? "").toLowerCase().includes(q) ||
         (c.process_path ?? "").toLowerCase().includes(q) ||
         (c.error_message ?? "").toLowerCase().includes(q) ||
-        getConnectionStatusMeta(c.status).label.includes(q)
+        localizeDaemonText(c.error_message, locale).toLowerCase().includes(q) ||
+        getConnectionStatusMeta(c.status, locale).label.toLowerCase().includes(q)
       );
     });
-  }, [processScopedConnections, connFilter, connStatusFilter]);
+  }, [processScopedConnections, connFilter, connStatusFilter, locale]);
 
   const handleCloseConnection = useCallback(
     async (conn: ConnectionRecord) => {
@@ -1137,9 +1112,9 @@ export default function App() {
         const res = await api.closeConnection(conn.id);
         const host = splitDestinationHostPort(conn.destination).host;
         if (res.closed) {
-          notify("ok", `已断开连接 ${host}`);
+          notify("ok", fmt(m.toasts.disconnectedHost, { host }));
         } else {
-          notify("ok", `连接 ${host} 已结束`);
+          notify("ok", fmt(m.toasts.connectionEnded, { host }));
         }
       } catch (e: unknown) {
         notify("err", e instanceof Error ? e.message : String(e));
@@ -1147,7 +1122,7 @@ export default function App() {
         setClosingConnId(null);
       }
     },
-    [closingConnId, notify]
+    [closingConnId, notify, fmt, m]
   );
 
   const handleCloseProcessConnections = useCallback(
@@ -1157,7 +1132,7 @@ export default function App() {
         (c) => getConnProcessKey(c) === procKey && isConnectionLive(c.status)
       );
       if (targets.length === 0) {
-        notify("ok", `${procLabel} 当前没有活跃连接`);
+        notify("ok", fmt(m.toasts.processNoActive, { label: procLabel }));
         return;
       }
       setClosingProcessConns(true);
@@ -1169,8 +1144,8 @@ export default function App() {
         notify(
           "ok",
           closedCount > 0
-            ? `已断开 ${procLabel} 的 ${closedCount} 条活动连接`
-            : `${procLabel} 的活动连接已结束`
+            ? fmt(m.toasts.disconnectedProcessCount, { label: procLabel, count: closedCount })
+            : fmt(m.toasts.processActiveEnded, { label: procLabel })
         );
       } catch (e: unknown) {
         notify("err", e instanceof Error ? e.message : String(e));
@@ -1178,7 +1153,7 @@ export default function App() {
         setClosingProcessConns(false);
       }
     },
-    [closingProcessConns, connections, notify]
+    [closingProcessConns, connections, notify, fmt, m]
   );
 
   const handleCloseAllConnections = useCallback(async () => {
@@ -1189,15 +1164,15 @@ export default function App() {
       notify(
         "ok",
         res.closed_count > 0
-          ? `已断开 ${res.closed_count} 条活动连接`
-          : "当前没有正在活动的连接"
+          ? fmt(m.toasts.disconnectedAllCount, { count: res.closed_count })
+          : m.toasts.noActiveConnections
       );
     } catch (e: unknown) {
       notify("err", e instanceof Error ? e.message : String(e));
     } finally {
       setClosingAllConns(false);
     }
-  }, [closingAllConns, notify]);
+  }, [closingAllConns, notify, fmt, m]);
 
   const effectiveAllowLan = useMemo(() => {
     if (status?.allow_lan !== undefined) return status.allow_lan;
@@ -1220,7 +1195,9 @@ export default function App() {
           : "";
       notify(
         "ok",
-        next ? `已开启局域网连接${addrHint}` : "已关闭局域网连接（仅限本机访问）"
+        next
+          ? fmt(m.toasts.lanEnabledWithAddr, { hint: addrHint })
+          : m.toasts.lanDisabled
       );
     } catch (e: unknown) {
       if (config && e instanceof ApiClientError && e.message.includes("404")) {
@@ -1235,10 +1212,7 @@ export default function App() {
           });
           setConfig(saved);
           setStatus(await api.getStatus());
-          notify(
-            "ok",
-            next ? "已开启局域网连接" : "已关闭局域网连接（仅限本机访问）"
-          );
+          notify("ok", next ? m.toasts.lanEnabled : m.toasts.lanDisabled);
           return;
         } catch (fallbackErr: unknown) {
           notify(
@@ -1260,7 +1234,7 @@ export default function App() {
     try {
       const next = !status.system_proxy_enabled;
       setStatus(await api.setSystemProxy(next));
-      notify("ok", next ? "已开启系统代理" : "已关闭系统代理");
+      notify("ok", next ? m.toasts.sysProxyEnabled : m.toasts.sysProxyDisabled);
     } catch (e: unknown) {
       notify("err", e instanceof Error ? e.message : String(e));
     } finally {
@@ -1274,14 +1248,14 @@ export default function App() {
     const targetEnabled = !status.tun_enabled;
     try {
       setStatus(await api.setTun(targetEnabled));
-      notify("ok", targetEnabled ? "TUN 模式已启动" : "TUN 模式已关闭");
+      notify("ok", targetEnabled ? m.toasts.tunStarted : m.toasts.tunStopped);
     } catch (e: unknown) {
       if (e instanceof ApiClientError && e.code === "REQUIRES_ROOT" && targetEnabled) {
         try {
-          notify("ok", "请在授权窗口输入管理员密码以创建 utun 网卡...");
+          notify("ok", m.toasts.tunAuthPrompt);
           await api.elevateDaemonForTun();
           await refreshAll();
-          notify("ok", "已提权并开启 TUN 模式");
+          notify("ok", m.toasts.tunElevatedStarted);
         } catch (elevErr: unknown) {
           notify("err", elevErr instanceof Error ? elevErr.message : String(elevErr));
         }
@@ -1311,14 +1285,14 @@ export default function App() {
       const [cfg, st] = await Promise.all([api.getConfig(), api.getStatus()]);
       setConfig(cfg);
       setStatus(st);
-      const loc = res.country_code ? ` · ${formatCountry(res.country_code)}` : "";
+      const loc = res.country_code ? ` · ${formatCountry(res.country_code, locale)}` : "";
       const shownMs =
         latencyMode === "real" ? res.real_latency_ms ?? res.latency_ms : res.latency_ms;
       const dualNote =
         res.real_latency_ms != null
           ? latencyMode === "real"
-            ? ` (平衡 ${res.latency_ms} ms)`
-            : ` (真实 ${res.real_latency_ms} ms)`
+            ? fmt(m.latency.pingDualBalanced, { ms: res.latency_ms })
+            : fmt(m.latency.pingDualReal, { ms: res.real_latency_ms })
           : "";
       notify(
         "ok",
@@ -1338,7 +1312,7 @@ export default function App() {
       if (openedPeer?.kind === "node" && openedPeer.name === name) {
         setOpenedPeer(null);
       }
-      notify("ok", `已移除「${name}」`);
+      notify("ok", fmt(m.toasts.nodeRemoved, { name }));
     } catch (e: unknown) {
       notify("err", e instanceof Error ? e.message : String(e));
     }
@@ -1350,14 +1324,14 @@ export default function App() {
   ) => {
     const newName = updatedNode.name.trim();
     if (!newName) {
-      notify("err", "节点名称不能为空");
+      notify("err", m.toasts.nodeNameRequired);
       return;
     }
     const saved = await api.upsertOutbound(originalName, updatedNode);
     setConfig(saved);
     setEvents(await api.getEvents());
     setOpenedPeer({ kind: "node", name: newName });
-    notify("ok", `已保存节点「${newName}」配置`);
+    notify("ok", fmt(m.toasts.nodeSaved, { name: newName }));
   };
 
   const handleSubDetourChange = async (subId: string, detour: string | null) => {
@@ -1366,7 +1340,9 @@ export default function App() {
       setEvents(await api.getEvents());
       notify(
         "ok",
-        detour ? `已设置前置跳板为「${detour}」` : "已关闭前置跳板（恢复本地直连）"
+        detour
+          ? fmt(m.toasts.detourSet, { detour })
+          : m.toasts.detourCleared
       );
     } catch (err: unknown) {
       notify("err", err instanceof Error ? err.message : String(err));
@@ -1381,9 +1357,14 @@ export default function App() {
     setBusyAction(`builtin-${key}`);
     try {
       setConfig(await api.saveBuiltinRules(next));
-      const item = BUILTIN_RULE_ITEMS.find((x) => x.key === key);
-      if (item) {
-        notify("ok", `${next[key] ? "已开启" : "已关闭"}内置规则「${item.title}」`);
+      const meta = m.builtinRules[key];
+      if (meta) {
+        notify(
+          "ok",
+          fmt(next[key] ? m.toasts.builtinEnabled : m.toasts.builtinDisabled, {
+            title: meta.title,
+          })
+        );
       }
     } catch (err: unknown) {
       notify("err", err instanceof Error ? err.message : String(err));
@@ -1399,7 +1380,10 @@ export default function App() {
       setStatus((prev) => (prev ? { ...prev, builtin_ruleset: dbStatus } : prev));
       notify(
         "ok",
-        `权威规则库已更新并校验通过（大陆域名 ${dbStatus.geosite_cn_count.toLocaleString()} 条 · 大陆网段 ${dbStatus.geoip_cn_count.toLocaleString()} 条）`
+        fmt(m.toasts.rulesetUpdated, {
+          domains: dbStatus.geosite_cn_count.toLocaleString(),
+          ips: dbStatus.geoip_cn_count.toLocaleString(),
+        })
       );
     } catch (err: unknown) {
       notify("err", err instanceof Error ? err.message : String(err));
@@ -1414,7 +1398,7 @@ export default function App() {
       const nextEvents = await api.retryRelayEvent(evt.id);
       setEvents(nextEvents);
       setStatus(await api.getStatus());
-      notify("ok", `前置跳板「${evt.failed_node}」已恢复连通，熔断冷却已解除`);
+      notify("ok", fmt(m.toasts.relayRecovered, { node: evt.failed_node }));
     } catch (err: unknown) {
       notify("err", err instanceof Error ? err.message : String(err));
     } finally {
@@ -1437,7 +1421,13 @@ export default function App() {
       const summary = await api.refreshSubscription(subId);
       setConfig(summary.config);
       setEvents(await api.getEvents());
-      notify("ok", `已同步「${summary.subscription.name}」(${summary.imported_nodes} 个节点)`);
+      notify(
+        "ok",
+        fmt(m.toasts.subSynced, {
+          name: summary.subscription.name,
+          count: summary.imported_nodes,
+        })
+      );
     } catch (err: unknown) {
       notify("err", err instanceof Error ? err.message : String(err));
     } finally {
@@ -1453,7 +1443,7 @@ export default function App() {
       if (openedPeer?.kind === "sub" && openedPeer.id === subId) {
         setOpenedPeer(null);
       }
-      notify("ok", `已移除订阅「${subName}」`);
+      notify("ok", fmt(m.toasts.subRemoved, { name: subName }));
     } catch (err: unknown) {
       notify("err", err instanceof Error ? err.message : String(err));
     } finally {
@@ -1470,9 +1460,13 @@ export default function App() {
       const okCount = Object.values(res.results).filter((v) => v !== null).length;
       notify(
         "ok",
-        `探测完成：${okCount}/${Object.keys(res.results).length} 可用${
-          res.winner ? ` · 最快 ${res.winner}` : ""
-        }`
+        fmt(m.toasts.probeFinished, {
+          ok: okCount,
+          total: Object.keys(res.results).length,
+          winner: res.winner
+            ? fmt(m.toasts.probeWinnerSuffix, { winner: res.winner })
+            : "",
+        })
       );
     } catch (err: unknown) {
       notify("err", err instanceof Error ? err.message : String(err));
@@ -1530,7 +1524,7 @@ export default function App() {
     try {
       setConfig(await api.saveSubscriptionRules(activeSub.id, [newRule, ...existing]));
       setSubRulePattern("");
-      notify("ok", "已添加订阅内部二次规则");
+      notify("ok", m.toasts.subRuleAdded);
     } catch (err: unknown) {
       notify("err", err instanceof Error ? err.message : String(err));
     }
@@ -1635,7 +1629,7 @@ export default function App() {
             newIr,
             ...filteredSubRules,
           ]);
-          stage2ToastSuffix = ` → ${formatSubRuleTargetLabel(newIr)}`;
+          stage2ToastSuffix = ` → ${formatSubRuleTargetLabel(newIr, locale)}`;
         } else if (filteredSubRules.length !== (targetSub.internal_rules ?? []).length) {
           latestCfg = await api.saveSubscriptionRules(stage2.subId, filteredSubRules);
         }
@@ -1643,7 +1637,13 @@ export default function App() {
     }
 
     setConfig(latestCfg);
-    notify("ok", `已置顶生效：${formatted}${stage2ToastSuffix}`);
+    notify(
+      "ok",
+      fmt(m.toasts.priorityRulePinned, {
+        rule: formatted,
+        suffix: stage2ToastSuffix,
+      })
+    );
   };
 
   const handleMoveRule = async (index: number, delta: -1 | 1) => {
@@ -1685,7 +1685,7 @@ export default function App() {
   const handleSaveEditRule = async (index: number) => {
     if (!config) return;
     if (!editRuleIsFinal && !editRulePattern.trim()) {
-      notify("err", "规则匹配内容不能为空");
+      notify("err", m.toasts.rulePatternRequired);
       return;
     }
     const formatted = formatTopRule({
@@ -1700,7 +1700,12 @@ export default function App() {
     try {
       setConfig(await api.saveCustomRules(rules));
       setEditingRuleIdx(null);
-      notify("ok", editRuleIsFinal ? `已更新兜底路由为「${editRuleTarget}」` : "规则已更新");
+      notify(
+        "ok",
+        editRuleIsFinal
+          ? fmt(m.toasts.finalRuleUpdated, { target: editRuleTarget })
+          : m.toasts.ruleUpdated
+      );
     } catch (err: unknown) {
       notify("err", err instanceof Error ? err.message : String(err));
     }
@@ -1737,7 +1742,7 @@ export default function App() {
       const res = await api.resolveEventRebind(evt.id, chosen);
       setConfig(res.config);
       setEvents(res.events);
-      notify("ok", `已换绑至「${chosen}」并恢复放行`);
+      notify("ok", fmt(m.toasts.eventRebound, { target: chosen }));
     } catch (err: unknown) {
       notify("err", err instanceof Error ? err.message : String(err));
     } finally {
@@ -1752,9 +1757,9 @@ export default function App() {
       setConfig(res.config);
       setEvents(res.events);
       if (res.chosen_backup) {
-        notify("ok", `已开启同国家自动容灾，当前由「${res.chosen_backup}」接管`);
+        notify("ok", fmt(m.toasts.eventSameRegionOk, { backup: res.chosen_backup }));
       } else {
-        notify("err", "已开启同国家容灾策略，但暂无同地区可用节点");
+        notify("err", m.toasts.eventSameRegionNone);
       }
     } catch (err: unknown) {
       notify("err", err instanceof Error ? err.message : String(err));
@@ -1792,10 +1797,10 @@ export default function App() {
           <nav className="space-y-0.5">
             {(
               [
-                { id: "overview", label: "概览", icon: Layers },
-                { id: "outbounds", label: "节点与订阅", icon: Server },
-                { id: "rules", label: "分流规则", icon: Route },
-                { id: "activity", label: "连接动态", icon: Activity },
+                { id: "overview", label: m.nav.overview, icon: Layers },
+                { id: "outbounds", label: m.nav.outbounds, icon: Server },
+                { id: "rules", label: m.nav.rules, icon: Route },
+                { id: "activity", label: m.nav.activity, icon: Activity },
               ] as const
             ).map((item) => {
               const Icon = item.icon;
@@ -1845,7 +1850,7 @@ export default function App() {
                       : "0 0 0 3px rgba(217, 119, 6, 0.16)",
                   }}
                 />
-                <span>{wsConnected ? "引擎运行中" : "正在重连..."}</span>
+                <span>{wsConnected ? m.nav.engineRunning : m.nav.reconnecting}</span>
               </span>
 
               <span
@@ -1875,7 +1880,7 @@ export default function App() {
             >
               <span className="flex items-center gap-2">
                 <SlidersHorizontal className="h-3.5 w-3.5" />
-                <span>偏好与配置</span>
+                <span>{m.nav.preferences}</span>
               </span>
               {updateInfo?.has_update && (
                 <span
@@ -1885,7 +1890,7 @@ export default function App() {
                     color: "var(--accent)",
                   }}
                 >
-                  新版本
+                  {m.nav.newVersion}
                 </span>
               )}
             </button>
@@ -1893,7 +1898,7 @@ export default function App() {
             <button
               onClick={() => setShowEventsDrawer(true)}
               className="cl-btn-ghost relative p-2"
-              title="容灾事件记录"
+              title={m.nav.eventsTooltip}
             >
               <Bell className="h-4 w-4" />
               {unresolvedEvents.length > 0 && (
@@ -1935,27 +1940,29 @@ export default function App() {
             <div className="mx-auto w-full max-w-4xl space-y-6 pt-2">
               <header className="flex items-baseline justify-between gap-4">
                 <div>
-                  <h2 className="cl-heading text-2xl font-medium">网络概览</h2>
+                  <h2 className="cl-heading text-2xl font-medium">{m.overview.title}</h2>
                   <p className="mt-1 text-xs" style={{ color: "var(--text-secondary)" }}>
-                    本地混合代理监听于{" "}
+                    {m.overview.listeningAt}{" "}
                     <code className="font-mono">
                       {status?.bind_address ?? (effectiveAllowLan ? "0.0.0.0" : "127.0.0.1")}:
                       {status?.mixed_port ?? 7890}
                     </code>
                     {effectiveAllowLan && status?.lan_ip ? (
                       <>
-                        {" · 局域网 "}
+                        {m.overview.lanPrefix}
                         <code className="font-mono">
                           {status.lan_ip}:{status.mixed_port}
                         </code>
                       </>
                     ) : null}
-                    {status?.physical_interface ? ` · 物理出站网卡 ${status.physical_interface}` : ""}
+                    {status?.physical_interface
+                      ? fmt(m.overview.physicalInterface, { iface: status.physical_interface })
+                      : ""}
                   </p>
                 </div>
                 {status?.is_root && (
                   <span className="cl-pill-ok shrink-0 px-2 py-0.5 text-[11px]">
-                    Root 已授权
+                    {m.overview.rootAuthorized}
                   </span>
                 )}
               </header>
@@ -1976,7 +1983,7 @@ export default function App() {
                             style={{ color: "#d97706" }}
                           />
                           <span>
-                            链式代理跳板降级告警 ·{" "}
+                            {m.overview.relayFallbackTitle}{" "}
                             <code className="font-mono">{evt.rule_expr}</code>
                           </span>
                         </div>
@@ -1989,7 +1996,7 @@ export default function App() {
                               borderColor: "rgba(217, 119, 6, 0.28)",
                             }}
                           >
-                            已降级直连 {evt.blocked_hits} 次
+                            {fmt(m.overview.fallbackHits, { count: evt.blocked_hits })}
                           </span>
                         )}
                       </div>
@@ -2008,14 +2015,14 @@ export default function App() {
                           className="cl-btn-primary whitespace-nowrap px-3 py-1.5"
                         >
                           {busyAction === `evt-${evt.id}`
-                            ? "正在探测跳板..."
-                            : `探测并恢复跳板 (${evt.failed_node})`}
+                            ? m.overview.probingRelay
+                            : fmt(m.overview.probeAndRecoverRelay, { node: evt.failed_node })}
                         </button>
                         <button
                           onClick={() => handleDismissEvent(evt.id)}
                           className="cl-btn-secondary whitespace-nowrap px-3 py-1.5"
                         >
-                          已知晓
+                          {m.overview.acknowledge}
                         </button>
                       </div>
                     </div>
@@ -2024,7 +2031,7 @@ export default function App() {
 
                 const sub = subscriptions.find((s) => s.id === evt.subscription_id);
                 const evtGroups = sub
-                  ? groupSubNodesByRegion(sub, status?.node_telemetry, latencyMode)
+                  ? groupSubNodesByRegion(sub, status?.node_telemetry, latencyMode, locale)
                   : [];
                 const defaultFallbackNode =
                   evtGroups
@@ -2045,13 +2052,13 @@ export default function App() {
                           style={{ color: "var(--danger-text)" }}
                         />
                         <span>
-                          订阅「{evt.subscription_name}」节点下线保护 ·{" "}
+                          {fmt(m.overview.subOfflineTitle, { name: evt.subscription_name })}{" "}
                           <code className="font-mono">{evt.rule_expr}</code>
                         </span>
                       </div>
                       {evt.blocked_hits > 0 && (
                         <span className="cl-pill-danger shrink-0 whitespace-nowrap px-2 py-0.5 font-mono text-[10px]">
-                          已拦截 {evt.blocked_hits} 次
+                          {fmt(m.overview.blockedHits, { count: evt.blocked_hits })}
                         </span>
                       )}
                     </div>
@@ -2070,7 +2077,7 @@ export default function App() {
                           onClick={() => handleEventSameRegion(evt)}
                           className="cl-btn-primary whitespace-nowrap px-3 py-1.5"
                         >
-                          自动选同国家节点
+                          {m.overview.autoSameCountry}
                           {evt.expected_country ? ` (${evt.expected_country})` : ""}
                         </button>
                         <select
@@ -2080,7 +2087,7 @@ export default function App() {
                           }
                           className="cl-select max-w-[240px] px-2.5 py-1.5"
                         >
-                          <option value="AUTO">自动最快 (AUTO)</option>
+                          <option value="AUTO">{m.overview.autoFastestOption}</option>
                           {evtGroups.map((rg) => (
                             <optgroup
                               key={rg.code}
@@ -2102,7 +2109,7 @@ export default function App() {
                           onClick={() => handleEventRebind(evt)}
                           className="cl-btn-secondary whitespace-nowrap px-3 py-1.5"
                         >
-                          换绑此节点
+                          {m.overview.rebindNode}
                         </button>
                       </div>
                     )}
@@ -2116,30 +2123,30 @@ export default function App() {
                 <div className="p-5" style={{ borderColor: "var(--border-subtle)" }}>
                   <div className="flex flex-wrap items-center justify-between gap-4">
                     <div>
-                      <div className="text-sm font-medium">路由模式</div>
+                      <div className="text-sm font-medium">{m.overview.routingModeTitle}</div>
                       <div
                         className="mt-0.5 text-xs"
                         style={{ color: "var(--text-secondary)" }}
                       >
-                        决定入站请求如何分发至顶层订阅项目或自建节点
+                        {m.overview.routingModeDesc}
                       </div>
                     </div>
 
                     <div className="cl-segmented flex text-xs">
                       {(
                         [
-                          { id: "rule", label: "规则分流" },
-                          { id: "global", label: "全局代理" },
-                          { id: "direct", label: "全局直连" },
+                          { id: "rule", label: m.overview.modeRule },
+                          { id: "global", label: m.overview.modeGlobal },
+                          { id: "direct", label: m.overview.modeDirect },
                         ] as const
-                      ).map((m) => (
+                      ).map((modeOpt) => (
                         <button
-                          key={m.id}
-                          data-active={status?.mode === m.id}
-                          onClick={() => handleModeChange(m.id)}
+                          key={modeOpt.id}
+                          data-active={status?.mode === modeOpt.id}
+                          onClick={() => handleModeChange(modeOpt.id)}
                           className="cl-segmented-item whitespace-nowrap px-3.5 py-1.5 font-medium"
                         >
-                          {m.label}
+                          {modeOpt.label}
                         </button>
                       ))}
                     </div>
@@ -2150,7 +2157,9 @@ export default function App() {
                       className="mt-4 flex items-center justify-between pt-3.5 text-xs"
                       style={{ borderTop: "1px solid var(--border-subtle)" }}
                     >
-                      <span style={{ color: "var(--text-secondary)" }}>全局指定出口</span>
+                      <span style={{ color: "var(--text-secondary)" }}>
+                        {m.overview.globalOutboundLabel}
+                      </span>
                       <select
                         value={status.selected_global ?? ""}
                         onChange={(e) => handleModeChange("global", e.target.value || null)}
@@ -2158,12 +2167,12 @@ export default function App() {
                       >
                         {outbounds.map((o) => (
                           <option key={o.name} value={o.name}>
-                            {o.name} (自建)
+                            {o.name} ({m.common.selfHosted})
                           </option>
                         ))}
                         {subscriptions.map((s) => (
                           <option key={s.id} value={s.name}>
-                            {s.name} (订阅)
+                            {s.name} ({m.common.subscription})
                           </option>
                         ))}
                         <option value="DIRECT">DIRECT</option>
@@ -2178,12 +2187,12 @@ export default function App() {
                   style={{ borderColor: "var(--border-subtle)" }}
                 >
                   <div>
-                    <div className="text-sm font-medium">系统代理</div>
+                    <div className="text-sm font-medium">{m.overview.systemProxyTitle}</div>
                     <div
                       className="mt-0.5 text-xs"
                       style={{ color: "var(--text-secondary)" }}
                     >
-                      自动配置 macOS 系统 HTTP、HTTPS 与 SOCKS5 代理
+                      {m.overview.systemProxyDesc}
                     </div>
                   </div>
                   <ClaudeSwitch
@@ -2200,7 +2209,7 @@ export default function App() {
                 >
                   <div>
                     <div className="flex flex-wrap items-center gap-2 text-sm font-medium">
-                      <span>TUN 虚拟网卡</span>
+                      <span>{m.overview.tunTitle}</span>
                       {status?.tun_interface && (
                         <span className="cl-pill-ok px-1.5 py-0.5 font-mono text-[10px]">
                           {status.tun_interface}
@@ -2208,7 +2217,7 @@ export default function App() {
                       )}
                       {status?.service_mode && status?.is_root ? (
                         <span className="cl-pill-ok px-1.5 py-0.5 text-[10px]">
-                          免密服务
+                          {m.overview.passwordlessService}
                         </span>
                       ) : (
                         <button
@@ -2219,9 +2228,9 @@ export default function App() {
                             backgroundColor: "var(--bg-subtle)",
                             color: "var(--text-secondary)",
                           }}
-                          title="前往设置一次性安装 macOS 后台免密服务，之后开关 TUN 与重启均无需再输密码"
+                          title={m.overview.setupPasswordlessTooltip}
                         >
-                          配置免密服务 →
+                          {m.overview.setupPasswordless}
                         </button>
                       )}
                     </div>
@@ -2229,7 +2238,7 @@ export default function App() {
                       className="mt-0.5 text-xs"
                       style={{ color: "var(--text-secondary)" }}
                     >
-                      通过 utun 与 Fake-IP 透明接管全局流量（开启时自动关闭 IPv6 防绕流，关闭时自动恢复）
+                      {m.overview.tunDesc}
                     </div>
                   </div>
                   <ClaudeSwitch
@@ -2246,17 +2255,17 @@ export default function App() {
                 >
                   <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-2 text-sm font-medium">
-                      <span>接受局域网连接</span>
+                      <span>{m.overview.allowLanTitle}</span>
                       {effectiveAllowLan && status?.lan_ip && (
                         <button
                           type="button"
                           onClick={() => {
                             const endpoint = `${status.lan_ip}:${status.mixed_port}`;
                             navigator.clipboard?.writeText(endpoint).catch(() => {});
-                            notify("ok", `已复制局域网代理地址 ${endpoint}`);
+                            notify("ok", fmt(m.toasts.lanEndpointCopied, { endpoint }));
                           }}
                           className="cl-pill-ok inline-flex items-center gap-1 px-2 py-0.5 font-mono text-[10.5px] transition hover:opacity-80"
-                          title="点击复制局域网 HTTP / SOCKS5 代理地址"
+                          title={m.overview.copyLanTooltip}
                         >
                           <span>
                             {status.lan_ip}:{status.mixed_port}
@@ -2270,8 +2279,8 @@ export default function App() {
                       style={{ color: "var(--text-secondary)" }}
                     >
                       {effectiveAllowLan
-                        ? `已监听 0.0.0.0:${status?.mixed_port ?? 7890}，局域网内其他设备可通过 HTTP / SOCKS5 代理接入`
-                        : "仅允许本机 (127.0.0.1) 访问；开启后将监听 0.0.0.0 供同一局域网设备共用代理"}
+                        ? fmt(m.overview.allowLanOnDesc, { port: status?.mixed_port ?? 7890 })
+                        : m.overview.allowLanOffDesc}
                     </div>
                   </div>
                   <ClaudeSwitch
@@ -2292,7 +2301,7 @@ export default function App() {
                 >
                   <div className="flex flex-wrap items-center gap-x-5 gap-y-1">
                     <span>
-                      活跃连接{" "}
+                      {m.overview.activeConnections}{" "}
                       <strong
                         className="ml-1 font-mono font-semibold tabular-nums"
                         style={{ color: "var(--text-primary)" }}
@@ -2301,7 +2310,7 @@ export default function App() {
                       </strong>
                     </span>
                     <span>
-                      累计上传{" "}
+                      {m.overview.totalUpload}{" "}
                       <strong
                         className="ml-1 font-mono font-semibold tabular-nums"
                         style={{ color: "var(--text-primary)" }}
@@ -2310,7 +2319,7 @@ export default function App() {
                       </strong>
                     </span>
                     <span>
-                      累计下载{" "}
+                      {m.overview.totalDownload}{" "}
                       <strong
                         className="ml-1 font-mono font-semibold tabular-nums"
                         style={{ color: "var(--text-primary)" }}
@@ -2326,7 +2335,7 @@ export default function App() {
                     className="inline-flex items-center gap-1 text-[11px] font-medium transition hover:opacity-80"
                     style={{ color: "var(--accent-text)" }}
                   >
-                    <span>查看实时连接</span>
+                    <span>{m.overview.viewLiveConnections}</span>
                     <ChevronRight className="h-3.5 w-3.5" />
                   </button>
                 </div>
@@ -2359,9 +2368,9 @@ export default function App() {
                   onDelete={() => handleDeleteStandaloneNode(activeStandaloneNode.name)}
                   onCopy={(text, label) => {
                     navigator.clipboard?.writeText(text).catch(() => {});
-                    notify("ok", `已复制${label}`);
+                    notify("ok", fmt(m.common.copiedLabel, { label }));
                   }}
-                  onError={(m) => notify("err", m)}
+                  onError={(errMsg) => notify("err", errMsg)}
                 />
               ) : activeSub ? (
                 /* LEVEL 2A: FULL-WIDTH SUBSCRIPTION PROJECT WORKSPACE */
@@ -2369,7 +2378,8 @@ export default function App() {
                   const regionGroups = groupSubNodesByRegion(
                     activeSub,
                     status?.node_telemetry,
-                    latencyMode
+                    latencyMode,
+                    locale
                   );
                   const effectiveRegionFilter = regionGroups.some(
                     (g) => g.code === subRegionFilter
@@ -2387,7 +2397,7 @@ export default function App() {
                     return (
                       item.node.name.toLowerCase().includes(q) ||
                       item.countryCode.toLowerCase().includes(q) ||
-                      countryNameShort(item.countryCode).toLowerCase().includes(q) ||
+                      countryNameShort(item.countryCode, locale).toLowerCase().includes(q) ||
                       (item.exitIp ?? "").toLowerCase().includes(q) ||
                       item.node.type.toLowerCase().includes(q)
                     );
@@ -2420,7 +2430,7 @@ export default function App() {
                           className="cl-btn-ghost -ml-2 inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium"
                         >
                           <ArrowLeft className="h-3.5 w-3.5" />
-                          <span>返回节点与订阅</span>
+                          <span>{m.outbounds.backToList}</span>
                         </button>
 
                         <div className="flex items-center gap-2">
@@ -2437,7 +2447,7 @@ export default function App() {
                                   : ""
                               }`}
                             />
-                            <span>同步订阅</span>
+                            <span>{m.outbounds.syncSubButton}</span>
                           </button>
 
                           <button
@@ -2455,8 +2465,8 @@ export default function App() {
                             />
                             <span>
                               {busyAction === `sub-probe-${activeSub.id}`
-                                ? "探测中..."
-                                : "全量测速与归属地"}
+                                ? m.common.probing
+                                : m.outbounds.probeAllButton}
                             </span>
                           </button>
 
@@ -2467,7 +2477,7 @@ export default function App() {
                             }
                             className="cl-btn-secondary px-2.5 py-1.5 text-xs"
                             style={{ color: "var(--danger-text)" }}
-                            title="删除此订阅"
+                            title={m.outbounds.deleteSubThisTooltip}
                           >
                             <Trash2 className="h-3.5 w-3.5" />
                           </button>
@@ -2484,18 +2494,25 @@ export default function App() {
                             className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs"
                             style={{ color: "var(--text-secondary)" }}
                           >
-                            <span>{activeSub.nodes.length} 个内部节点</span>
+                            <span>
+                              {fmt(m.common.internalNodesCount, {
+                                count: activeSub.nodes.length,
+                              })}
+                            </span>
                             <span>·</span>
                             <span>
-                              覆盖{" "}
+                              {m.outbounds.coveragePrefix}{" "}
                               {regionGroups.filter((g) => g.code !== "OTHER").length}{" "}
-                              个国家/地区
+                              {m.outbounds.coverageRegionsUnit}
                             </span>
                             {totalBytes > 0 && (
                               <>
                                 <span>·</span>
                                 <span className="font-mono tabular-nums">
-                                  已用 {formatBytes(usedBytes)} / {formatBytes(totalBytes)}
+                                  {fmt(m.outbounds.usedQuota, {
+                                    used: formatBytes(usedBytes),
+                                    total: formatBytes(totalBytes),
+                                  })}
                                 </span>
                               </>
                             )}
@@ -2508,7 +2525,7 @@ export default function App() {
                               className="shrink-0 whitespace-nowrap"
                               style={{ color: "var(--text-secondary)" }}
                             >
-                              前置跳板
+                              {m.outbounds.detourLabel}
                             </span>
                             <select
                               value={activeSub.detour ?? ""}
@@ -2518,13 +2535,17 @@ export default function App() {
                                   e.target.value || null
                                 )
                               }
-                              title="链式代理：先通过所选一等公民节点或订阅建立前置隧道，跳板不可达时自动降级直连并告警"
+                              title={m.outbounds.detourTooltip}
                               className="cl-select max-w-[200px] truncate px-2.5 py-1.5 text-xs font-medium"
                             >
-                              <option value="">无（本地直连）</option>
+                              <option value="">{m.outbounds.detourNone}</option>
                               {validSubDetours.map((cand) => (
                                 <option key={cand.name} value={cand.name}>
-                                  {cand.name} ({cand.kind === "sub" ? "订阅" : "节点"})
+                                  {cand.name} (
+                                  {cand.kind === "sub"
+                                    ? m.common.subscription
+                                    : m.common.node}
+                                  )
                                 </option>
                               ))}
                             </select>
@@ -2535,7 +2556,7 @@ export default function App() {
                               className="shrink-0 whitespace-nowrap"
                               style={{ color: "var(--text-secondary)" }}
                             >
-                              默认出口
+                              {m.outbounds.defaultExitLabel}
                             </span>
                             <select
                               value={
@@ -2563,9 +2584,11 @@ export default function App() {
                               className="cl-select max-w-[240px] truncate px-3 py-1.5 text-xs font-medium"
                             >
                               <option value="__AUTO__">
-                                自动最快 (
-                                {status?.sub_active_defaults?.[activeSub.id] ?? "URL-Test"}
-                                )
+                                {fmt(m.outbounds.autoFastestParen, {
+                                  name:
+                                    status?.sub_active_defaults?.[activeSub.id] ??
+                                    "URL-Test",
+                                })}
                               </option>
                               {regionGroups.map((rg) => (
                                 <optgroup
@@ -2599,7 +2622,9 @@ export default function App() {
                               onClick={() => setSubDetailTab("nodes")}
                               className="cl-segmented-item whitespace-nowrap px-4 py-1.5 font-medium"
                             >
-                              内部节点 ({activeSub.nodes.length})
+                              {fmt(m.outbounds.tabInternalNodes, {
+                                count: activeSub.nodes.length,
+                              })}
                             </button>
                             <button
                               type="button"
@@ -2607,7 +2632,9 @@ export default function App() {
                               onClick={() => setSubDetailTab("rules")}
                               className="cl-segmented-item whitespace-nowrap px-4 py-1.5 font-medium"
                             >
-                              二次分流规则 ({activeSub.internal_rules?.length ?? 0})
+                              {fmt(m.outbounds.tabInternalRules, {
+                                count: activeSub.internal_rules?.length ?? 0,
+                              })}
                             </button>
                           </div>
 
@@ -2620,7 +2647,7 @@ export default function App() {
                               <input
                                 value={subNodeSearch}
                                 onChange={(e) => setSubNodeSearch(e.target.value)}
-                                placeholder="搜索节点、地区或落地 IP..."
+                                placeholder={m.outbounds.searchNodesPlaceholder}
                                 className="cl-well w-full py-1.5 pl-8 pr-3 text-xs outline-none"
                               />
                             </div>
@@ -2643,7 +2670,9 @@ export default function App() {
                                     : "cl-pill hover:opacity-85"
                                 }`}
                               >
-                                全部 {activeSub.nodes.length}
+                                {fmt(m.outbounds.allNodesCount, {
+                                  count: activeSub.nodes.length,
+                                })}
                               </button>
 
                               {visibleRegions.map((rg) => {
@@ -2679,8 +2708,10 @@ export default function App() {
                                     }}
                                   >
                                     {showAllRegions
-                                      ? "收起地区 ▴"
-                                      : `+${hiddenRegionCount} 更多地区 ▾`}
+                                      ? m.outbounds.collapseRegions
+                                      : fmt(m.outbounds.moreRegionsExpand, {
+                                          count: hiddenRegionCount,
+                                        })}
                                   </button>
                                 )}
                             </div>
@@ -2705,7 +2736,7 @@ export default function App() {
                                     <div className="flex min-w-0 items-center gap-2">
                                       {countryCode !== "OTHER" && (
                                         <span className="cl-pill shrink-0 whitespace-nowrap px-1.5 py-0.5 text-[10px] font-medium">
-                                          {countryNameShort(countryCode)}
+                                          {countryNameShort(countryCode, locale)}
                                         </span>
                                       )}
                                       <span className="truncate font-medium">
@@ -2716,7 +2747,7 @@ export default function App() {
                                       </span>
                                       {isManualDefault && (
                                         <span className="cl-pill-accent shrink-0 whitespace-nowrap px-1.5 py-0.5 text-[10px]">
-                                          当前默认
+                                          {m.outbounds.currentDefault}
                                         </span>
                                       )}
                                     </div>
@@ -2727,7 +2758,7 @@ export default function App() {
                                           className="font-mono text-[11px] tabular-nums"
                                           style={{ color: "var(--text-muted)" }}
                                         >
-                                          落地 {exitIp}
+                                          {fmt(m.outbounds.exitIpTag, { ip: exitIp })}
                                         </span>
                                       )}
 
@@ -2743,7 +2774,7 @@ export default function App() {
                                           }
                                           className="cl-btn-secondary hidden whitespace-nowrap px-2 py-0.5 text-[10.5px] group-hover:inline-flex"
                                         >
-                                          设为默认
+                                          {m.outbounds.setAsDefault}
                                         </button>
                                       )}
 
@@ -2755,8 +2786,8 @@ export default function App() {
                                             node.name
                                           )
                                         }
-                                        title={formatLatencyTooltip(item.telemetry)}
-                                        className={`w-[68px] shrink-0 whitespace-nowrap py-1 text-center font-mono text-[11px] tabular-nums ${
+                                        title={formatLatencyTooltip(item.telemetry, locale)}
+                                        className={`min-w-[68px] shrink-0 whitespace-nowrap px-2 py-1 text-center font-mono text-[11px] tabular-nums ${
                                           isTesting
                                             ? "cl-pill"
                                             : isFailed
@@ -2771,8 +2802,8 @@ export default function App() {
                                           : latencyMs != null
                                           ? `${latencyMs} ms`
                                           : isFailed
-                                          ? "不可达"
-                                          : "测速"}
+                                          ? m.common.unreachable
+                                          : m.common.testSpeed}
                                       </button>
                                     </div>
                                   </div>
@@ -2784,7 +2815,7 @@ export default function App() {
                                   className="py-12 text-center text-xs"
                                   style={{ color: "var(--text-muted)" }}
                                 >
-                                  当前筛选条件下没有匹配的节点
+                                  {m.outbounds.noMatchingNodes}
                                 </div>
                               )}
                             </div>
@@ -2813,7 +2844,7 @@ export default function App() {
                                 <input
                                   value={subRulePattern}
                                   onChange={(e) => setSubRulePattern(e.target.value)}
-                                  placeholder="输入匹配域名、CIDR 或本地进程路径 (如 claude.ai)..."
+                                  placeholder={m.outbounds.subRulePatternPlaceholder}
                                   className="min-w-0 bg-transparent px-2 py-1.5 font-mono outline-none"
                                 />
 
@@ -2821,7 +2852,7 @@ export default function App() {
                                   type="submit"
                                   className="cl-btn-primary whitespace-nowrap py-1.5 text-center"
                                 >
-                                  添加规则
+                                  {m.outbounds.addRuleButton}
                                 </button>
                               </div>
 
@@ -2848,8 +2879,7 @@ export default function App() {
                                   className="py-12 text-center text-xs"
                                   style={{ color: "var(--text-muted)" }}
                                 >
-                                  尚未添加二次规则，进入「{activeSub.name}
-                                  」的流量将全部走默认出口
+                                  {fmt(m.outbounds.emptySubRules, { name: activeSub.name })}
                                 </div>
                               ) : (
                                 <div className="divide-y">
@@ -2857,10 +2887,11 @@ export default function App() {
                                     const isRegionRule =
                                       ir.target.startsWith("REGION:") ||
                                       ir.target === "AUTO";
+                                    const targetLabel = formatSubRuleTargetLabel(ir, locale);
                                     return (
                                       <div
                                         key={ir.id}
-                                        className="group grid grid-cols-[28px_132px_minmax(0,1fr)_180px_92px] items-center gap-3 px-4 py-2.5 text-xs"
+                                        className="group grid grid-cols-[28px_132px_minmax(0,1fr)_180px_104px] items-center gap-3 px-4 py-2.5 text-xs"
                                         style={{ borderColor: "var(--border-subtle)" }}
                                       >
                                         <span
@@ -2887,15 +2918,15 @@ export default function App() {
                                               ? "cl-pill-danger"
                                               : "cl-pill-accent"
                                           }`}
-                                          title={formatSubRuleTargetLabel(ir)}
+                                          title={targetLabel}
                                         >
-                                          {formatSubRuleTargetLabel(ir)}
+                                          {targetLabel}
                                         </span>
 
                                         <div className="flex items-center justify-end gap-1 whitespace-nowrap">
                                           {isRegionRule ? (
                                             <span className="cl-pill-ok whitespace-nowrap px-1.5 py-0.5 text-[10px]">
-                                              自动切换
+                                              {m.outbounds.autoSwitch}
                                             </span>
                                           ) : (
                                             <button
@@ -2910,8 +2941,8 @@ export default function App() {
                                               }`}
                                             >
                                               {ir.failover === "same-region"
-                                                ? "同国容灾"
-                                                : "下线阻断"}
+                                                ? m.outbounds.sameCountryFailover
+                                                : m.outbounds.offlineBlock}
                                             </button>
                                           )}
                                           <button
@@ -2921,7 +2952,7 @@ export default function App() {
                                             }
                                             className="rounded p-1 opacity-0 transition group-hover:opacity-65 hover:!opacity-100"
                                             style={{ color: "var(--danger-text)" }}
-                                            title="删除规则"
+                                            title={m.outbounds.deleteRuleTooltip}
                                           >
                                             <Trash2 className="h-3.5 w-3.5" />
                                           </button>
@@ -2943,9 +2974,9 @@ export default function App() {
                 <div className="space-y-6 pb-6">
                   <header className="flex items-center justify-between gap-4">
                     <div>
-                      <h2 className="cl-heading text-2xl font-medium">节点与订阅</h2>
+                      <h2 className="cl-heading text-2xl font-medium">{m.outbounds.title}</h2>
                       <p className="mt-1 text-xs" style={{ color: "var(--text-secondary)" }}>
-                        管理顶层订阅项目与自建独立节点，点击任意卡片或节点即可进入全宽配置页
+                        {m.outbounds.subtitle}
                       </p>
                     </div>
                     <button
@@ -2954,18 +2985,18 @@ export default function App() {
                       className="cl-btn-primary flex shrink-0 items-center gap-1.5 whitespace-nowrap px-3.5 py-2 text-xs"
                     >
                       <Plus className="h-3.5 w-3.5" />
-                      <span>添加节点 / 订阅</span>
+                      <span>{m.outbounds.addPeerButton}</span>
                     </button>
                   </header>
 
                   {subscriptions.length === 0 && outbounds.length === 0 ? (
                     <div className="cl-card py-16 text-center">
-                      <p className="text-sm font-medium">暂无出站节点或订阅</p>
+                      <p className="text-sm font-medium">{m.outbounds.emptyTitle}</p>
                       <p
                         className="mt-1 text-xs"
                         style={{ color: "var(--text-secondary)" }}
                       >
-                        点击右上角粘贴 Clash 订阅链接或单节点分享链接即可使用
+                        {m.outbounds.emptyDesc}
                       </p>
                     </div>
                   ) : (
@@ -2975,7 +3006,9 @@ export default function App() {
                         <section className="space-y-2.5">
                           <div className="flex items-center justify-between px-0.5 text-xs font-medium">
                             <span style={{ color: "var(--text-secondary)" }}>
-                              订阅项目 ({subscriptions.length})
+                              {fmt(m.outbounds.subscriptionsHeading, {
+                                count: subscriptions.length,
+                              })}
                             </span>
                           </div>
 
@@ -2999,7 +3032,8 @@ export default function App() {
                               const subRegions = groupSubNodesByRegion(
                                 sub,
                                 status?.node_telemetry,
-                                latencyMode
+                                latencyMode,
+                                locale
                               ).filter((g) => g.code !== "OTHER");
                               const ruleCount = sub.internal_rules?.length ?? 0;
 
@@ -3019,16 +3053,22 @@ export default function App() {
                                           {sub.name}
                                         </h3>
                                         <span className="cl-pill whitespace-nowrap px-2 py-0.5 font-mono text-[10.5px]">
-                                          {sub.nodes.length} 节点
+                                          {fmt(m.common.nodesUnit, {
+                                            count: sub.nodes.length,
+                                          })}
                                         </span>
                                         {ruleCount > 0 && (
                                           <span className="cl-pill-accent whitespace-nowrap px-2 py-0.5 font-mono text-[10.5px]">
-                                            {ruleCount} 条二次规则
+                                            {fmt(m.outbounds.stage2RulesCount, {
+                                              count: ruleCount,
+                                            })}
                                           </span>
                                         )}
                                         {sub.detour && (
                                           <span className="cl-pill-accent whitespace-nowrap px-2 py-0.5 font-mono text-[10.5px]">
-                                            前置跳板 · {sub.detour}
+                                            {fmt(m.outbounds.detourTag, {
+                                              name: sub.detour,
+                                            })}
                                           </span>
                                         )}
                                       </div>
@@ -3037,9 +3077,11 @@ export default function App() {
                                         className="mt-1.5 font-mono text-[11.5px]"
                                         style={{ color: "var(--text-secondary)" }}
                                       >
-                                        默认出口：
+                                        {m.outbounds.defaultExitPrefix}
                                         {sub.default_mode === "auto-fastest"
-                                          ? `自动最快 · ${activeDef ?? "-"}`
+                                          ? fmt(m.outbounds.autoFastestNamed, {
+                                              name: activeDef ?? "-",
+                                            })
                                           : activeDef ?? "-"}
                                       </div>
                                     </div>
@@ -3053,7 +3095,7 @@ export default function App() {
                                         disabled={busyAction === `sub-refresh-${sub.id}`}
                                         onClick={() => handleRefreshSubscription(sub.id)}
                                         className="cl-btn-ghost p-1.5"
-                                        title="同步更新订阅"
+                                        title={m.outbounds.syncSubTooltip}
                                       >
                                         <RefreshCw
                                           className={`h-3.5 w-3.5 ${
@@ -3070,7 +3112,7 @@ export default function App() {
                                         }
                                         className="cl-btn-ghost p-1.5 opacity-0 group-hover:opacity-100"
                                         style={{ color: "var(--danger-text)" }}
-                                        title="删除订阅"
+                                        title={m.outbounds.deleteSubTooltip}
                                       >
                                         <Trash2 className="h-3.5 w-3.5" />
                                       </button>
@@ -3097,7 +3139,9 @@ export default function App() {
                                           className="cl-pill whitespace-nowrap px-2 py-0.5 font-mono text-[10.5px]"
                                           style={{ color: "var(--text-muted)" }}
                                         >
-                                          +{subRegions.length - 6} 个地区
+                                          {fmt(m.outbounds.moreRegionsCount, {
+                                            count: subRegions.length - 6,
+                                          })}
                                         </span>
                                       )}
                                     </div>
@@ -3110,7 +3154,9 @@ export default function App() {
                                         style={{ color: "var(--text-muted)" }}
                                       >
                                         <span>
-                                          流量已用 {formatBytes(used)} /{" "}
+                                          {fmt(m.outbounds.trafficUsedPrefix, {
+                                            used: formatBytes(used),
+                                          })}
                                           {formatBytes(total)}
                                         </span>
                                         <span>{pct}%</span>
@@ -3141,7 +3187,9 @@ export default function App() {
                         <section className="space-y-2.5">
                           <div className="flex items-center justify-between px-0.5 text-xs font-medium">
                             <span style={{ color: "var(--text-secondary)" }}>
-                              自建独立节点 ({outbounds.length})
+                              {fmt(m.outbounds.standaloneHeading, {
+                                count: outbounds.length,
+                              })}
                             </span>
                           </div>
 
@@ -3177,12 +3225,14 @@ export default function App() {
                                       </span>
                                       {cc && (
                                         <span className="cl-pill-ok whitespace-nowrap px-2 py-0.5 text-[10.5px]">
-                                          {formatCountry(cc)}
+                                          {formatCountry(cc, locale)}
                                         </span>
                                       )}
                                       {node.detour && (
                                         <span className="cl-pill-accent whitespace-nowrap px-2 py-0.5 font-mono text-[10.5px]">
-                                          前置跳板 · {node.detour}
+                                          {fmt(m.outbounds.detourTag, {
+                                            name: node.detour,
+                                          })}
                                         </span>
                                       )}
                                     </div>
@@ -3192,9 +3242,16 @@ export default function App() {
                                       style={{ color: "var(--text-muted)" }}
                                     >
                                       <span>
-                                        入口 {node.server}:{node.port}
+                                        {fmt(m.outbounds.entryAddress, {
+                                          server: node.server,
+                                          port: node.port,
+                                        })}
                                       </span>
-                                      {exitIp && <span>· 落地 {exitIp}</span>}
+                                      {exitIp && (
+                                        <span>
+                                          {fmt(m.outbounds.exitIpDot, { ip: exitIp })}
+                                        </span>
+                                      )}
                                       {(node.type === "vless" || node.type === "trojan") &&
                                         node.sni && <span>· SNI {node.sni}</span>}
                                     </div>
@@ -3207,16 +3264,16 @@ export default function App() {
                                         e.stopPropagation();
                                         handlePingTopPeer(node.name);
                                       }}
-                                      title={formatLatencyTooltip(tel)}
+                                      title={formatLatencyTooltip(tel, locale)}
                                       className={`whitespace-nowrap px-2.5 py-1 font-mono text-[11px] tabular-nums ${
                                         ms != null ? "cl-pill-ok" : "cl-pill hover:opacity-80"
                                       }`}
                                     >
                                       {isTesting
-                                        ? "测速中..."
+                                        ? m.common.testing
                                         : ms != null
                                         ? `${ms} ms`
-                                        : "测速"}
+                                        : m.common.testSpeed}
                                     </button>
 
                                     <button
@@ -3227,7 +3284,7 @@ export default function App() {
                                       }}
                                       className="cl-btn-ghost p-1.5 opacity-0 group-hover:opacity-100"
                                       style={{ color: "var(--danger-text)" }}
-                                      title="删除节点"
+                                      title={m.outbounds.deleteNodeTooltip}
                                     >
                                       <Trash2 className="h-3.5 w-3.5" />
                                     </button>
@@ -3257,9 +3314,9 @@ export default function App() {
             <div className="mx-auto w-full max-w-4xl space-y-4 pt-2">
               <header className="flex flex-wrap items-center justify-between gap-3">
                 <div>
-                  <h2 className="cl-heading text-2xl font-medium">分流规则</h2>
+                  <h2 className="cl-heading text-2xl font-medium">{m.rules.title}</h2>
                   <p className="mt-1 text-xs" style={{ color: "var(--text-secondary)" }}>
-                    匹配顺序：本机回环 → 内置规则 → 自定义规则 → 兜底路由
+                    {m.rules.subtitle}
                   </p>
                 </div>
 
@@ -3271,7 +3328,7 @@ export default function App() {
                       onClick={() => setRulesSubTab("custom")}
                       className="cl-segmented-item whitespace-nowrap px-3.5 py-1.5 font-medium"
                     >
-                      自定义规则 ({config?.rules.length ?? 0})
+                      {fmt(m.rules.tabCustom, { count: config?.rules.length ?? 0 })}
                     </button>
                     <button
                       type="button"
@@ -3279,7 +3336,10 @@ export default function App() {
                       onClick={() => setRulesSubTab("builtin")}
                       className="cl-segmented-item whitespace-nowrap px-3.5 py-1.5 font-medium"
                     >
-                      内置规则 ({enabledBuiltinCount}/{BUILTIN_RULE_ITEMS.length})
+                      {fmt(m.rules.tabBuiltin, {
+                        enabled: enabledBuiltinCount,
+                        total: BUILTIN_RULE_ITEMS.length,
+                      })}
                     </button>
                   </div>
 
@@ -3289,7 +3349,7 @@ export default function App() {
                     className="cl-btn-secondary flex items-center gap-1.5 whitespace-nowrap px-3 py-1.5 text-xs"
                   >
                     <FlaskConical className="h-3.5 w-3.5" />
-                    <span>{showRuleTester ? "收起模拟" : "模拟测试"}</span>
+                    <span>{showRuleTester ? m.rules.hideSimulator : m.rules.simulator}</span>
                   </button>
                 </div>
               </header>
@@ -3300,23 +3360,25 @@ export default function App() {
                     <input
                       value={simTarget}
                       onChange={(e) => setSimTarget(e.target.value)}
-                      placeholder="输入测试域名、IP 或 URL (如 https://www.qq.com 或 https://claude.ai)"
+                      placeholder={m.rules.simTargetPlaceholder}
                       className="cl-input min-w-[220px] flex-1 px-3 py-1.5 font-mono"
                     />
                     <input
                       value={simProcess}
                       onChange={(e) => setSimProcess(e.target.value)}
-                      placeholder="进程名 (可选)"
-                      className="cl-input w-32 px-3 py-1.5 font-mono"
+                      placeholder={m.rules.simProcessPlaceholder}
+                      className="cl-input w-36 px-3 py-1.5 font-mono"
                     />
                     <button type="submit" className="cl-btn-primary px-3.5 py-1.5">
-                      运行测试
+                      {m.rules.runTest}
                     </button>
                   </div>
                   {simResult && (
                     <div className="flex flex-wrap items-center gap-2 font-mono text-xs">
                       <span style={{ color: "var(--text-secondary)" }}>
-                        命中 {simResult.matched_rule} →
+                        {fmt(m.rules.matchedPrefix, {
+                          rule: formatMatchedRuleShort(simResult.matched_rule, locale),
+                        })}
                       </span>
                       <span
                         className={`px-2 py-0.5 font-medium ${
@@ -3351,17 +3413,20 @@ export default function App() {
                           className="font-medium"
                           style={{ color: "var(--text-primary)" }}
                         >
-                          优先级高于「自定义规则」
+                          {m.rules.builtinPriorityTitle}
                         </span>
                         <span>·</span>
                         <span>
-                          系统预置项仅支持开关切换、不可删除，目标出口严格限定为{" "}
-                          <code className="font-mono text-[11px]">DIRECT</code> 或{" "}
+                          {m.rules.builtinImmutablePrefix}{" "}
+                          <code className="font-mono text-[11px]">DIRECT</code>{" "}
+                          {m.rules.builtinOr}{" "}
                           <code className="font-mono text-[11px]">REJECT</code>
                         </span>
                       </div>
                       <div>
-                        零 DNS 泄漏 (<code className="font-mono text-[11px]">no-resolve</code>)：仅明确归属中国大陆的域名与纯 IP 走直连；归属不明的目标绝不发起本地 DNS 解析，直接交由自定义规则处理。
+                        {m.rules.builtinZeroDnsLeakPrefix}
+                        <code className="font-mono text-[11px]">no-resolve</code>
+                        {m.rules.builtinZeroDnsLeakSuffix}
                       </div>
                     </div>
                   </div>
@@ -3371,6 +3436,7 @@ export default function App() {
                     {BUILTIN_RULE_ITEMS.map((item) => {
                       const enabled = effectiveBuiltinRules[item.key];
                       const busy = busyAction === `builtin-${item.key}`;
+                      const copy = m.builtinRules[item.key];
                       return (
                         <div
                           key={item.key}
@@ -3393,7 +3459,7 @@ export default function App() {
                                     : "var(--text-secondary)",
                                 }}
                               >
-                                {item.title}
+                                {copy.title}
                               </span>
                               <span
                                 className="truncate font-mono text-[11px]"
@@ -3405,9 +3471,9 @@ export default function App() {
                             <div
                               className="mt-0.5 truncate pl-7 text-xs"
                               style={{ color: "var(--text-secondary)" }}
-                              title={item.description}
+                              title={copy.description}
                             >
-                              {item.description}
+                              {copy.description}
                             </div>
                           </div>
 
@@ -3444,19 +3510,21 @@ export default function App() {
                     >
                       <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
                         <span className="font-medium" style={{ color: "var(--text-primary)" }}>
-                          {status?.builtin_ruleset?.source_label ??
-                            "Loyalsoldier 权威防污染库"}
+                          {status?.builtin_ruleset?.source_label
+                            ? localizeDaemonText(status.builtin_ruleset.source_label, locale)
+                            : m.rules.defaultRulesetSource}
                         </span>
                         {status?.builtin_ruleset && (
                           <span
                             className="font-mono text-[11px] tabular-nums"
                             style={{ color: "var(--text-muted)" }}
                           >
-                            CN 域名{" "}
-                            {status.builtin_ruleset.geosite_cn_count.toLocaleString()} · CN 网段{" "}
-                            {status.builtin_ruleset.geoip_cn_count.toLocaleString()} · Apple{" "}
-                            {status.builtin_ruleset.apple_cn_count.toLocaleString()} · 广告{" "}
-                            {status.builtin_ruleset.ads_count.toLocaleString()}
+                            {fmt(m.rules.rulesetStats, {
+                              cnDomains: status.builtin_ruleset.geosite_cn_count.toLocaleString(),
+                              cnIps: status.builtin_ruleset.geoip_cn_count.toLocaleString(),
+                              apple: status.builtin_ruleset.apple_cn_count.toLocaleString(),
+                              ads: status.builtin_ruleset.ads_count.toLocaleString(),
+                            })}
                           </span>
                         )}
                         {status?.builtin_ruleset?.updated_at_ms && (
@@ -3464,10 +3532,7 @@ export default function App() {
                             className="font-mono text-[11px]"
                             style={{ color: "var(--text-muted)" }}
                           >
-                            ·{" "}
-                            {new Date(
-                              status.builtin_ruleset.updated_at_ms
-                            ).toLocaleTimeString("zh-CN", { hour12: false })}
+                            · {formatTime24h(status.builtin_ruleset.updated_at_ms)}
                           </span>
                         )}
                       </div>
@@ -3485,8 +3550,8 @@ export default function App() {
                         />
                         <span>
                           {busyAction === "refresh-builtin-db"
-                            ? "校验更新中..."
-                            : "更新规则库"}
+                            ? m.rules.updatingRuleset
+                            : m.rules.updateRuleset}
                         </span>
                       </button>
                     </div>
@@ -3500,7 +3565,7 @@ export default function App() {
                       style={{ color: "var(--text-secondary)" }}
                     >
                       <span>
-                        已启用 <strong>{enabledBuiltinCount}</strong> 条高优先级内置规则 · 未命中流量按下方自定义规则顺序匹配
+                        {fmt(m.rules.builtinEnabledBanner, { count: enabledBuiltinCount })}
                       </span>
                       <button
                         type="button"
@@ -3508,7 +3573,7 @@ export default function App() {
                         className="shrink-0 font-medium transition hover:opacity-80"
                         style={{ color: "var(--accent-text)" }}
                       >
-                        查看内置规则 →
+                        {m.rules.viewBuiltinRules}
                       </button>
                     </div>
                   )}
@@ -3534,7 +3599,7 @@ export default function App() {
                 <input
                   value={newRuleValue}
                   onChange={(e) => setNewRuleValue(e.target.value)}
-                  placeholder="输入域名、CIDR 网段或本地进程名，回车即可添加..."
+                  placeholder={m.rules.addRulePlaceholder}
                   className="min-w-0 bg-transparent px-2 py-1.5 font-mono outline-none"
                 />
 
@@ -3551,7 +3616,7 @@ export default function App() {
                 </select>
 
                 <button type="submit" className="cl-btn-primary py-1.5 text-center">
-                  添加
+                  {m.common.add}
                 </button>
               </form>
 
@@ -3566,10 +3631,10 @@ export default function App() {
                   }}
                 >
                   <span className="text-right">#</span>
-                  <span>规则类型</span>
-                  <span>匹配内容</span>
-                  <span>出站策略</span>
-                  <span className="text-right">操作</span>
+                  <span>{m.rules.colType}</span>
+                  <span>{m.rules.colPattern}</span>
+                  <span>{m.rules.colTarget}</span>
+                  <span className="text-right">{m.rules.colActions}</span>
                 </div>
 
                 <div className="divide-y">
@@ -3637,14 +3702,14 @@ export default function App() {
                               className="truncate text-xs"
                               style={{ color: "var(--text-secondary)" }}
                             >
-                              默认兜底路由（匹配其余全部未命中流量）
+                              {m.rules.finalRuleEditDesc}
                             </span>
                           ) : (
                             <input
                               autoFocus
                               value={editRulePattern}
                               onChange={(e) => setEditRulePattern(e.target.value)}
-                              placeholder="输入匹配内容..."
+                              placeholder={m.rules.patternInputPlaceholder}
                               className="cl-input w-full px-2.5 py-1 font-mono text-xs"
                             />
                           )}
@@ -3666,7 +3731,7 @@ export default function App() {
                             <button
                               type="submit"
                               className="cl-btn-primary rounded-md p-1.5"
-                              title="保存修改 (Enter)"
+                              title={m.rules.saveEnterTooltip}
                             >
                               <Check className="h-3.5 w-3.5" />
                             </button>
@@ -3674,7 +3739,7 @@ export default function App() {
                               type="button"
                               onClick={handleCancelEditRule}
                               className="cl-btn-secondary rounded-md p-1.5"
-                              title="取消 (Esc)"
+                              title={m.rules.cancelEscTooltip}
                             >
                               <X className="h-3.5 w-3.5" />
                             </button>
@@ -3715,7 +3780,7 @@ export default function App() {
                             }}
                           >
                             {parsed.isFinal
-                              ? "默认兜底路由（未命中流量）"
+                              ? m.rules.finalRuleLabel
                               : parsed.pattern}
                           </span>
                           {parsed.noResolve && (
@@ -3732,7 +3797,7 @@ export default function App() {
                           <button
                             type="button"
                             onClick={() => handleStartEditRule(idx)}
-                            title="点击修改出站目标或规则内容"
+                            title={m.rules.clickToEditTooltip}
                             className={`inline-flex max-w-full items-center truncate px-2.5 py-0.5 font-mono text-[11px] font-medium transition hover:opacity-80 ${
                               parsed.target === "DIRECT"
                                 ? "cl-pill-ok"
@@ -3755,7 +3820,11 @@ export default function App() {
                                 : "opacity-0 group-hover:opacity-65"
                             }`}
                             style={{ color: "var(--text-secondary)" }}
-                            title={parsed.isFinal ? "修改兜底出站" : "编辑规则"}
+                            title={
+                              parsed.isFinal
+                                ? m.rules.editFinalTooltip
+                                : m.rules.editRuleTooltip
+                            }
                           >
                             <Pencil className="h-3.5 w-3.5" />
                           </button>
@@ -3768,7 +3837,7 @@ export default function App() {
                                 onClick={() => handleMoveRule(idx, -1)}
                                 className="rounded px-1 py-0.5 font-mono opacity-0 transition hover:opacity-100 disabled:pointer-events-none disabled:!opacity-20 group-hover:opacity-65"
                                 style={{ color: "var(--text-secondary)" }}
-                                title="上移"
+                                title={m.common.moveUp}
                               >
                                 ↑
                               </button>
@@ -3778,7 +3847,7 @@ export default function App() {
                                 onClick={() => handleMoveRule(idx, 1)}
                                 className="rounded px-1 py-0.5 font-mono opacity-0 transition hover:opacity-100 disabled:pointer-events-none disabled:!opacity-20 group-hover:opacity-65"
                                 style={{ color: "var(--text-secondary)" }}
-                                title="下移"
+                                title={m.common.moveDown}
                               >
                                 ↓
                               </button>
@@ -3787,7 +3856,7 @@ export default function App() {
                                 onClick={() => handleDeleteRule(idx)}
                                 className="rounded p-1 opacity-0 transition hover:!opacity-100 group-hover:opacity-65"
                                 style={{ color: "var(--danger-text)" }}
-                                title="删除"
+                                title={m.common.delete}
                               >
                                 <Trash2 className="h-3.5 w-3.5" />
                               </button>
@@ -3816,8 +3885,7 @@ export default function App() {
                     className="px-1 text-[11px] leading-relaxed"
                     style={{ color: "var(--text-muted)" }}
                   >
-                    当前兜底路由指向「{finalRule.target}
-                    」：引擎已对本地回环（127.0.0.1 / localhost / ::1）、自身代理端口、代理节点上游服务器地址与物理网卡出口绑定启用自动防回环保护。
+                    {fmt(m.rules.finalProtectionBanner, { target: finalRule.target })}
                   </p>
                 );
               })()}
@@ -3835,9 +3903,9 @@ export default function App() {
               <div className="mx-auto flex h-full w-full max-w-4xl flex-col space-y-3.5 pt-2">
                 <header className="flex flex-wrap items-end justify-between gap-3">
                   <div>
-                    <h2 className="cl-heading text-2xl font-medium">连接动态</h2>
+                    <h2 className="cl-heading text-2xl font-medium">{m.activity.title}</h2>
                     <p className="mt-0.5 text-xs" style={{ color: "var(--text-secondary)" }}>
-                      实时观测活动连接与历史路由轨迹，点击任意条目查看详情、断开连接或一键建规
+                      {m.activity.subtitle}
                     </p>
                   </div>
 
@@ -3847,10 +3915,14 @@ export default function App() {
                       disabled={closingAllConns}
                       onClick={handleCloseAllConnections}
                       className="cl-btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 text-xs transition hover:border-[var(--danger-text)] hover:text-[var(--danger-text)] disabled:opacity-50"
-                      title="立即断开当前所有活跃及握手中的连接"
+                      title={m.activity.disconnectAllTooltip}
                     >
                       <Unplug className="h-3.5 w-3.5" />
-                      <span>{closingAllConns ? "正在断开..." : "断开全部"}</span>
+                      <span>
+                        {closingAllConns
+                          ? m.activity.disconnectingAll
+                          : m.activity.disconnectAll}
+                      </span>
                       <span
                         className="font-mono text-[11px] tabular-nums opacity-70"
                       >
@@ -3865,10 +3937,10 @@ export default function App() {
                   <div className="cl-segmented inline-flex text-xs">
                     {(
                       [
-                        { id: "all", label: "全部", count: connCounts.all },
-                        { id: "active", label: "活跃中", count: connCounts.active },
-                        { id: "closed", label: "已关闭", count: connCounts.closed },
-                        { id: "failed", label: "异常", count: connCounts.failed },
+                        { id: "all", label: m.activity.filterAll, count: connCounts.all },
+                        { id: "active", label: m.activity.filterActive, count: connCounts.active },
+                        { id: "closed", label: m.activity.filterClosed, count: connCounts.closed },
+                        { id: "failed", label: m.activity.filterFailed, count: connCounts.failed },
                       ] as const
                     ).map((opt) => {
                       const isSelected = connStatusFilter === opt.id;
@@ -3933,7 +4005,7 @@ export default function App() {
                             setProcessMenuQuery("");
                           }}
                           className="inline-flex items-center gap-1.5 py-1.5 pl-2.5 pr-2 font-medium"
-                          title="按发起进程筛选连接与实时流量"
+                          title={m.activity.processFilterTooltip}
                         >
                           {selectedProcessSummary ? (
                             <span
@@ -3955,7 +4027,9 @@ export default function App() {
                             />
                           )}
                           <span className="max-w-[132px] truncate">
-                            {selectedProcessSummary ? selectedProcessSummary.label : "全部进程"}
+                            {selectedProcessSummary
+                              ? selectedProcessSummary.label
+                              : m.activity.allProcesses}
                           </span>
                           {!selectedProcessSummary && processSummaries.length > 0 && (
                             <span
@@ -3980,7 +4054,7 @@ export default function App() {
                               setProcessMenuOpen(false);
                             }}
                             className="mr-1 inline-flex h-5 w-5 items-center justify-center rounded-md opacity-70 transition hover:opacity-100"
-                            title="清除进程筛选"
+                            title={m.activity.clearProcessFilterTooltip}
                           >
                             <X className="h-3 w-3" />
                           </button>
@@ -4017,7 +4091,7 @@ export default function App() {
                                     autoFocus
                                     value={processMenuQuery}
                                     onChange={(e) => setProcessMenuQuery(e.target.value)}
-                                    placeholder="搜索进程名或路径..."
+                                    placeholder={m.activity.searchProcessPlaceholder}
                                     className="cl-input w-full py-1 pl-7 pr-2.5 text-[11.5px]"
                                   />
                                 </div>
@@ -4048,12 +4122,15 @@ export default function App() {
                                       }}
                                     />
                                     <div className="min-w-0">
-                                      <div className="font-medium">全部进程</div>
+                                      <div className="font-medium">{m.activity.allProcesses}</div>
                                       <div
                                         className="font-mono text-[10.5px] tabular-nums"
                                         style={{ color: "var(--text-muted)" }}
                                       >
-                                        {processSummaries.length} 个进程 · {connections.length} 条连接
+                                        {fmt(m.activity.processSummaryStats, {
+                                          processes: processSummaries.length,
+                                          connections: connections.length,
+                                        })}
                                       </div>
                                     </div>
                                   </div>
@@ -4113,8 +4190,13 @@ export default function App() {
                                           style={{ color: "var(--text-muted)" }}
                                         >
                                           {p.activeCount > 0
-                                            ? `${p.activeCount} 活跃 · 共 ${p.totalCount} 条`
-                                            : `${p.totalCount} 条连接`}
+                                            ? fmt(m.activity.processActiveTotal, {
+                                                active: p.activeCount,
+                                                total: p.totalCount,
+                                              })
+                                            : fmt(m.activity.processTotalOnly, {
+                                                total: p.totalCount,
+                                              })}
                                         </div>
                                       </div>
                                     </div>
@@ -4144,7 +4226,7 @@ export default function App() {
                                   className="px-3 py-6 text-center text-[11.5px]"
                                   style={{ color: "var(--text-muted)" }}
                                 >
-                                  未找到匹配的进程
+                                  {m.activity.noMatchingProcess}
                                 </div>
                               )}
                             </div>
@@ -4161,7 +4243,7 @@ export default function App() {
                       <input
                         value={connFilter}
                         onChange={(e) => setConnFilter(e.target.value)}
-                        placeholder="过滤域名 / IP / 节点 / 状态..."
+                        placeholder={m.activity.searchConnPlaceholder}
                         className="cl-input w-52 py-1.5 pl-8 pr-7 text-xs"
                       />
                       {connFilter && (
@@ -4170,7 +4252,7 @@ export default function App() {
                           onClick={() => setConnFilter("")}
                           className="absolute right-2 top-1.5 inline-flex h-4 w-4 items-center justify-center rounded opacity-55 transition hover:opacity-100"
                           style={{ color: "var(--text-secondary)" }}
-                          title="清除搜索词"
+                          title={m.activity.clearSearchTooltip}
                         >
                           <X className="h-3 w-3" />
                         </button>
@@ -4216,7 +4298,10 @@ export default function App() {
                                     : "var(--text-secondary)",
                               }}
                             >
-                              {selectedProcessSummary.activeCount} 活跃 / {selectedProcessSummary.totalCount} 条
+                              {fmt(m.activity.focusActiveTotal, {
+                                active: selectedProcessSummary.activeCount,
+                                total: selectedProcessSummary.totalCount,
+                              })}
                             </span>
                           </div>
                           {selectedProcessSummary.samplePath && (
@@ -4234,7 +4319,7 @@ export default function App() {
                       <div className="flex flex-wrap items-center gap-4">
                         <div className="text-right font-mono tabular-nums">
                           <div className="text-[10px]" style={{ color: "var(--text-muted)" }}>
-                            实时速率
+                            {m.activity.liveRate}
                           </div>
                           <div
                             className="mt-0.5 text-[11.5px] font-medium"
@@ -4252,7 +4337,7 @@ export default function App() {
 
                         <div className="text-right font-mono tabular-nums">
                           <div className="text-[10px]" style={{ color: "var(--text-muted)" }}>
-                            进程流量 (当前列表)
+                            {m.activity.processTrafficInList}
                           </div>
                           <div
                             className="mt-0.5 text-[11.5px] font-medium"
@@ -4275,13 +4360,15 @@ export default function App() {
                                 )
                               }
                               className="cl-btn-secondary inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium transition hover:border-[var(--danger-text)] hover:text-[var(--danger-text)] disabled:opacity-50"
-                              title="断开该进程当前所有活跃连接"
+                              title={m.activity.disconnectProcessTooltip}
                             >
                               <Unplug className="h-3 w-3 shrink-0" />
                               <span>
                                 {closingProcessConns
-                                  ? "断开中..."
-                                  : `断开 (${selectedProcessSummary.activeCount})`}
+                                  ? m.activity.disconnecting
+                                  : fmt(m.activity.disconnectCount, {
+                                      count: selectedProcessSummary.activeCount,
+                                    })}
                               </span>
                             </button>
                           )}
@@ -4290,7 +4377,7 @@ export default function App() {
                             type="button"
                             onClick={() => setConnProcessFilter("all")}
                             className="cl-btn-ghost inline-flex h-6 w-6 items-center justify-center"
-                            title="退出进程筛选"
+                            title={m.activity.exitProcessFilterTooltip}
                           >
                             <X className="h-3.5 w-3.5" />
                           </button>
@@ -4308,11 +4395,11 @@ export default function App() {
                       borderBottom: "1px solid var(--border-subtle)",
                     }}
                   >
-                    <span>状态与时间</span>
-                    <span>目标域名 / IP</span>
-                    <span>发起进程</span>
-                    <span>出站与命中规则</span>
-                    <span className="text-right">流量</span>
+                    <span>{m.activity.colStatusTime}</span>
+                    <span>{m.activity.colTarget}</span>
+                    <span>{m.activity.colProcess}</span>
+                    <span>{m.activity.colOutboundRule}</span>
+                    <span className="text-right">{m.activity.colTraffic}</span>
                   </div>
 
                   {/* Scrollable Stream Rows */}
@@ -4321,7 +4408,9 @@ export default function App() {
                       const activeRow = selectedConn?.id === c.id;
                       const dest = splitDestinationHostPort(c.destination);
                       const live = isConnectionLive(c.status);
-                      const statusMeta = getConnectionStatusMeta(c.status);
+                      const statusMeta = getConnectionStatusMeta(c.status, locale);
+                      const displayError = localizeDaemonText(c.error_message, locale);
+                      const displayOutbound = localizeDaemonText(c.outbound, locale);
                       const durationText =
                         live || (c.closed_at_ms != null && c.closed_at_ms - c.timestamp_ms >= 1000)
                           ? formatConnDuration(c.timestamp_ms, c.closed_at_ms, nowMs)
@@ -4350,7 +4439,7 @@ export default function App() {
                           {/* Col 1: Semantic Status Dot + Label & Crisp 24h Time / Live Duration */}
                           <div
                             className="min-w-0"
-                            title={c.error_message ? `${statusMeta.label}：${c.error_message}` : statusMeta.label}
+                            title={displayError ? `${statusMeta.label}: ${displayError}` : statusMeta.label}
                           >
                             <div className="flex items-center gap-1.5">
                               <span
@@ -4382,8 +4471,8 @@ export default function App() {
                           <div
                             className="min-w-0"
                             title={
-                              c.error_message
-                                ? `${c.destination}\n${c.error_message}`
+                              displayError
+                                ? `${c.destination}\n${displayError}`
                                 : c.destination
                             }
                           >
@@ -4402,12 +4491,12 @@ export default function App() {
                               >
                                 {c.resolved_ip}
                               </div>
-                            ) : c.status === "error" && c.error_message ? (
+                            ) : c.status === "error" && displayError ? (
                               <div
                                 className="mt-0.5 truncate text-[10.5px]"
                                 style={{ color: "var(--danger-text)", opacity: 0.85 }}
                               >
-                                {c.error_message}
+                                {displayError}
                               </div>
                             ) : null}
                           </div>
@@ -4432,8 +4521,12 @@ export default function App() {
                                   }}
                                   title={
                                     connProcessFilter === getConnProcessKey(c)
-                                      ? `点击取消筛选 ${c.process_name}`
-                                      : `点击仅查看 ${c.process_name} 的实时流量`
+                                      ? fmt(m.activity.clickToClearProcess, {
+                                          name: c.process_name,
+                                        })
+                                      : fmt(m.activity.clickToFilterProcess, {
+                                          name: c.process_name,
+                                        })
                                   }
                                 >
                                   {c.process_name}
@@ -4480,14 +4573,14 @@ export default function App() {
                                     : undefined
                                 }
                               >
-                                {c.outbound}
+                                {displayOutbound}
                               </span>
                             </div>
                             <div
                               className="mt-0.5 truncate font-mono text-[10.5px]"
                               style={{ color: "var(--text-muted)" }}
                             >
-                              {formatMatchedRuleShort(c.matched_rule)}
+                              {formatMatchedRuleShort(c.matched_rule, locale)}
                             </div>
                           </div>
 
@@ -4524,10 +4617,14 @@ export default function App() {
                                     handleCloseConnection(c);
                                   }}
                                   className="cl-btn-secondary inline-flex items-center gap-1 whitespace-nowrap rounded-full px-2 py-1 text-[11px] font-medium transition hover:border-[var(--danger-text)] hover:text-[var(--danger-text)] disabled:opacity-50"
-                                  title="断开此活动连接"
+                                  title={m.activity.disconnectConnTooltip}
                                 >
                                   <Unplug className="h-3 w-3 shrink-0" />
-                                  <span>{closingConnId === c.id ? "断开中" : "断开"}</span>
+                                  <span>
+                                    {closingConnId === c.id
+                                      ? m.activity.disconnectingShort
+                                      : m.activity.disconnectShort}
+                                  </span>
                                 </button>
                               )}
 
@@ -4542,7 +4639,7 @@ export default function App() {
                                 }`}
                               >
                                 <Plus className="h-3 w-3 shrink-0" />
-                                <span>{live ? "规则" : "设为规则"}</span>
+                                <span>{live ? m.activity.ruleShort : m.activity.makeRule}</span>
                               </button>
                             </div>
                           </div>
@@ -4557,18 +4654,24 @@ export default function App() {
                       >
                         <span>
                           {connFilter.trim()
-                            ? "没有符合过滤条件的连接记录"
+                            ? m.activity.emptyFiltered
                             : selectedProcessSummary
                             ? connStatusFilter === "active"
-                              ? `${selectedProcessSummary.label} 当前没有活跃连接`
+                              ? fmt(m.activity.emptyProcessActive, {
+                                  name: selectedProcessSummary.label,
+                                })
                               : connStatusFilter === "failed"
-                              ? `${selectedProcessSummary.label} 近期没有异常或被拦截的连接`
-                              : `${selectedProcessSummary.label} 暂无连接记录`
+                              ? fmt(m.activity.emptyProcessFailed, {
+                                  name: selectedProcessSummary.label,
+                                })
+                              : fmt(m.activity.emptyProcessAll, {
+                                  name: selectedProcessSummary.label,
+                                })
                             : connStatusFilter === "active"
-                            ? "当前没有正在活动的连接"
+                            ? m.activity.emptyActive
                             : connStatusFilter === "failed"
-                            ? "近期没有失败或被拦截的请求"
-                            : "暂无网络请求记录"}
+                            ? m.activity.emptyFailed
+                            : m.activity.emptyAll}
                         </span>
                         {(connStatusFilter !== "all" ||
                           connProcessFilter !== "all" ||
@@ -4583,7 +4686,7 @@ export default function App() {
                             className="cl-btn-ghost px-2.5 py-1 text-[11px]"
                             style={{ color: "var(--accent-text)" }}
                           >
-                            查看全部连接
+                            {m.activity.viewAllConnections}
                           </button>
                         )}
                       </div>
@@ -4617,13 +4720,13 @@ export default function App() {
             onClose={() => setSelectedConn(null)}
             onCopy={(text, label) => {
               navigator.clipboard?.writeText(text).catch(() => {});
-              notify("ok", `已复制${label}`);
+              notify("ok", fmt(m.common.copiedLabel, { label }));
             }}
             onSaveRule={async (kind, pattern, target, stage2) => {
               await handleUpsertPriorityRuleFromConn(kind, pattern, target, stage2);
               setSelectedConn(null);
             }}
-            onError={(m) => notify("err", m)}
+            onError={(errMsg) => notify("err", errMsg)}
           />
         );
       })()}
@@ -4646,9 +4749,9 @@ export default function App() {
           >
             <div className="mb-5 flex items-center justify-between">
               <div>
-                <h3 className="cl-heading text-lg font-medium">容灾事件记录</h3>
+                <h3 className="cl-heading text-lg font-medium">{m.events.title}</h3>
                 <p className="text-xs" style={{ color: "var(--text-secondary)" }}>
-                  链式代理跳板降级告警、订阅节点下线阻断与同国家自动切换审计
+                  {m.events.subtitle}
                 </p>
               </div>
               <div className="flex items-center gap-2">
@@ -4657,7 +4760,7 @@ export default function App() {
                     onClick={async () => setEvents(await api.clearResolvedEvents())}
                     className="cl-btn-secondary px-2.5 py-1 text-[11px]"
                   >
-                    清空已读
+                    {m.events.clearResolved}
                   </button>
                 )}
                 <button
@@ -4676,16 +4779,16 @@ export default function App() {
                     className="mx-auto mb-2 h-5 w-5"
                     style={{ color: "var(--ok-text)" }}
                   />
-                  <div className="font-medium">一切运行平稳</div>
+                  <div className="font-medium">{m.events.allClearTitle}</div>
                   <div className="mt-1" style={{ color: "var(--text-muted)" }}>
-                    暂无节点下线或容灾事件
+                    {m.events.allClearDesc}
                   </div>
                 </div>
               ) : (
                 events.map((evt) => {
                   const sub = subscriptions.find((s) => s.id === evt.subscription_id);
                   const evtGroups = sub
-                    ? groupSubNodesByRegion(sub, status?.node_telemetry, latencyMode)
+                    ? groupSubNodesByRegion(sub, status?.node_telemetry, latencyMode, locale)
                     : [];
                   const defaultFallbackNode =
                     evtGroups
@@ -4726,7 +4829,7 @@ export default function App() {
                             className="font-mono text-[10.5px]"
                             style={{ color: "#b45309" }}
                           >
-                            已降级直连 {evt.blocked_hits} 次
+                            {fmt(m.overview.fallbackHits, { count: evt.blocked_hits })}
                           </span>
                           <div className="flex items-center gap-1.5">
                             <button
@@ -4735,14 +4838,14 @@ export default function App() {
                               className="cl-btn-primary px-2.5 py-1 text-[11px]"
                             >
                               {busyAction === `evt-${evt.id}`
-                                ? "探测中..."
-                                : "重试跳板"}
+                                ? m.common.probing
+                                : m.events.retryRelay}
                             </button>
                             <button
                               onClick={() => handleDismissEvent(evt.id)}
                               className="cl-btn-secondary px-2.5 py-1 text-[11px]"
                             >
-                              已知晓
+                              {m.overview.acknowledge}
                             </button>
                           </div>
                         </div>
@@ -4757,7 +4860,7 @@ export default function App() {
                             onClick={() => handleEventSameRegion(evt)}
                             className="cl-btn-primary w-full py-1.5"
                           >
-                            开启同国家自动容灾
+                            {m.events.enableSameCountryFailover}
                           </button>
                           <div className="flex gap-1.5">
                             <select
@@ -4770,7 +4873,7 @@ export default function App() {
                               }
                               className="cl-select min-w-0 flex-1 px-2.5 py-1.5"
                             >
-                              <option value="AUTO">自动最快 (AUTO)</option>
+                              <option value="AUTO">{m.overview.autoFastestOption}</option>
                               {evtGroups.map((rg) => (
                                 <optgroup
                                   key={rg.code}
@@ -4793,7 +4896,7 @@ export default function App() {
                               onClick={() => handleEventRebind(evt)}
                               className="cl-btn-secondary shrink-0 px-3 py-1.5"
                             >
-                              换绑
+                              {m.events.rebindShort}
                             </button>
                           </div>
                         </div>
@@ -4824,9 +4927,9 @@ export default function App() {
           onClose={() => setShowSettingsModal(false)}
           onSavedConfig={(cfg) => {
             setConfig(cfg);
-            notify("ok", "YAML 配置校验通过并已完成热重载");
+            notify("ok", m.toasts.yamlReloaded);
           }}
-          onError={(m) => notify("err", m)}
+          onError={(errMsg) => notify("err", errMsg)}
         />
       )}
 
@@ -4854,7 +4957,10 @@ export default function App() {
               setOpenedPeer({ kind: "sub", id: summary.subscription.id });
               notify(
                 "ok",
-                `已添加订阅「${summary.subscription.name}」(${summary.imported_nodes} 个节点)`
+                fmt(m.toasts.subAdded, {
+                  name: summary.subscription.name,
+                  count: summary.imported_nodes,
+                })
               );
             } else {
               const added = await api.importUri(rawLink);
@@ -4867,7 +4973,7 @@ export default function App() {
               }
               setConfig(latestCfg);
               setOpenedPeer({ kind: "node", name: added.name });
-              notify("ok", `已添加节点「${added.name}」`);
+              notify("ok", fmt(m.toasts.nodeAdded, { name: added.name }));
             }
             setShowAddModal(false);
           }}
@@ -4876,9 +4982,9 @@ export default function App() {
             setConfig(saved);
             setOpenedPeer({ kind: "node", name: newNode.name });
             setShowAddModal(false);
-            notify("ok", `已创建节点「${newNode.name}」`);
+            notify("ok", fmt(m.toasts.nodeCreated, { name: newNode.name }));
           }}
-          onError={(m) => notify("err", m)}
+          onError={(errMsg) => notify("err", errMsg)}
         />
       )}
     </div>
@@ -4946,6 +5052,7 @@ function StandaloneNodeDetailPane({
   onCopy: (text: string, label: string) => void;
   onError: (msg: string) => void;
 }) {
+  const { locale, m, fmt } = useI18n();
   const [name, setName] = useState(node.name);
   const [server, setServer] = useState(node.server);
   const [port, setPort] = useState(String(node.port));
@@ -5044,7 +5151,7 @@ function StandaloneNodeDetailPane({
     e.preventDefault();
     const p = Number(port);
     if (!name.trim() || !server.trim() || !p) {
-      onError("请填写完整的节点名称、服务器地址与端口");
+      onError(m.nodeDetail.missingRequiredFields);
       return;
     }
     setSaving(true);
@@ -5146,7 +5253,7 @@ function StandaloneNodeDetailPane({
           className="cl-btn-ghost -ml-2 inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium"
         >
           <ArrowLeft className="h-3.5 w-3.5" />
-          <span>返回节点与订阅</span>
+          <span>{m.outbounds.backToList}</span>
         </button>
 
         <div className="flex shrink-0 items-center gap-2 whitespace-nowrap">
@@ -5154,16 +5261,16 @@ function StandaloneNodeDetailPane({
             type="button"
             disabled={isTesting}
             onClick={onPing}
-            title={formatLatencyTooltip(telemetry)}
+            title={formatLatencyTooltip(telemetry, locale)}
             className="cl-btn-secondary flex items-center gap-1.5 px-3 py-1.5 text-xs"
           >
             <RefreshCw className={`h-3 w-3 ${isTesting ? "animate-spin" : ""}`} />
             <span>
               {isTesting
-                ? "测速中..."
+                ? m.common.testing
                 : latencyMs != null
-                ? `${latencyMs} ms · 重新测速`
-                : "立即测速与探测"}
+                ? fmt(m.common.retest, { ms: latencyMs })
+                : m.common.probeNow}
             </span>
           </button>
 
@@ -5174,7 +5281,7 @@ function StandaloneNodeDetailPane({
             style={{ color: "var(--danger-text)" }}
           >
             <Trash2 className="h-3.5 w-3.5" />
-            <span>删除节点</span>
+            <span>{m.nodeDetail.deleteNode}</span>
           </button>
         </div>
       </div>
@@ -5184,7 +5291,7 @@ function StandaloneNodeDetailPane({
         <div>
           <h2 className="cl-heading break-all text-2xl font-medium">{node.name}</h2>
           <p className="mt-1 text-xs" style={{ color: "var(--text-secondary)" }}>
-            顶层自建独立节点，可在分流规则与全局代理中直接作为出口选用
+            {m.nodeDetail.subtitle}
           </p>
         </div>
 
@@ -5195,44 +5302,48 @@ function StandaloneNodeDetailPane({
 
           {node.detour && (
             <span className="cl-pill-accent whitespace-nowrap px-2 py-0.5 font-mono text-[10.5px] font-medium">
-              前置跳板 · {node.detour}
+              {fmt(m.outbounds.detourTag, { name: node.detour })}
             </span>
           )}
 
           <div className="flex items-center gap-1.5 font-mono">
-            <span style={{ color: "var(--text-muted)" }}>入口</span>
+            <span style={{ color: "var(--text-muted)" }}>{m.nodeDetail.entry}</span>
             <span className="font-medium">
               {node.server}:{node.port}
             </span>
             <button
               type="button"
-              onClick={() => onCopy(`${node.server}:${node.port}`, "服务器地址")}
+              onClick={() =>
+                onCopy(`${node.server}:${node.port}`, m.nodeDetail.serverAddressLabel)
+              }
               className="cl-btn-ghost p-1"
-              title="复制服务器地址"
+              title={m.nodeDetail.copyServerTooltip}
             >
               <Copy className="h-3 w-3" />
             </button>
           </div>
 
           <div className="flex items-center gap-1.5 font-mono">
-            <span style={{ color: "var(--text-muted)" }}>实测落地</span>
-            <span className="font-medium">{exitIp ?? "待测速获取"}</span>
+            <span style={{ color: "var(--text-muted)" }}>{m.nodeDetail.testedExitIp}</span>
+            <span className="font-medium">{exitIp ?? m.common.pendingTest}</span>
           </div>
 
           <div className="flex items-center gap-1.5">
-            <span style={{ color: "var(--text-muted)" }}>归属地</span>
+            <span style={{ color: "var(--text-muted)" }}>{m.nodeDetail.region}</span>
             {countryCode ? (
               <span className="cl-pill-ok whitespace-nowrap px-2 py-0.5 text-[11px] font-medium">
-                {formatCountry(countryCode)}
+                {formatCountry(countryCode, locale)}
               </span>
             ) : (
-              <span style={{ color: "var(--text-secondary)" }}>待探测</span>
+              <span style={{ color: "var(--text-secondary)" }}>
+                {m.common.pendingProbe}
+              </span>
             )}
           </div>
 
           {(balancedMs != null || realMs != null) && (
             <div className="flex items-center gap-1.5 font-mono tabular-nums">
-              <span style={{ color: "var(--text-muted)" }}>延迟</span>
+              <span style={{ color: "var(--text-muted)" }}>{m.nodeDetail.latency}</span>
               {balancedMs != null && (
                 <span
                   style={{
@@ -5243,7 +5354,7 @@ function StandaloneNodeDetailPane({
                     fontWeight: latencyMode === "balanced" ? 600 : 400,
                   }}
                 >
-                  平衡 {balancedMs} ms
+                  {fmt(m.common.balancedMs, { ms: balancedMs })}
                 </span>
               )}
               {balancedMs != null && realMs != null && (
@@ -5259,7 +5370,7 @@ function StandaloneNodeDetailPane({
                     fontWeight: latencyMode === "real" ? 600 : 400,
                   }}
                 >
-                  真实 {realMs} ms
+                  {fmt(m.common.realMs, { ms: realMs })}
                 </span>
               )}
             </div>
@@ -5269,7 +5380,7 @@ function StandaloneNodeDetailPane({
 
       {/* Spacious Full-Width Connection & Protocol Form (Single-Line Labels, Zero Truncation) */}
       <form onSubmit={handleSubmit} className="cl-card space-y-5 p-6 text-xs">
-        <div className="text-sm font-medium">连接与协议参数</div>
+        <div className="text-sm font-medium">{m.nodeDetail.paramsHeading}</div>
 
         {/* Row 1: Short Single-Line Labels -> 100% Flush Input Alignment */}
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-12">
@@ -5278,7 +5389,7 @@ function StandaloneNodeDetailPane({
               className="mb-1.5 block whitespace-nowrap text-xs font-medium"
               style={{ color: "var(--text-secondary)" }}
             >
-              节点名称
+              {m.nodeDetail.nodeName}
             </label>
             <input
               value={name}
@@ -5292,7 +5403,7 @@ function StandaloneNodeDetailPane({
               className="mb-1.5 block whitespace-nowrap text-xs font-medium"
               style={{ color: "var(--text-secondary)" }}
             >
-              服务器地址
+              {m.nodeDetail.serverAddress}
             </label>
             <input
               value={server}
@@ -5306,7 +5417,7 @@ function StandaloneNodeDetailPane({
               className="mb-1.5 block whitespace-nowrap text-xs font-medium"
               style={{ color: "var(--text-secondary)" }}
             >
-              端口
+              {m.nodeDetail.port}
             </label>
             <input
               value={port}
@@ -5334,7 +5445,7 @@ function StandaloneNodeDetailPane({
                     className="cl-btn-ghost inline-flex items-center gap-1 px-1.5 py-0.5 text-[11px]"
                   >
                     <Copy className="h-3 w-3" />
-                    <span>复制</span>
+                    <span>{m.common.copy}</span>
                   </button>
                 )}
               </div>
@@ -5352,7 +5463,7 @@ function StandaloneNodeDetailPane({
                   className="mb-1.5 block whitespace-nowrap text-xs font-medium"
                   style={{ color: "var(--text-secondary)" }}
                 >
-                  传输协议
+                  {m.nodeDetail.transport}
                 </label>
                 <select
                   value={transport}
@@ -5372,7 +5483,7 @@ function StandaloneNodeDetailPane({
                   className="mb-1.5 block whitespace-nowrap text-xs font-medium"
                   style={{ color: "var(--text-secondary)" }}
                 >
-                  流控 (Flow)
+                  {m.nodeDetail.flow}
                 </label>
                 <input
                   value={flow}
@@ -5387,7 +5498,7 @@ function StandaloneNodeDetailPane({
                   className="mb-1.5 block whitespace-nowrap text-xs font-medium"
                   style={{ color: "var(--text-secondary)" }}
                 >
-                  SNI 域名
+                  {m.nodeDetail.sniDomain}
                 </label>
                 <input
                   value={sni}
@@ -5416,7 +5527,7 @@ function StandaloneNodeDetailPane({
                         className="cl-btn-ghost inline-flex items-center gap-1 px-1.5 py-0.5 text-[11px]"
                       >
                         <Copy className="h-3 w-3" />
-                        <span>复制</span>
+                        <span>{m.common.copy}</span>
                       </button>
                     )}
                   </div>
@@ -5448,7 +5559,7 @@ function StandaloneNodeDetailPane({
                       className="mb-1.5 block whitespace-nowrap text-xs font-medium"
                       style={{ color: "var(--text-secondary)" }}
                     >
-                      客户端指纹 (Fingerprint)
+                      {m.nodeDetail.fingerprint}
                     </label>
                     <input
                       value={fingerprint}
@@ -5502,7 +5613,7 @@ function StandaloneNodeDetailPane({
                 className="mb-1.5 block whitespace-nowrap text-xs font-medium"
                 style={{ color: "var(--text-secondary)" }}
               >
-                连接密码
+                {m.nodeDetail.password}
               </label>
               <input
                 value={password}
@@ -5515,7 +5626,7 @@ function StandaloneNodeDetailPane({
                 className="mb-1.5 block whitespace-nowrap text-xs font-medium"
                 style={{ color: "var(--text-secondary)" }}
               >
-                SNI 域名
+                {m.nodeDetail.sniDomain}
               </label>
               <input
                 value={sni}
@@ -5533,7 +5644,7 @@ function StandaloneNodeDetailPane({
                 className="mb-1.5 block whitespace-nowrap text-xs font-medium"
                 style={{ color: "var(--text-secondary)" }}
               >
-                加密套件
+                {m.nodeDetail.cipher}
               </label>
               <input
                 value={cipher}
@@ -5546,7 +5657,7 @@ function StandaloneNodeDetailPane({
                 className="mb-1.5 block whitespace-nowrap text-xs font-medium"
                 style={{ color: "var(--text-secondary)" }}
               >
-                连接密码
+                {m.nodeDetail.password}
               </label>
               <input
                 value={password}
@@ -5564,7 +5675,7 @@ function StandaloneNodeDetailPane({
                 className="mb-1.5 block whitespace-nowrap text-xs font-medium"
                 style={{ color: "var(--text-secondary)" }}
               >
-                用户名 (可选)
+                {m.nodeDetail.usernameOptional}
               </label>
               <input
                 value={username}
@@ -5577,7 +5688,7 @@ function StandaloneNodeDetailPane({
                 className="mb-1.5 block whitespace-nowrap text-xs font-medium"
                 style={{ color: "var(--text-secondary)" }}
               >
-                密码 (可选)
+                {m.nodeDetail.passwordOptional}
               </label>
               <input
                 value={password}
@@ -5595,12 +5706,12 @@ function StandaloneNodeDetailPane({
         >
           <div className="grid grid-cols-1 items-center gap-4 sm:grid-cols-12">
             <div className="sm:col-span-6">
-              <div className="text-xs font-medium">前置代理（链式跳板）</div>
+              <div className="text-xs font-medium">{m.nodeDetail.detourTitle}</div>
               <p
                 className="mt-0.5 leading-relaxed"
                 style={{ color: "var(--text-secondary)" }}
               >
-                可选指定另一顶层节点或订阅作为前置中转；若前置跳板不可用或握手超时，自动降级为本地直连并在容灾事件中心告警
+                {m.nodeDetail.detourDesc}
               </p>
             </div>
             <div className="sm:col-span-6">
@@ -5609,10 +5720,11 @@ function StandaloneNodeDetailPane({
                 onChange={(e) => setDetour(e.target.value)}
                 className="cl-select w-full px-3 py-2 font-mono text-xs"
               >
-                <option value="">无（本地直连入口服务器）</option>
+                <option value="">{m.nodeDetail.detourNoneDirect}</option>
                 {detourOptions.map((cand) => (
                   <option key={cand.name} value={cand.name}>
-                    {cand.name} ({cand.kind === "sub" ? "Clash 订阅" : "独立节点"})
+                    {cand.name} (
+                    {cand.kind === "sub" ? m.common.clashSub : m.common.standaloneNode})
                   </option>
                 ))}
               </select>
@@ -5625,7 +5737,7 @@ function StandaloneNodeDetailPane({
           style={{ borderTop: "1px solid var(--border-subtle)" }}
         >
           <span className="text-[11px]" style={{ color: "var(--text-muted)" }}>
-            修改节点名称后，引用该节点的分流规则与全局出口将自动同步更新
+            {m.nodeDetail.renameSyncHint}
           </span>
 
           <button
@@ -5633,7 +5745,7 @@ function StandaloneNodeDetailPane({
             disabled={saving}
             className="cl-btn-primary whitespace-nowrap px-5 py-2 text-xs font-medium disabled:opacity-50"
           >
-            {saving ? "正在保存..." : "保存修改"}
+            {saving ? m.common.savingChanges : m.common.saveChanges}
           </button>
         </div>
       </form>
@@ -5660,9 +5772,10 @@ function SubStage2TargetPicker({
   failover: RuleFailoverPolicy;
   onChangeFailover: (f: RuleFailoverPolicy) => void;
 }) {
+  const { locale, m, fmt } = useI18n();
   const regionGroups = useMemo(
-    () => groupSubNodesByRegion(sub, nodeTelemetry, latencyMode),
-    [sub, nodeTelemetry, latencyMode]
+    () => groupSubNodesByRegion(sub, nodeTelemetry, latencyMode, locale),
+    [sub, nodeTelemetry, latencyMode, locale]
   );
   const [expandedNodes, setExpandedNodes] = useState(false);
   const [showAllPickerRegions, setShowAllPickerRegions] = useState(false);
@@ -5683,7 +5796,9 @@ function SubStage2TargetPicker({
     value !== "__FOLLOW__" && value !== "AUTO" && !value.startsWith("REGION:");
 
   const defaultOptionValue = allowFollowDefault ? "__FOLLOW__" : "AUTO";
-  const defaultOptionLabel = allowFollowDefault ? "跟随默认出口" : "全订阅自动最快";
+  const defaultOptionLabel = allowFollowDefault
+    ? m.stage2Picker.followDefault
+    : m.stage2Picker.allSubAutoFastest;
 
   const visiblePickerRegions = showAllPickerRegions
     ? regionGroups
@@ -5719,7 +5834,7 @@ function SubStage2TargetPicker({
               value === "AUTO" ? "cl-pill-accent" : "cl-pill hover:opacity-85"
             }`}
           >
-            全订阅最快
+            {m.stage2Picker.allSubFastestShort}
           </button>
         )}
 
@@ -5744,8 +5859,15 @@ function SubStage2TargetPicker({
               }`}
               title={
                 rg.bestLatencyMs != null
-                  ? `${rg.label} (${rg.nodes.length} 节点 · 最快 ${rg.bestLatencyMs} ms)`
-                  : `${rg.label} (${rg.nodes.length} 节点)`
+                  ? fmt(m.stage2Picker.regionOptionWithBest, {
+                      label: rg.label,
+                      count: rg.nodes.length,
+                      best: rg.bestLatencyMs,
+                    })
+                  : fmt(m.stage2Picker.regionOptionNoBest, {
+                      label: rg.label,
+                      count: rg.nodes.length,
+                    })
               }
             >
               <span>{rg.label}</span>
@@ -5768,8 +5890,8 @@ function SubStage2TargetPicker({
               }}
             >
               {showAllPickerRegions
-                ? "收起 ▴"
-                : `+${hiddenPickerRegionCount} 更多地区 ▾`}
+                ? m.common.collapse
+                : fmt(m.stage2Picker.moreRegions, { count: hiddenPickerRegionCount })}
             </button>
           )}
       </div>
@@ -5781,8 +5903,10 @@ function SubStage2TargetPicker({
             <div className="flex min-w-0 items-center gap-1.5">
               <span className="truncate font-medium">
                 {isConcreteNode
-                  ? `已锁定节点：${value}`
-                  : `自动优选「${activeRegionGroup.label}」最快健康节点`}
+                  ? fmt(m.stage2Picker.lockedNode, { node: value })
+                  : fmt(m.stage2Picker.autoBestInRegion, {
+                      region: activeRegionGroup.label,
+                    })}
               </span>
               {!isConcreteNode && activeRegionGroup.bestLatencyMs != null && (
                 <span className="cl-pill-ok shrink-0 whitespace-nowrap px-1.5 py-0.5 font-mono text-[10px]">
@@ -5802,7 +5926,7 @@ function SubStage2TargetPicker({
                   className="text-[11px] underline opacity-75 hover:opacity-100"
                   style={{ color: "var(--accent-text)" }}
                 >
-                  恢复地区自动
+                  {m.stage2Picker.restoreRegionAuto}
                 </button>
               )}
               <button
@@ -5811,7 +5935,9 @@ function SubStage2TargetPicker({
                 className="font-medium opacity-80 hover:opacity-100"
                 style={{ color: "var(--text-secondary)" }}
               >
-                {expandedNodes ? "收起节点 ▴" : "指定具体节点 ▾"}
+                {expandedNodes
+                  ? m.stage2Picker.hideNodes
+                  : m.stage2Picker.pickSpecificNode}
               </button>
             </div>
           </div>
@@ -5835,7 +5961,7 @@ function SubStage2TargetPicker({
                   >
                     <span className="truncate font-mono">{it.node.name}</span>
                     <span
-                      title={formatLatencyTooltip(it.telemetry)}
+                      title={formatLatencyTooltip(it.telemetry, locale)}
                       className={`shrink-0 whitespace-nowrap px-1.5 py-0.5 font-mono text-[10px] tabular-nums ${
                         it.latencyMs != null
                           ? "cl-pill-ok"
@@ -5847,8 +5973,8 @@ function SubStage2TargetPicker({
                       {it.latencyMs != null
                         ? `${it.latencyMs} ms`
                         : it.isFailed
-                        ? "不可达"
-                        : "未测速"}
+                        ? m.common.unreachable
+                        : m.common.untested}
                     </span>
                   </div>
                 );
@@ -5861,7 +5987,9 @@ function SubStage2TargetPicker({
               className="flex items-center justify-between px-3 py-1.5 text-[11px]"
               style={{ borderTop: "1px solid var(--border-subtle)" }}
             >
-              <span style={{ color: "var(--text-muted)" }}>该节点离线时：</span>
+              <span style={{ color: "var(--text-muted)" }}>
+                {m.stage2Picker.onNodeOffline}
+              </span>
               <div className="cl-segmented inline-flex text-[10.5px]">
                 <button
                   type="button"
@@ -5869,7 +5997,7 @@ function SubStage2TargetPicker({
                   onClick={() => onChangeFailover("same-region")}
                   className="cl-segmented-item whitespace-nowrap px-2 py-0.5 font-medium"
                 >
-                  同国自动容灾
+                  {m.stage2Picker.sameCountryAutoFailover}
                 </button>
                 <button
                   type="button"
@@ -5877,7 +6005,7 @@ function SubStage2TargetPicker({
                   onClick={() => onChangeFailover("reject")}
                   className="cl-segmented-item whitespace-nowrap px-2 py-0.5 font-medium"
                 >
-                  阻断保护
+                  {m.stage2Picker.blockProtection}
                 </button>
               </div>
             </div>
@@ -5925,6 +6053,7 @@ function ConnectionRuleDrawer({
   ) => Promise<void>;
   onError: (msg: string) => void;
 }) {
+  const { locale, m, fmt } = useI18n();
   const destInfo = useMemo(
     () => splitDestinationHostPort(conn.destination),
     [conn.destination]
@@ -5936,16 +6065,16 @@ function ConnectionRuleDrawer({
       const rootSuffix = extractRootDomainSuffix(destInfo.host);
       items.push({
         id: "domain-suffix",
-        label: "按根域名后缀（推荐）",
-        hint: "覆盖该主域名及其所有子域名",
+        label: m.drawer.optRootDomain,
+        hint: m.drawer.optRootDomainHint,
         kind: "DOMAIN-SUFFIX",
         pattern: rootSuffix,
       });
       if (destInfo.host.toLowerCase() !== rootSuffix.toLowerCase()) {
         items.push({
           id: "domain-exact",
-          label: "按完整域名精确匹配",
-          hint: "仅针对当前子域名生效",
+          label: m.drawer.optExactDomain,
+          hint: m.drawer.optExactDomainHint,
           kind: "DOMAIN",
           pattern: destInfo.host.toLowerCase(),
         });
@@ -5955,8 +6084,8 @@ function ConnectionRuleDrawer({
       const exactSuffix = destInfo.isIpv6 ? "/128" : "/32";
       items.push({
         id: "ip-exact",
-        label: "按目标 IP 精确匹配",
-        hint: "仅匹配该单一目标 IP",
+        label: m.drawer.optExactIp,
+        hint: m.drawer.optExactIpHint,
         kind,
         pattern: `${destInfo.host}${exactSuffix}`,
       });
@@ -5965,8 +6094,8 @@ function ConnectionRuleDrawer({
         if (octs.length === 4) {
           items.push({
             id: "ip-24",
-            label: "按 /24 网段匹配",
-            hint: "覆盖同 C 段相邻服务器 IP",
+            label: m.drawer.optCidr24,
+            hint: m.drawer.optCidr24Hint,
             kind: "IP-CIDR",
             pattern: `${octs[0]}.${octs[1]}.${octs[2]}.0/24`,
           });
@@ -5978,8 +6107,8 @@ function ConnectionRuleDrawer({
       const isV6 = conn.resolved_ip.includes(":");
       items.push({
         id: "resolved-ip",
-        label: "按解析出的目标 IP",
-        hint: "基于当前解析的真实 IP 建规",
+        label: m.drawer.optResolvedIp,
+        hint: m.drawer.optResolvedIpHint,
         kind: isV6 ? "IP-CIDR6" : "IP-CIDR",
         pattern: `${conn.resolved_ip}${isV6 ? "/128" : "/32"}`,
       });
@@ -5989,8 +6118,8 @@ function ConnectionRuleDrawer({
     if (appBundle) {
       items.push({
         id: "proc-bundle",
-        label: "按整个 .app 应用包路径",
-        hint: "自动涵盖主程序及其所有 Helper 子进程",
+        label: m.drawer.optAppBundle,
+        hint: m.drawer.optAppBundleHint,
         kind: "PROCESS-PATH",
         pattern: appBundle,
       });
@@ -5999,8 +6128,8 @@ function ConnectionRuleDrawer({
     if (conn.process_path) {
       items.push({
         id: "proc-path",
-        label: "按完整可执行文件路径",
-        hint: "精确锁定该二进制文件",
+        label: m.drawer.optExactExe,
+        hint: m.drawer.optExactExeHint,
         kind: "PROCESS-PATH",
         pattern: conn.process_path,
       });
@@ -6009,15 +6138,15 @@ function ConnectionRuleDrawer({
     if (conn.process_name) {
       items.push({
         id: "proc-name",
-        label: "按进程名称",
-        hint: "匹配同名进程（不区分大小写）",
+        label: m.drawer.optProcessName,
+        hint: m.drawer.optProcessNameHint,
         kind: "PROCESS-NAME",
         pattern: conn.process_name,
       });
     }
 
     return items;
-  }, [destInfo, conn.resolved_ip, conn.process_path, conn.process_name]);
+  }, [destInfo, conn.resolved_ip, conn.process_path, conn.process_name, m]);
 
   const [selectedPresetId, setSelectedPresetId] = useState<string>(
     () => presets[0]?.id ?? "custom"
@@ -6073,7 +6202,7 @@ function ConnectionRuleDrawer({
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!rulePattern.trim()) {
-      onError("匹配内容不能为空");
+      onError(m.drawer.emptyPatternError);
       return;
     }
     setSaving(true);
@@ -6111,9 +6240,9 @@ function ConnectionRuleDrawer({
       >
         <div className="mb-4 flex items-center justify-between">
           <div>
-            <h3 className="cl-heading text-lg font-medium">连接详情与快速分流</h3>
+            <h3 className="cl-heading text-lg font-medium">{m.drawer.title}</h3>
             <p style={{ color: "var(--text-secondary)" }}>
-              检视发起进程与目标地址，一键生成最高优先级规则
+              {m.drawer.subtitle}
             </p>
           </div>
           <button
@@ -6129,8 +6258,9 @@ function ConnectionRuleDrawer({
           <section className="cl-card divide-y">
             {(() => {
               const live = isConnectionLive(conn.status);
-              const meta = getConnectionStatusMeta(conn.status);
+              const meta = getConnectionStatusMeta(conn.status, locale);
               const dur = formatConnDuration(conn.timestamp_ms, conn.closed_at_ms);
+              const displayError = localizeDaemonText(conn.error_message, locale);
               return (
                 <div className="p-3.5" style={{ borderColor: "var(--border-subtle)" }}>
                   <div className="flex items-center justify-between gap-2">
@@ -6151,7 +6281,9 @@ function ConnectionRuleDrawer({
                         className="font-mono text-[11px] tabular-nums"
                         style={{ color: "var(--text-secondary)" }}
                       >
-                        {live ? `已持续 ${dur}` : `耗时 ${dur}`}
+                        {live
+                          ? fmt(m.drawer.activeDuration, { dur })
+                          : fmt(m.drawer.elapsedDuration, { dur })}
                       </span>
                     </div>
 
@@ -6163,7 +6295,11 @@ function ConnectionRuleDrawer({
                         className="cl-btn-secondary inline-flex shrink-0 items-center gap-1.5 px-2.5 py-1 text-[11px] transition hover:border-[var(--danger-text)] hover:text-[var(--danger-text)] disabled:opacity-50"
                       >
                         <Unplug className="h-3 w-3" />
-                        <span>{disconnecting ? "正在断开..." : "断开连接"}</span>
+                        <span>
+                          {disconnecting
+                            ? m.activity.disconnectingAll
+                            : m.drawer.disconnectConn}
+                        </span>
                       </button>
                     )}
                   </div>
@@ -6172,13 +6308,15 @@ function ConnectionRuleDrawer({
                     className="mt-2 flex items-center justify-between font-mono text-[11px] tabular-nums"
                     style={{ color: "var(--text-secondary)" }}
                   >
-                    <span>开始于 {formatTime24h(conn.timestamp_ms)}</span>
+                    <span>
+                      {fmt(m.drawer.startedAt, { time: formatTime24h(conn.timestamp_ms) })}
+                    </span>
                     <span>
                       ↑ {formatBytes(conn.upload_bytes)} · ↓ {formatBytes(conn.download_bytes)}
                     </span>
                   </div>
 
-                  {conn.error_message && (
+                  {displayError && (
                     <div
                       className="cl-well mt-2.5 break-all px-2.5 py-2 text-[11px] leading-relaxed"
                       style={{
@@ -6188,7 +6326,7 @@ function ConnectionRuleDrawer({
                             : "var(--text-secondary)",
                       }}
                     >
-                      {conn.error_message}
+                      {displayError}
                     </div>
                   )}
                 </div>
@@ -6198,16 +6336,16 @@ function ConnectionRuleDrawer({
             <div className="p-3.5" style={{ borderColor: "var(--border-subtle)" }}>
               <div className="flex items-center justify-between">
                 <span style={{ color: "var(--text-muted)" }}>
-                  {destInfo.isIp ? "目标 IP 与端口" : "访问域名与端口"}
+                  {destInfo.isIp ? m.drawer.targetIpPort : m.drawer.targetDomainPort}
                 </span>
                 <button
                   type="button"
-                  onClick={() => onCopy(destInfo.host, "目标地址")}
+                  onClick={() => onCopy(destInfo.host, m.drawer.targetAddressLabel)}
                   className="flex items-center gap-1 rounded px-1.5 py-0.5 opacity-65 hover:opacity-100"
                   style={{ color: "var(--text-secondary)" }}
                 >
                   <Copy className="h-3 w-3" />
-                  <span>复制</span>
+                  <span>{m.common.copy}</span>
                 </button>
               </div>
               <div className="mt-1 break-all font-mono text-[13px] font-medium">
@@ -6218,7 +6356,7 @@ function ConnectionRuleDrawer({
                   className="mt-1 font-mono text-[11px]"
                   style={{ color: "var(--text-secondary)" }}
                 >
-                  解析 IP: {conn.resolved_ip}
+                  {fmt(m.drawer.resolvedIp, { ip: conn.resolved_ip })}
                 </div>
               )}
             </div>
@@ -6226,7 +6364,9 @@ function ConnectionRuleDrawer({
             <div className="p-3.5" style={{ borderColor: "var(--border-subtle)" }}>
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-2">
-                  <span style={{ color: "var(--text-muted)" }}>发起进程</span>
+                  <span style={{ color: "var(--text-muted)" }}>
+                    {m.drawer.sourceProcess}
+                  </span>
                   {conn.process_pid && (
                     <span className="cl-pill px-1.5 py-0.5 font-mono text-[10px]">
                       PID {conn.process_pid}
@@ -6242,25 +6382,25 @@ function ConnectionRuleDrawer({
                       style={{ color: "var(--accent-text)" }}
                     >
                       <Cpu className="h-3 w-3" />
-                      <span>仅看此进程</span>
+                      <span>{m.drawer.focusThisProcess}</span>
                     </button>
                   )}
                   {conn.process_path && (
                     <button
                       type="button"
-                      onClick={() => onCopy(conn.process_path!, "进程路径")}
+                      onClick={() => onCopy(conn.process_path!, m.drawer.processPathLabel)}
                       className="flex items-center gap-1 rounded px-1.5 py-0.5 opacity-65 hover:opacity-100"
                       style={{ color: "var(--text-secondary)" }}
                     >
                       <Copy className="h-3 w-3" />
-                      <span>复制路径</span>
+                      <span>{m.drawer.copyPath}</span>
                     </button>
                   )}
                 </div>
               </div>
 
               <div className="mt-1 font-medium">
-                {conn.process_name ?? "未识别本机进程（局域网或短连接）"}
+                {conn.process_name ?? m.drawer.unknownLocalProcess}
               </div>
               {conn.process_path && (
                 <div
@@ -6277,15 +6417,20 @@ function ConnectionRuleDrawer({
               style={{ borderColor: "var(--border-subtle)" }}
             >
               <div>
-                <div style={{ color: "var(--text-muted)" }}>当前命中规则</div>
+                <div style={{ color: "var(--text-muted)" }}>{m.drawer.matchedRule}</div>
                 <div className="mt-0.5 truncate font-mono" title={conn.matched_rule}>
-                  {conn.matched_rule}
+                  {formatMatchedRuleShort(conn.matched_rule, locale)}
                 </div>
               </div>
               <div>
-                <div style={{ color: "var(--text-muted)" }}>入站与当前出口</div>
-                <div className="mt-0.5 truncate font-mono" title={conn.outbound}>
-                  {conn.inbound} → {conn.outbound}
+                <div style={{ color: "var(--text-muted)" }}>
+                  {m.drawer.inboundAndOutbound}
+                </div>
+                <div
+                  className="mt-0.5 truncate font-mono"
+                  title={localizeDaemonText(conn.outbound, locale)}
+                >
+                  {conn.inbound} → {localizeDaemonText(conn.outbound, locale)}
                 </div>
               </div>
             </div>
@@ -6293,7 +6438,7 @@ function ConnectionRuleDrawer({
 
           {/* Section 2: Surge-Style Quick Rule Builder (Unified Radio Sheet) */}
           <form onSubmit={handleSubmit} className="space-y-3">
-            <div className="font-medium">由此连接快速创建分流规则</div>
+            <div className="font-medium">{m.drawer.quickRuleHeading}</div>
 
             <div className="cl-card divide-y overflow-hidden">
               {presets.map((p) => {
@@ -6349,7 +6494,7 @@ function ConnectionRuleDrawer({
                   className="mb-1 block text-[11px]"
                   style={{ color: "var(--text-secondary)" }}
                 >
-                  规则内容（可按需微调，支持 * 通配符）
+                  {m.drawer.patternLabel}
                 </label>
                 <div className="flex gap-1.5">
                   <select
@@ -6384,7 +6529,7 @@ function ConnectionRuleDrawer({
                   className="mb-1 block text-[11px]"
                   style={{ color: "var(--text-secondary)" }}
                 >
-                  指定一级出站策略
+                  {m.drawer.stage1TargetLabel}
                 </label>
                 <select
                   value={ruleTarget}
@@ -6410,13 +6555,15 @@ function ConnectionRuleDrawer({
                       className="text-[11px] font-medium"
                       style={{ color: "var(--text-secondary)" }}
                     >
-                      「{matchedSub.name}」内部二次分流（可选）
+                      {fmt(m.drawer.stage2Heading, { name: matchedSub.name })}
                     </span>
                     <span
                       className="font-mono text-[10px]"
                       style={{ color: "var(--text-muted)" }}
                     >
-                      {matchedSub.nodes.length} 个内部节点
+                      {fmt(m.common.internalNodesCount, {
+                        count: matchedSub.nodes.length,
+                      })}
                     </span>
                   </div>
 
@@ -6438,7 +6585,7 @@ function ConnectionRuleDrawer({
                 disabled={saving}
                 className="cl-btn-primary w-full py-2 text-xs font-medium disabled:opacity-50"
               >
-                {saving ? "保存中..." : "置顶保存并立即生效"}
+                {saving ? m.common.saving : m.drawer.savePinButton}
               </button>
             </div>
           </form>
@@ -6475,6 +6622,7 @@ function SettingsModal({
   onSavedConfig: (cfg: AppConfig) => void;
   onError: (msg: string) => void;
 }) {
+  const { languageMode, setLanguageMode, locale, m, fmt } = useI18n();
   const [rawYaml, setRawYaml] = useState("");
   const [loading, setLoading] = useState(true);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
@@ -6505,7 +6653,7 @@ function SettingsModal({
     try {
       const updated = await api.setLaunchAtLogin(next);
       setServiceStatus(updated);
-      onNotify("ok", next ? "已开启登录时自动启动（静默常驻菜单栏）" : "已关闭开机自动启动");
+      onNotify("ok", next ? m.toasts.launchAtLoginOn : m.toasts.launchAtLoginOff);
     } catch (e: unknown) {
       onError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -6517,11 +6665,11 @@ function SettingsModal({
     if (serviceBusy) return;
     setServiceBusy("install");
     try {
-      onNotify("ok", "请在授权窗口输入管理员密码以安装 macOS 免密 TUN 后台服务...");
+      onNotify("ok", m.toasts.installServicePrompt);
       const updated = await api.installTunService();
       setServiceStatus(updated);
       await onRefreshAll();
-      onNotify("ok", "免密 TUN 后台服务已安装并激活，此后开关 TUN 与重启均无需再输密码");
+      onNotify("ok", m.toasts.installServiceDone);
     } catch (e: unknown) {
       onError(e instanceof Error ? e.message : String(e));
       api
@@ -6537,11 +6685,11 @@ function SettingsModal({
     if (serviceBusy) return;
     setServiceBusy("uninstall");
     try {
-      onNotify("ok", "请在授权窗口确认卸载系统后台服务...");
+      onNotify("ok", m.toasts.uninstallServicePrompt);
       const updated = await api.uninstallTunService();
       setServiceStatus(updated);
       await onRefreshAll();
-      onNotify("ok", "已卸载免密 TUN 后台服务并切换回普通用户模式");
+      onNotify("ok", m.toasts.uninstallServiceDone);
     } catch (e: unknown) {
       onError(e instanceof Error ? e.message : String(e));
       api
@@ -6574,10 +6722,10 @@ function SettingsModal({
       const info = await api.checkAppUpdate();
       onUpdateInfoChange(info);
       if (info.has_update) {
-        onNotify("ok", `发现新版本 v${info.latest_version}`);
+        onNotify("ok", fmt(m.toasts.updateAvailable, { version: info.latest_version }));
       } else {
         setCheckedUpToDate(true);
-        onNotify("ok", `当前 v${info.current_version} 已是最新版本`);
+        onNotify("ok", fmt(m.toasts.alreadyLatest, { version: info.current_version }));
       }
     } catch (e: unknown) {
       onError(e instanceof Error ? e.message : String(e));
@@ -6593,7 +6741,7 @@ function SettingsModal({
       downloaded_bytes: 0,
       total_bytes: updateInfo?.asset_size ?? 0,
       percent: 1,
-      message: "正在准备下载并校验更新包...",
+      message: m.settings.preparingUpdate,
     });
     try {
       await api.downloadAndInstallUpdate();
@@ -6626,7 +6774,7 @@ function SettingsModal({
         className="cl-card flex max-h-[88vh] w-full max-w-2xl flex-col overflow-y-auto p-6 text-xs shadow-2xl"
       >
         <div className="mb-5 flex items-center justify-between">
-          <h3 className="cl-heading text-lg font-medium">偏好与高级配置</h3>
+          <h3 className="cl-heading text-lg font-medium">{m.settings.title}</h3>
           <button
             onClick={onClose}
             disabled={installingUpdate}
@@ -6644,7 +6792,7 @@ function SettingsModal({
           <div className="flex items-center justify-between gap-4">
             <div>
               <div className="flex items-center gap-2">
-                <span className="text-sm font-medium">版本与软件更新</span>
+                <span className="text-sm font-medium">{m.settings.versionTitle}</span>
                 <span
                   className="rounded-md px-2 py-0.5 font-mono text-[11px]"
                   style={{
@@ -6652,16 +6800,16 @@ function SettingsModal({
                     color: "var(--text-secondary)",
                   }}
                 >
-                  v{updateInfo?.current_version ?? "0.1.0-beta.14"}
+                  v{updateInfo?.current_version ?? "0.1.0-beta.18"}
                 </span>
                 {checkedUpToDate && !updateInfo?.has_update && (
                   <span className="text-[11px]" style={{ color: "var(--ok-text)" }}>
-                    已是最新
+                    {m.settings.upToDate}
                   </span>
                 )}
               </div>
               <div className="mt-0.5" style={{ color: "var(--text-secondary)" }}>
-                支持通过当前代理链路自动检测 GitHub Release、校验 SHA256 并原位替换重启
+                {m.settings.versionDesc}
               </div>
             </div>
 
@@ -6672,7 +6820,9 @@ function SettingsModal({
               className="cl-btn-secondary flex shrink-0 items-center gap-1.5 px-3 py-1.5"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${checkingUpdate ? "animate-spin" : ""}`} />
-              <span>{checkingUpdate ? "正在检查..." : "检查更新"}</span>
+              <span>
+                {checkingUpdate ? m.settings.checkingUpdate : m.settings.checkUpdate}
+              </span>
             </button>
           </div>
 
@@ -6688,7 +6838,9 @@ function SettingsModal({
                 <div className="min-w-0">
                   <div className="flex items-center gap-2 font-medium">
                     <span style={{ color: "var(--accent)" }}>
-                      发现新版本 v{updateInfo.latest_version}
+                      {fmt(m.settings.newVersionFound, {
+                        version: updateInfo.latest_version,
+                      })}
                     </span>
                     {updateInfo.asset_size > 0 && (
                       <span
@@ -6703,7 +6855,9 @@ function SettingsModal({
                     className="mt-0.5 truncate font-mono text-[11px]"
                     style={{ color: "var(--text-muted)" }}
                   >
-                    安装目标：{updateInfo.install_target_path}
+                    {fmt(m.settings.installTarget, {
+                      path: updateInfo.install_target_path,
+                    })}
                   </div>
                 </div>
 
@@ -6715,7 +6869,11 @@ function SettingsModal({
                     className="cl-btn-primary flex shrink-0 items-center gap-1.5 px-3.5 py-1.5"
                   >
                     <Download className="h-3.5 w-3.5" />
-                    <span>{installingUpdate ? "正在更新..." : "下载并重启安装"}</span>
+                    <span>
+                      {installingUpdate
+                        ? m.settings.updating
+                        : m.settings.downloadAndInstall}
+                    </span>
                   </button>
                 )}
               </div>
@@ -6738,7 +6896,7 @@ function SettingsModal({
                     className="mt-1.5 flex items-center justify-between text-[11px]"
                     style={{ color: "var(--text-secondary)" }}
                   >
-                    <span>{updateProgress.message}</span>
+                    <span>{localizeUpdateProgress(updateProgress, locale)}</span>
                     <span className="font-mono tabular-nums">
                       {Math.round(updateProgress.percent)}%
                     </span>
@@ -6768,13 +6926,17 @@ function SettingsModal({
             <div className="flex items-center justify-between gap-4">
               <div className="min-w-0">
                 <div className="flex items-center gap-2">
-                  <span className="text-sm font-medium">登录时自动启动</span>
+                  <span className="text-sm font-medium">
+                    {m.settings.launchAtLoginTitle}
+                  </span>
                   {serviceStatus.launch_at_login && (
-                    <span className="cl-pill-ok px-1.5 py-0.5 text-[10px]">已开启</span>
+                    <span className="cl-pill-ok px-1.5 py-0.5 text-[10px]">
+                      {m.settings.enabledBadge}
+                    </span>
                   )}
                 </div>
                 <div className="mt-0.5 leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-                  开机登录 macOS 时静默启动并常驻菜单栏托盘，不弹出主窗口
+                  {m.settings.launchAtLoginDesc}
                 </div>
               </div>
               <ClaudeSwitch
@@ -6792,10 +6954,10 @@ function SettingsModal({
             <div className="flex items-start justify-between gap-4">
               <div className="min-w-0">
                 <div className="flex flex-wrap items-center gap-2">
-                  <span className="text-sm font-medium">免密 TUN 后台服务</span>
+                  <span className="text-sm font-medium">{m.settings.tunServiceTitle}</span>
                   {serviceStatus.service_running && !serviceStatus.service_needs_repair ? (
                     <span className="cl-pill-ok px-1.5 py-0.5 text-[10px]">
-                      运行中 · root
+                      {m.settings.serviceRunningRoot}
                     </span>
                   ) : serviceStatus.service_needs_repair ? (
                     <span
@@ -6805,7 +6967,7 @@ function SettingsModal({
                         color: "var(--accent)",
                       }}
                     >
-                      需要修复
+                      {m.settings.serviceNeedsRepair}
                     </span>
                   ) : (
                     <span
@@ -6815,16 +6977,16 @@ function SettingsModal({
                         color: "var(--text-muted)",
                       }}
                     >
-                      未安装
+                      {m.settings.serviceNotInstalled}
                     </span>
                   )}
                 </div>
                 <div className="mt-0.5 leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-                  通过一次管理员授权注册系统 LaunchDaemon，此后开机、重开应用及反复开关 TUN 均无需再输密码；退出应用（Cmd+Q）时自动进入待命态并还原系统代理、DNS 与 IPv6
+                  {m.settings.tunServiceDesc}
                 </div>
                 {!serviceStatus.can_install && serviceStatus.block_reason && (
                   <div className="mt-1.5 text-[11px]" style={{ color: "var(--accent)" }}>
-                    {serviceStatus.block_reason}
+                    {localizeDaemonText(serviceStatus.block_reason, locale)}
                   </div>
                 )}
               </div>
@@ -6842,10 +7004,10 @@ function SettingsModal({
                     <Shield className="h-3.5 w-3.5" />
                     <span>
                       {serviceBusy === "install"
-                        ? "正在安装..."
+                        ? m.settings.installing
                         : serviceStatus.service_needs_repair
-                          ? "修复并重装"
-                          : "安装免密服务"}
+                          ? m.settings.repairAndReinstall
+                          : m.settings.installService}
                     </span>
                   </button>
                 )}
@@ -6856,7 +7018,9 @@ function SettingsModal({
                     disabled={installingUpdate || serviceBusy !== null}
                     className="cl-btn-secondary whitespace-nowrap px-3 py-1.5"
                   >
-                    {serviceBusy === "uninstall" ? "正在卸载..." : "卸载服务"}
+                    {serviceBusy === "uninstall"
+                      ? m.settings.uninstalling
+                      : m.settings.uninstallService}
                   </button>
                 )}
               </div>
@@ -6864,24 +7028,59 @@ function SettingsModal({
           </div>
         )}
 
-        {/* Appearance Row */}
+        {/* Language Row (Extensible Multi-Locale Picker) */}
         <div
-          className="mb-5 flex items-center justify-between pb-5"
+          className="mb-5 flex items-center justify-between gap-4 pb-5"
           style={{ borderBottom: "1px solid var(--border-subtle)" }}
         >
-          <div>
-            <div className="text-sm font-medium">外观主题</div>
+          <div className="min-w-0">
+            <div className="text-sm font-medium">{m.settings.languageTitle}</div>
             <div className="mt-0.5" style={{ color: "var(--text-secondary)" }}>
-              选择浅色、深色或自动跟随 macOS 系统外观
+              {m.settings.languageDesc}
             </div>
           </div>
 
-          <div className="cl-segmented inline-flex text-xs">
+          <div className="cl-segmented inline-flex shrink-0 text-xs">
+            <button
+              type="button"
+              data-active={languageMode === "system"}
+              onClick={() => setLanguageMode("system")}
+              className="cl-segmented-item whitespace-nowrap px-3 py-1.5 font-medium"
+            >
+              {m.settings.languageSystem}
+            </button>
+            {SUPPORTED_LANGUAGES.map((lang) => (
+              <button
+                key={lang.id}
+                type="button"
+                data-active={languageMode === lang.id}
+                onClick={() => setLanguageMode(lang.id)}
+                className="cl-segmented-item whitespace-nowrap px-3 py-1.5 font-medium"
+              >
+                {lang.nativeLabel}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {/* Appearance Row */}
+        <div
+          className="mb-5 flex items-center justify-between gap-4 pb-5"
+          style={{ borderBottom: "1px solid var(--border-subtle)" }}
+        >
+          <div>
+            <div className="text-sm font-medium">{m.settings.themeTitle}</div>
+            <div className="mt-0.5" style={{ color: "var(--text-secondary)" }}>
+              {m.settings.themeDesc}
+            </div>
+          </div>
+
+          <div className="cl-segmented inline-flex shrink-0 text-xs">
             {(
               [
-                { id: "light", label: "浅色", icon: Sun },
-                { id: "dark", label: "深色", icon: Moon },
-                { id: "system", label: "跟随系统", icon: Monitor },
+                { id: "light", label: m.settings.themeLight, icon: Sun },
+                { id: "dark", label: m.settings.themeDark, icon: Moon },
+                { id: "system", label: m.settings.themeSystem, icon: Monitor },
               ] as const
             ).map((opt) => {
               const Icon = opt.icon;
@@ -6891,7 +7090,7 @@ function SettingsModal({
                   type="button"
                   data-active={themeMode === opt.id}
                   onClick={() => onChangeTheme(opt.id)}
-                  className="cl-segmented-item flex items-center gap-1.5 px-3 py-1.5 font-medium"
+                  className="cl-segmented-item flex items-center gap-1.5 whitespace-nowrap px-3 py-1.5 font-medium"
                 >
                   <Icon className="h-3.5 w-3.5" />
                   <span>{opt.label}</span>
@@ -6907,17 +7106,17 @@ function SettingsModal({
           style={{ borderBottom: "1px solid var(--border-subtle)" }}
         >
           <div className="min-w-0">
-            <div className="text-sm font-medium">测速延迟显示</div>
+            <div className="text-sm font-medium">{m.settings.latencyTitle}</div>
             <div className="mt-0.5 leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-              「平衡延迟」测量复用隧道后的单次往返耗时，剔除首次 TLS/REALITY 握手开销；「真实延迟」为包含完整建连握手的冷启动首包耗时
+              {m.settings.latencyDesc}
             </div>
           </div>
 
           <div className="cl-segmented inline-flex shrink-0 text-xs">
             {(
               [
-                { id: "balanced", label: "平衡延迟" },
-                { id: "real", label: "真实延迟" },
+                { id: "balanced", label: m.settings.latencyBalanced },
+                { id: "real", label: m.settings.latencyReal },
               ] as const
             ).map((opt) => (
               <button
@@ -6936,7 +7135,7 @@ function SettingsModal({
         {/* Raw Config YAML */}
         <div className="flex min-h-0 flex-1 flex-col">
           <div className="mb-2 flex items-center justify-between">
-            <span className="font-medium">配置文件热重载编辑</span>
+            <span className="font-medium">{m.settings.rawConfigTitle}</span>
             {configPath && (
               <span className="font-mono text-[11px]" style={{ color: "var(--text-muted)" }}>
                 {configPath}
@@ -6945,17 +7144,17 @@ function SettingsModal({
           </div>
           <textarea
             rows={12}
-            value={loading ? "正在加载..." : rawYaml}
+            value={loading ? m.common.loading : rawYaml}
             onChange={(e) => setRawYaml(e.target.value)}
             spellCheck={false}
             className="cl-input min-h-[240px] flex-1 resize-none p-3.5 font-mono text-xs leading-relaxed"
           />
           <div className="mt-4 flex justify-end gap-2">
             <button onClick={onClose} className="cl-btn-secondary px-4 py-2">
-              关闭
+              {m.common.close}
             </button>
             <button onClick={saveYaml} className="cl-btn-primary px-4 py-2">
-              保存并热重载
+              {m.settings.saveAndReload}
             </button>
           </div>
         </div>
@@ -6977,6 +7176,7 @@ function AddPeerModal({
   onCreateManual: (node: OutboundConfig) => Promise<void>;
   onError: (msg: string) => void;
 }) {
+  const { m } = useI18n();
   const [mode, setMode] = useState<"link" | "manual">("link");
   const [busy, setBusy] = useState(false);
 
@@ -7021,7 +7221,7 @@ function AddPeerModal({
     e.preventDefault();
     const p = Number(port);
     if (!name.trim() || !server.trim() || !p) {
-      onError("请填写完整的节点名称、服务器地址与端口");
+      onError(m.nodeDetail.missingRequiredFields);
       return;
     }
     setBusy(true);
@@ -7102,7 +7302,7 @@ function AddPeerModal({
         className="cl-card w-full max-w-lg p-6 text-xs shadow-2xl"
       >
         <div className="mb-4 flex items-center justify-between">
-          <h3 className="cl-heading text-lg font-medium">添加节点或订阅</h3>
+          <h3 className="cl-heading text-lg font-medium">{m.addPeer.title}</h3>
           <button
             onClick={onClose}
             className="cl-btn-ghost p-1"
@@ -7118,7 +7318,7 @@ function AddPeerModal({
             onClick={() => setMode("link")}
             className="cl-segmented-item py-1.5 font-medium"
           >
-            链接导入 (订阅 / URI)
+            {m.addPeer.tabLink}
           </button>
           <button
             type="button"
@@ -7126,7 +7326,7 @@ function AddPeerModal({
             onClick={() => setMode("manual")}
             className="cl-segmented-item py-1.5 font-medium"
           >
-            手动配置节点
+            {m.addPeer.tabManual}
           </button>
         </div>
 
@@ -7137,13 +7337,13 @@ function AddPeerModal({
                 className="mb-1.5 block font-medium"
                 style={{ color: "var(--text-secondary)" }}
               >
-                订阅地址或分享链接
+                {m.addPeer.linkLabel}
               </label>
               <textarea
                 rows={3}
                 value={linkText}
                 onChange={(e) => setLinkText(e.target.value)}
-                placeholder="粘贴 https://... (Clash 订阅) 或 vless:// / trojan:// / ss:// 单节点链接"
+                placeholder={m.addPeer.linkPlaceholder}
                 className="cl-input w-full resize-none p-3 font-mono text-xs"
               />
             </div>
@@ -7152,12 +7352,12 @@ function AddPeerModal({
                 className="mb-1.5 block font-medium"
                 style={{ color: "var(--text-secondary)" }}
               >
-                订阅显示名称 (可选)
+                {m.addPeer.subNameLabel}
               </label>
               <input
                 value={subTitle}
                 onChange={(e) => setSubTitle(e.target.value)}
-                placeholder="留空则自动读取订阅名称"
+                placeholder={m.addPeer.subNamePlaceholder}
                 className="cl-input w-full px-3 py-2"
               />
             </div>
@@ -7167,17 +7367,18 @@ function AddPeerModal({
                   className="mb-1.5 block font-medium"
                   style={{ color: "var(--text-secondary)" }}
                 >
-                  前置代理 / 链式跳板 (可选)
+                  {m.addPeer.detourLabel}
                 </label>
                 <select
                   value={detour}
                   onChange={(e) => setDetour(e.target.value)}
                   className="cl-select w-full px-3 py-2 font-mono text-xs"
                 >
-                  <option value="">无（本地直连）</option>
+                  <option value="">{m.outbounds.detourNone}</option>
                   {detourOptions.map((cand) => (
                     <option key={cand.name} value={cand.name}>
-                      {cand.name} ({cand.kind === "sub" ? "Clash 订阅" : "独立节点"})
+                      {cand.name} (
+                      {cand.kind === "sub" ? m.common.clashSub : m.common.standaloneNode})
                     </option>
                   ))}
                 </select>
@@ -7189,14 +7390,14 @@ function AddPeerModal({
                 onClick={onClose}
                 className="cl-btn-secondary px-4 py-2"
               >
-                取消
+                {m.common.cancel}
               </button>
               <button
                 type="submit"
                 disabled={busy}
                 className="cl-btn-primary px-4 py-2 disabled:opacity-50"
               >
-                {busy ? "导入中..." : "确认导入"}
+                {busy ? m.addPeer.importing : m.addPeer.confirmImport}
               </button>
             </div>
           </form>
@@ -7208,7 +7409,7 @@ function AddPeerModal({
                   className="mb-1.5 block whitespace-nowrap font-medium"
                   style={{ color: "var(--text-secondary)" }}
                 >
-                  协议类型
+                  {m.addPeer.protocolType}
                 </label>
                 <select
                   value={proto}
@@ -7227,12 +7428,12 @@ function AddPeerModal({
                   className="mb-1.5 block whitespace-nowrap font-medium"
                   style={{ color: "var(--text-secondary)" }}
                 >
-                  节点名称
+                  {m.nodeDetail.nodeName}
                 </label>
                 <input
                   value={name}
                   onChange={(e) => setName(e.target.value)}
-                  placeholder="例如 HK-Reality"
+                  placeholder={m.addPeer.nodeNamePlaceholder}
                   className="cl-input w-full px-3 py-2"
                 />
               </div>
@@ -7244,12 +7445,12 @@ function AddPeerModal({
                   className="mb-1.5 block whitespace-nowrap font-medium"
                   style={{ color: "var(--text-secondary)" }}
                 >
-                  服务器地址
+                  {m.nodeDetail.serverAddress}
                 </label>
                 <input
                   value={server}
                   onChange={(e) => setServer(e.target.value)}
-                  placeholder="example.com 或 IP"
+                  placeholder={m.addPeer.serverPlaceholder}
                   className="cl-input w-full px-3 py-2 font-mono"
                 />
               </div>
@@ -7258,7 +7459,7 @@ function AddPeerModal({
                   className="mb-1.5 block whitespace-nowrap font-medium"
                   style={{ color: "var(--text-secondary)" }}
                 >
-                  端口
+                  {m.nodeDetail.port}
                 </label>
                 <input
                   value={port}
@@ -7291,7 +7492,7 @@ function AddPeerModal({
                       className="mb-1.5 block whitespace-nowrap font-medium"
                       style={{ color: "var(--text-secondary)" }}
                     >
-                      传输协议
+                      {m.nodeDetail.transport}
                     </label>
                     <select
                       value={transport}
@@ -7310,7 +7511,7 @@ function AddPeerModal({
                       className="mb-1.5 block whitespace-nowrap font-medium"
                       style={{ color: "var(--text-secondary)" }}
                     >
-                      流控 (Flow)
+                      {m.nodeDetail.flow}
                     </label>
                     <input
                       value={flow}
@@ -7327,7 +7528,7 @@ function AddPeerModal({
                       className="mb-1.5 block whitespace-nowrap font-medium"
                       style={{ color: "var(--text-secondary)" }}
                     >
-                      SNI 域名
+                      {m.nodeDetail.sniDomain}
                     </label>
                     <input
                       value={sni}
@@ -7346,7 +7547,7 @@ function AddPeerModal({
                     <input
                       value={sid}
                       onChange={(e) => setSid(e.target.value)}
-                      placeholder="可选"
+                      placeholder={m.common.optional}
                       className="cl-input w-full px-3 py-2 font-mono"
                     />
                   </div>
@@ -7363,7 +7564,7 @@ function AddPeerModal({
                     <input
                       value={pbk}
                       onChange={(e) => setPbk(e.target.value)}
-                      placeholder="粘贴服务端 Public Key"
+                      placeholder={m.addPeer.publicKeyPlaceholder}
                       className="cl-input w-full px-3 py-2 font-mono"
                     />
                   </div>
@@ -7378,7 +7579,7 @@ function AddPeerModal({
                     className="mb-1.5 block whitespace-nowrap font-medium"
                     style={{ color: "var(--text-secondary)" }}
                   >
-                    连接密码
+                    {m.nodeDetail.password}
                   </label>
                   <input
                     type="password"
@@ -7392,7 +7593,7 @@ function AddPeerModal({
                     className="mb-1.5 block whitespace-nowrap font-medium"
                     style={{ color: "var(--text-secondary)" }}
                   >
-                    SNI 域名 (可选)
+                    {m.addPeer.sniOptional}
                   </label>
                   <input
                     value={sni}
@@ -7410,7 +7611,7 @@ function AddPeerModal({
                     className="mb-1.5 block whitespace-nowrap font-medium"
                     style={{ color: "var(--text-secondary)" }}
                   >
-                    加密套件
+                    {m.nodeDetail.cipher}
                   </label>
                   <select
                     value={cipher}
@@ -7427,7 +7628,7 @@ function AddPeerModal({
                     className="mb-1.5 block whitespace-nowrap font-medium"
                     style={{ color: "var(--text-secondary)" }}
                   >
-                    连接密码
+                    {m.nodeDetail.password}
                   </label>
                   <input
                     type="password"
@@ -7446,7 +7647,7 @@ function AddPeerModal({
                     className="mb-1.5 block whitespace-nowrap font-medium"
                     style={{ color: "var(--text-secondary)" }}
                   >
-                    用户名 (可选)
+                    {m.nodeDetail.usernameOptional}
                   </label>
                   <input
                     value={username}
@@ -7459,7 +7660,7 @@ function AddPeerModal({
                     className="mb-1.5 block whitespace-nowrap font-medium"
                     style={{ color: "var(--text-secondary)" }}
                   >
-                    密码 (可选)
+                    {m.nodeDetail.passwordOptional}
                   </label>
                   <input
                     type="password"
@@ -7477,17 +7678,18 @@ function AddPeerModal({
                   className="mb-1.5 block font-medium"
                   style={{ color: "var(--text-secondary)" }}
                 >
-                  前置代理 / 链式跳板 (可选)
+                  {m.addPeer.detourLabel}
                 </label>
                 <select
                   value={detour}
                   onChange={(e) => setDetour(e.target.value)}
                   className="cl-select w-full px-3 py-2 font-mono text-xs"
                 >
-                  <option value="">无（本地直连）</option>
+                  <option value="">{m.outbounds.detourNone}</option>
                   {detourOptions.map((cand) => (
                     <option key={cand.name} value={cand.name}>
-                      {cand.name} ({cand.kind === "sub" ? "Clash 订阅" : "独立节点"})
+                      {cand.name} (
+                      {cand.kind === "sub" ? m.common.clashSub : m.common.standaloneNode})
                     </option>
                   ))}
                 </select>
@@ -7499,14 +7701,14 @@ function AddPeerModal({
                 onClick={onClose}
                 className="cl-btn-secondary px-4 py-2"
               >
-                取消
+                {m.common.cancel}
               </button>
               <button
                 type="submit"
                 disabled={busy}
                 className="cl-btn-primary px-4 py-2 disabled:opacity-50"
               >
-                保存节点
+                {m.addPeer.saveNode}
               </button>
             </div>
           </form>

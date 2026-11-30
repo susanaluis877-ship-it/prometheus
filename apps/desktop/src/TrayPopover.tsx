@@ -19,6 +19,13 @@ import {
 } from "lucide-react";
 import { api, ApiClientError, DAEMON_WS } from "./api";
 import {
+  countryNameShort,
+  formatCountry,
+  localizeDaemonText,
+  useI18n,
+  type ResolvedLocale,
+} from "./i18n";
+import {
   formatLatencyTooltip,
   LATENCY_MODE_EVENT,
   LATENCY_MODE_STORAGE_KEY,
@@ -40,35 +47,6 @@ import type {
 type TrayTab = "route" | "status";
 type TrayDrillPeer = { kind: "sub"; id: string } | { kind: "node"; name: string };
 
-const COUNTRY_LABELS: Record<string, string> = {
-  HK: "香港",
-  TW: "台湾",
-  JP: "日本",
-  SG: "新加坡",
-  KR: "韩国",
-  US: "美国",
-  CA: "加拿大",
-  GB: "英国",
-  DE: "德国",
-  FR: "法国",
-  NL: "荷兰",
-  IT: "意大利",
-  CH: "瑞士",
-  RU: "俄罗斯",
-  UA: "乌克兰",
-  TR: "土耳其",
-  AU: "澳大利亚",
-  IN: "印度",
-  MY: "马来西亚",
-  TH: "泰国",
-  VN: "越南",
-  PH: "菲律宾",
-  ID: "印尼",
-  BR: "巴西",
-  KZ: "哈萨克",
-  CN: "中国",
-};
-
 const REGION_PRIORITY_ORDER = [
   "HK",
   "TW",
@@ -83,18 +61,6 @@ const REGION_PRIORITY_ORDER = [
   "CA",
   "AU",
 ];
-
-function countryNameShort(cc: string): string {
-  const up = cc.toUpperCase();
-  if (up === "OTHER") return "其他";
-  return COUNTRY_LABELS[up] ?? up;
-}
-
-function formatCountry(cc?: string | null): string {
-  if (!cc) return "";
-  const up = cc.toUpperCase();
-  return COUNTRY_LABELS[up] ? `${COUNTRY_LABELS[up]} · ${up}` : up;
-}
 
 function inferCountryFromNodeName(name: string): string | null {
   const s = name.toLowerCase();
@@ -130,7 +96,8 @@ interface TrayRegionGroup {
 function groupSubNodes(
   sub: SubscriptionConfig,
   telemetry?: Record<string, NodeRuntimeTelemetry>,
-  latencyMode: LatencyDisplayMode = "balanced"
+  latencyMode: LatencyDisplayMode = "balanced",
+  locale?: ResolvedLocale
 ): TrayRegionGroup[] {
   const buckets = new Map<string, TrayEnrichedNode[]>();
   for (const node of sub.nodes) {
@@ -156,7 +123,7 @@ function groupSubNodes(
       if (aTier !== bTier) return aTier - bTier;
       return (a.latencyMs ?? 999999) - (b.latencyMs ?? 999999);
     });
-    groups.push({ code, label: countryNameShort(code), nodes: list });
+    groups.push({ code, label: countryNameShort(code, locale), nodes: list });
   }
   groups.sort((a, b) => {
     if (a.code === "OTHER") return 1;
@@ -217,6 +184,7 @@ function CompactSwitch({
 }
 
 export default function TrayPopover() {
+  const { locale, m, fmt } = useI18n();
   const [status, setStatus] = useState<EngineStatus | null>(null);
   const [config, setConfig] = useState<AppConfig | null>(null);
   const [connections, setConnections] = useState<ConnectionRecord[]>([]);
@@ -459,7 +427,7 @@ export default function TrayPopover() {
     try {
       const next = !status.system_proxy_enabled;
       setStatus(await api.setSystemProxy(next));
-      notify("ok", next ? "已开启系统代理" : "已关闭系统代理");
+      notify("ok", next ? m.toasts.sysProxyEnabled : m.toasts.sysProxyDisabled);
     } catch (e: unknown) {
       notify("err", e instanceof Error ? e.message : String(e));
     } finally {
@@ -473,14 +441,14 @@ export default function TrayPopover() {
     const target = !status.tun_enabled;
     try {
       setStatus(await api.setTun(target));
-      notify("ok", target ? "TUN 已启动" : "TUN 已关闭");
+      notify("ok", target ? m.toasts.tunStartedShort : m.toasts.tunStoppedShort);
     } catch (e: unknown) {
       if (e instanceof ApiClientError && e.code === "REQUIRES_ROOT" && target) {
         try {
-          notify("ok", "请授权管理员密码以启动 TUN...");
+          notify("ok", m.toasts.tunAuthPromptShort);
           await api.elevateDaemonForTun();
           await refreshData();
-          notify("ok", "TUN 已启动");
+          notify("ok", m.toasts.tunStartedShort);
         } catch (elevErr: unknown) {
           notify("err", elevErr instanceof Error ? elevErr.message : String(elevErr));
         }
@@ -500,7 +468,7 @@ export default function TrayPopover() {
       const nextStatus = await api.setAllowLan(next);
       setStatus(nextStatus);
       setConfig(await api.getConfig());
-      notify("ok", next ? "已开启局域网连接" : "已关闭局域网连接");
+      notify("ok", next ? m.toasts.lanEnabled : m.toasts.lanDisabledShort);
     } catch (e: unknown) {
       if (config && e instanceof ApiClientError && e.message.includes("404")) {
         try {
@@ -514,7 +482,7 @@ export default function TrayPopover() {
           });
           setConfig(saved);
           setStatus(await api.getStatus());
-          notify("ok", next ? "已开启局域网连接" : "已关闭局域网连接");
+          notify("ok", next ? m.toasts.lanEnabled : m.toasts.lanDisabledShort);
           return;
         } catch (err2: unknown) {
           notify("err", err2 instanceof Error ? err2.message : String(err2));
@@ -535,7 +503,12 @@ export default function TrayPopover() {
     try {
       setConfig(await api.setSubscriptionDefaultExit(subId, mode, nodeName ?? null));
       setStatus(await api.getStatus());
-      notify("ok", mode === "auto-fastest" ? "已切换为自动最快" : `已切换出口：${nodeName}`);
+      notify(
+        "ok",
+        mode === "auto-fastest"
+          ? m.toasts.traySubExitAuto
+          : fmt(m.toasts.traySubExitManual, { node: nodeName ?? "" })
+      );
     } catch (e: unknown) {
       notify("err", e instanceof Error ? e.message : String(e));
     }
@@ -547,7 +520,12 @@ export default function TrayPopover() {
       const res = await api.probeSubscription(subId);
       setConfig(res.config);
       setStatus(await api.getStatus());
-      notify("ok", res.winner ? `测速完成 · 最快 ${res.winner}` : "测速完成");
+      notify(
+        "ok",
+        res.winner
+          ? fmt(m.toasts.trayProbeFinishedWinner, { winner: res.winner })
+          : m.toasts.trayProbeFinished
+      );
     } catch (e: unknown) {
       notify("err", e instanceof Error ? e.message : String(e));
     } finally {
@@ -567,8 +545,8 @@ export default function TrayPopover() {
       const dual =
         res.real_latency_ms != null
           ? latencyMode === "real"
-            ? ` (平衡 ${res.latency_ms}ms)`
-            : ` (真实 ${res.real_latency_ms}ms)`
+            ? fmt(m.latency.pingDualBalancedCompact, { ms: res.latency_ms })
+            : fmt(m.latency.pingDualRealCompact, { ms: res.real_latency_ms })
           : "";
       notify("ok", `${name}: ${shown} ms${dual}`);
     } catch (e: unknown) {
@@ -608,7 +586,7 @@ export default function TrayPopover() {
          ==================================================================== */}
       {activeSub ? (
         (() => {
-          const groups = groupSubNodes(activeSub, status?.node_telemetry, latencyMode);
+          const groups = groupSubNodes(activeSub, status?.node_telemetry, latencyMode, locale);
           const effRegion = groups.some((g) => g.code === regionFilter)
             ? regionFilter
             : "ALL";
@@ -640,7 +618,7 @@ export default function TrayPopover() {
                   className="cl-btn-ghost -ml-1 inline-flex items-center gap-1 px-2 py-1 text-xs font-medium"
                 >
                   <ArrowLeft className="h-3.5 w-3.5" />
-                  <span>返回</span>
+                  <span>{m.common.back}</span>
                 </button>
 
                 <span className="min-w-0 flex-1 truncate text-center text-[13px] font-semibold">
@@ -652,14 +630,14 @@ export default function TrayPopover() {
                   disabled={busyAction === `probe-${activeSub.id}`}
                   onClick={() => handleProbeSub(activeSub.id)}
                   className="cl-btn-ghost inline-flex items-center gap-1 px-2 py-1 text-[11px]"
-                  title="全量测速"
+                  title={m.tray.probeAllTooltip}
                 >
                   <RefreshCw
                     className={`h-3 w-3 ${
                       busyAction === `probe-${activeSub.id}` ? "animate-spin" : ""
                     }`}
                   />
-                  <span>测速</span>
+                  <span>{m.common.testSpeed}</span>
                 </button>
               </div>
 
@@ -689,13 +667,13 @@ export default function TrayPopover() {
                             : "var(--text-primary)",
                       }}
                     >
-                      自动最快 (URL-Test)
+                      {m.tray.autoFastestTitle}
                     </div>
                     <div
                       className="truncate font-mono text-[10.5px]"
                       style={{ color: "var(--text-secondary)" }}
                     >
-                      当前优选：{activeDef ?? "-"}
+                      {fmt(m.tray.currentBest, { name: activeDef ?? "-" })}
                     </div>
                   </div>
                   {activeSub.default_mode === "auto-fastest" && (
@@ -712,7 +690,7 @@ export default function TrayPopover() {
                     onClick={() => handleModeChange("global", activeSub.name)}
                     className="cl-btn-secondary w-full py-1.5 text-[11px]"
                   >
-                    将「{activeSub.name}」设为全局代理出口
+                    {fmt(m.tray.setSubAsGlobal, { name: activeSub.name })}
                   </button>
                 )}
 
@@ -724,7 +702,7 @@ export default function TrayPopover() {
                       effRegion === "ALL" ? "cl-pill-accent" : "cl-pill"
                     }`}
                   >
-                    全部 {activeSub.nodes.length}
+                    {fmt(m.outbounds.allNodesCount, { count: activeSub.nodes.length })}
                   </button>
                   {visibleRegions.map((rg) => (
                     <button
@@ -748,7 +726,7 @@ export default function TrayPopover() {
                         border: "1px dashed var(--border-strong)",
                       }}
                     >
-                      {showAllRegions ? "收起 ▴" : `+${hiddenCount} ▾`}
+                      {showAllRegions ? m.common.collapse : `+${hiddenCount} ▾`}
                     </button>
                   )}
                 </div>
@@ -773,7 +751,7 @@ export default function TrayPopover() {
                       <div className="flex min-w-0 items-center gap-1.5">
                         {item.countryCode !== "OTHER" && (
                           <span className="cl-pill shrink-0 px-1.5 py-0.5 text-[10px]">
-                            {countryNameShort(item.countryCode)}
+                            {countryNameShort(item.countryCode, locale)}
                           </span>
                         )}
                         <span
@@ -791,7 +769,7 @@ export default function TrayPopover() {
 
                       <div className="flex shrink-0 items-center gap-1.5">
                         <span
-                          title={formatLatencyTooltip(item.telemetry)}
+                          title={formatLatencyTooltip(item.telemetry, locale)}
                           className={`font-mono text-[10.5px] tabular-nums ${
                             item.latencyMs != null
                               ? "cl-pill-ok px-1.5 py-0.5"
@@ -808,7 +786,7 @@ export default function TrayPopover() {
                           {item.latencyMs != null
                             ? `${item.latencyMs}ms`
                             : item.isFailed
-                            ? "超时"
+                            ? m.common.timeout
                             : "-"}
                         </span>
                         {isPicked && (
@@ -841,7 +819,7 @@ export default function TrayPopover() {
                   className="cl-btn-ghost -ml-1.5 inline-flex items-center gap-1.5 px-2 py-1 text-xs"
                 >
                   <ExternalLink className="h-3.5 w-3.5" />
-                  <span>管理二次分流规则</span>
+                  <span>{m.tray.manageSubRules}</span>
                 </button>
 
                 <button
@@ -850,7 +828,7 @@ export default function TrayPopover() {
                   className="cl-btn-ghost -mr-1.5 inline-flex items-center gap-1.5 px-2 py-1 text-xs"
                 >
                   <Power className="h-3.5 w-3.5" />
-                  <span>退出</span>
+                  <span>{m.common.quit}</span>
                 </button>
               </div>
             </>
@@ -886,7 +864,7 @@ export default function TrayPopover() {
                   className="cl-btn-ghost -ml-1 inline-flex items-center gap-1 px-2 py-1 text-xs font-medium"
                 >
                   <ArrowLeft className="h-3.5 w-3.5" />
-                  <span>返回</span>
+                  <span>{m.common.back}</span>
                 </button>
                 <span className="min-w-0 flex-1 truncate text-center text-[13px] font-semibold">
                   {activeNode.name}
@@ -900,7 +878,7 @@ export default function TrayPopover() {
                     className="flex items-center justify-between px-3.5 py-2.5"
                     style={{ borderColor: "var(--border-subtle)" }}
                   >
-                    <span style={{ color: "var(--text-muted)" }}>协议</span>
+                    <span style={{ color: "var(--text-muted)" }}>{m.tray.protocol}</span>
                     <span className="cl-pill px-2 py-0.5 font-mono text-[10.5px]">
                       {protoLabel}
                     </span>
@@ -909,14 +887,14 @@ export default function TrayPopover() {
                     className="flex items-center justify-between gap-2 px-3.5 py-2.5"
                     style={{ borderColor: "var(--border-subtle)" }}
                   >
-                    <span style={{ color: "var(--text-muted)" }}>入口地址</span>
+                    <span style={{ color: "var(--text-muted)" }}>{m.tray.entryAddress}</span>
                     <button
                       type="button"
                       onClick={() => {
                         navigator.clipboard
                           ?.writeText(`${activeNode.server}:${activeNode.port}`)
                           .catch(() => {});
-                        notify("ok", "已复制服务器地址");
+                        notify("ok", m.toasts.serverAddressCopied);
                       }}
                       className="inline-flex items-center gap-1 font-mono text-[11px] hover:opacity-80"
                     >
@@ -930,19 +908,19 @@ export default function TrayPopover() {
                     className="flex items-center justify-between px-3.5 py-2.5"
                     style={{ borderColor: "var(--border-subtle)" }}
                   >
-                    <span style={{ color: "var(--text-muted)" }}>归属地</span>
+                    <span style={{ color: "var(--text-muted)" }}>{m.nodeDetail.region}</span>
                     <span className="font-mono text-[11px]">
-                      {cc ? formatCountry(cc) : "待探测"}
+                      {cc ? formatCountry(cc, locale) : m.common.pendingProbe}
                     </span>
                   </div>
                   <div
                     className="flex items-center justify-between gap-2 px-3.5 py-2.5"
                     style={{ borderColor: "var(--border-subtle)" }}
                   >
-                    <span style={{ color: "var(--text-muted)" }}>延迟</span>
+                    <span style={{ color: "var(--text-muted)" }}>{m.nodeDetail.latency}</span>
                     <div
                       className="flex items-center gap-1.5 font-mono text-[11px] tabular-nums"
-                      title={formatLatencyTooltip(tel)}
+                      title={formatLatencyTooltip(tel, locale)}
                     >
                       {balancedMs != null && realMs != null ? (
                         <>
@@ -955,7 +933,7 @@ export default function TrayPopover() {
                               fontWeight: latencyMode === "balanced" ? 600 : 400,
                             }}
                           >
-                            平衡 {balancedMs}ms
+                            {fmt(m.common.balancedCompact, { ms: balancedMs })}
                           </span>
                           <span style={{ color: "var(--text-muted)" }}>·</span>
                           <span
@@ -967,11 +945,11 @@ export default function TrayPopover() {
                               fontWeight: latencyMode === "real" ? 600 : 400,
                             }}
                           >
-                            真实 {realMs}ms
+                            {fmt(m.common.realCompact, { ms: realMs })}
                           </span>
                         </>
                       ) : (
-                        <span>{ms != null ? `${ms} ms` : "待探测"}</span>
+                        <span>{ms != null ? `${ms} ms` : m.common.pendingProbe}</span>
                       )}
                     </div>
                   </div>
@@ -980,7 +958,7 @@ export default function TrayPopover() {
                       className="flex items-center justify-between px-3.5 py-2.5"
                       style={{ borderColor: "var(--border-subtle)" }}
                     >
-                      <span style={{ color: "var(--text-muted)" }}>实测落地</span>
+                      <span style={{ color: "var(--text-muted)" }}>{m.nodeDetail.testedExitIp}</span>
                       <span className="font-mono text-[11px]">{exitIp}</span>
                     </div>
                   )}
@@ -1000,8 +978,8 @@ export default function TrayPopover() {
                     />
                     <span>
                       {busyAction === `ping-${activeNode.name}`
-                        ? "测速探测中..."
-                        : "立即测速与归属地探测"}
+                        ? m.tray.probingAndGeo
+                        : m.tray.probeAndGeoNow}
                     </span>
                   </button>
 
@@ -1019,7 +997,7 @@ export default function TrayPopover() {
                       />
                     )}
                     <span>
-                      {isGlobal ? "当前全局代理出口" : "切换为全局代理出口"}
+                      {isGlobal ? m.tray.currentGlobalExit : m.tray.switchToGlobalExit}
                     </span>
                   </button>
                 </div>
@@ -1041,7 +1019,7 @@ export default function TrayPopover() {
                   className="cl-btn-ghost -ml-1.5 inline-flex items-center gap-1.5 px-2 py-1 text-xs"
                 >
                   <ExternalLink className="h-3.5 w-3.5" />
-                  <span>在主窗口编辑参数</span>
+                  <span>{m.tray.editInMainWindow}</span>
                 </button>
 
                 <button
@@ -1050,7 +1028,7 @@ export default function TrayPopover() {
                   className="cl-btn-ghost -mr-1.5 inline-flex items-center gap-1.5 px-2 py-1 text-xs"
                 >
                   <Power className="h-3.5 w-3.5" />
-                  <span>退出</span>
+                  <span>{m.common.quit}</span>
                 </button>
               </div>
             </>
@@ -1088,7 +1066,7 @@ export default function TrayPopover() {
               type="button"
               onClick={() => openMain({ openSettings: true })}
               className="cl-btn-ghost -mr-1.5 p-1.5"
-              title="偏好与高级配置"
+              title={m.tray.settingsTooltip}
             >
               <Settings className="h-4 w-4" />
             </button>
@@ -1103,7 +1081,7 @@ export default function TrayPopover() {
                 onClick={() => setTrayTab("route")}
                 className="cl-segmented-item py-1.5 font-medium"
               >
-                路由
+                {m.tray.tabRoute}
               </button>
               <button
                 type="button"
@@ -1111,7 +1089,7 @@ export default function TrayPopover() {
                 onClick={() => setTrayTab("status")}
                 className="cl-segmented-item py-1.5 font-medium"
               >
-                状态
+                {m.tray.tabStatus}
               </button>
             </div>
           </div>
@@ -1123,17 +1101,17 @@ export default function TrayPopover() {
               <div className="mb-2.5 grid grid-cols-3 gap-1.5 px-1">
                 {(
                   [
-                    { id: "rule", label: "规则分流" },
-                    { id: "global", label: "全局代理" },
-                    { id: "direct", label: "全局直连" },
+                    { id: "rule", label: m.overview.modeRule },
+                    { id: "global", label: m.overview.modeGlobal },
+                    { id: "direct", label: m.overview.modeDirect },
                   ] as const
-                ).map((m) => {
-                  const active = status?.mode === m.id;
+                ).map((modeOpt) => {
+                  const active = status?.mode === modeOpt.id;
                   return (
                     <button
-                      key={m.id}
+                      key={modeOpt.id}
                       type="button"
-                      onClick={() => handleModeChange(m.id)}
+                      onClick={() => handleModeChange(modeOpt.id)}
                       className="rounded-lg py-1.5 text-[11.5px] font-medium transition-colors"
                       style={{
                         backgroundColor: active
@@ -1142,7 +1120,7 @@ export default function TrayPopover() {
                         color: active ? "var(--accent-text)" : "var(--text-secondary)",
                       }}
                     >
-                      {m.label}
+                      {modeOpt.label}
                     </button>
                   );
                 })}
@@ -1151,14 +1129,14 @@ export default function TrayPopover() {
               {/* CC Switch-Style Peer List (Subscriptions & Standalone Nodes with `›` Drill-In) */}
               {subscriptions.length === 0 && outbounds.length === 0 ? (
                 <div className="py-10 text-center">
-                  <div className="text-xs font-medium">暂无节点或订阅</div>
+                  <div className="text-xs font-medium">{m.tray.emptyPeers}</div>
                   <button
                     type="button"
                     onClick={() => openMain({ tab: "outbounds" })}
                     className="mt-2 text-[11px] font-medium hover:opacity-80"
                     style={{ color: "var(--accent-text)" }}
                   >
-                    打开主窗口添加节点 ›
+                    {m.tray.openMainToAdd}
                   </button>
                 </div>
               ) : (
@@ -1197,23 +1175,23 @@ export default function TrayPopover() {
                             </span>
                             {isGlobalSelected && (
                               <span className="cl-pill-accent shrink-0 px-1.5 py-0.5 text-[9.5px] font-medium">
-                                全局
+                                {m.common.global}
                               </span>
                             )}
                           </div>
                           <div className="mt-0.5 flex items-center gap-1 truncate text-[11px]">
                             <span style={{ color: "var(--text-secondary)" }}>
-                              {sub.default_mode === "auto-fastest" ? "自动" : "手动"} ·
+                              {sub.default_mode === "auto-fastest" ? m.common.auto : m.common.manual} ·
                             </span>
                             <span
                               className="truncate font-medium"
                               style={{ color: "var(--accent-text)" }}
                             >
-                              {activeDef ?? `${sub.nodes.length} 节点`}
+                              {activeDef ?? fmt(m.common.nodesUnit, { count: sub.nodes.length })}
                             </span>
                             {activeMs != null && (
                               <span
-                                title={formatLatencyTooltip(activeTel)}
+                                title={formatLatencyTooltip(activeTel, locale)}
                                 className="shrink-0 font-mono text-[10px] tabular-nums"
                                 style={{ color: "var(--text-muted)" }}
                               >
@@ -1262,7 +1240,7 @@ export default function TrayPopover() {
                             </span>
                             {isGlobalSelected && (
                               <span className="cl-pill-accent shrink-0 px-1.5 py-0.5 text-[9.5px] font-medium">
-                                全局
+                                {m.common.global}
                               </span>
                             )}
                           </div>
@@ -1277,7 +1255,7 @@ export default function TrayPopover() {
                               <>
                                 <span style={{ color: "var(--text-muted)" }}>·</span>
                                 <span style={{ color: "var(--text-secondary)" }}>
-                                  {countryNameShort(cc)}
+                                  {countryNameShort(cc, locale)}
                                 </span>
                               </>
                             )}
@@ -1285,7 +1263,7 @@ export default function TrayPopover() {
                               <>
                                 <span style={{ color: "var(--text-muted)" }}>·</span>
                                 <span
-                                  title={formatLatencyTooltip(tel)}
+                                  title={formatLatencyTooltip(tel, locale)}
                                   className="font-mono font-medium tabular-nums"
                                   style={{ color: "var(--ok-text)" }}
                                 >
@@ -1316,7 +1294,7 @@ export default function TrayPopover() {
                       className="text-[10.5px]"
                       style={{ color: "var(--text-muted)" }}
                     >
-                      实时上传
+                      {m.tray.liveUpload}
                     </div>
                     <div className="mt-0.5 font-mono text-[14px] font-semibold tabular-nums">
                       ↑ {formatBytes(status?.traffic.upload_speed ?? 0)}/s
@@ -1330,7 +1308,7 @@ export default function TrayPopover() {
                       className="text-[10.5px]"
                       style={{ color: "var(--text-muted)" }}
                     >
-                      实时下载
+                      {m.tray.liveDownload}
                     </div>
                     <div className="mt-0.5 font-mono text-[14px] font-semibold tabular-nums">
                       ↓ {formatBytes(status?.traffic.download_speed ?? 0)}/s
@@ -1346,9 +1324,13 @@ export default function TrayPopover() {
                     color: "var(--text-secondary)",
                   }}
                 >
-                  <span>活跃 {status?.traffic.active_connections ?? 0}</span>
                   <span>
-                    累计 ↑{formatBytes(status?.traffic.upload_total ?? 0)} / ↓
+                    {fmt(m.tray.activeCount, {
+                      count: status?.traffic.active_connections ?? 0,
+                    })}
+                  </span>
+                  <span>
+                    {m.tray.cumulativePrefix}↑{formatBytes(status?.traffic.upload_total ?? 0)} / ↓
                     {formatBytes(status?.traffic.download_total ?? 0)}
                   </span>
                 </div>
@@ -1356,14 +1338,16 @@ export default function TrayPopover() {
 
               <div>
                 <div className="mb-1.5 flex items-center justify-between px-0.5 text-[11px]">
-                  <span style={{ color: "var(--text-secondary)" }}>最近连接</span>
+                  <span style={{ color: "var(--text-secondary)" }}>
+                    {m.tray.recentConnections}
+                  </span>
                   <button
                     type="button"
                     onClick={() => openMain({ tab: "activity" })}
                     className="font-medium hover:opacity-80"
                     style={{ color: "var(--accent-text)" }}
                   >
-                    查看全部 ›
+                    {m.tray.viewAll}
                   </button>
                 </div>
 
@@ -1373,7 +1357,7 @@ export default function TrayPopover() {
                       className="py-5 text-center text-[11px]"
                       style={{ color: "var(--text-muted)" }}
                     >
-                      暂无实时请求记录
+                      {m.tray.noLiveRequests}
                     </div>
                   ) : (
                     connections.slice(0, 4).map((c) => (
@@ -1406,7 +1390,7 @@ export default function TrayPopover() {
                               : "cl-pill-accent"
                           }`}
                         >
-                          {c.outbound}
+                          {localizeDaemonText(c.outbound, locale)}
                         </span>
                       </button>
                     ))
@@ -1427,7 +1411,7 @@ export default function TrayPopover() {
                   className="h-3.5 w-3.5 shrink-0"
                   style={{ color: "var(--text-secondary)" }}
                 />
-                <span>系统代理</span>
+                <span>{m.tray.systemProxy}</span>
               </div>
               <CompactSwitch
                 checked={!!status?.system_proxy_enabled}
@@ -1442,14 +1426,14 @@ export default function TrayPopover() {
                   className="h-3.5 w-3.5 shrink-0"
                   style={{ color: "var(--text-secondary)" }}
                 />
-                <span className="truncate">TUN 虚拟网卡</span>
+                <span className="truncate">{m.tray.tunInterface}</span>
                 {status?.tun_interface ? (
                   <span className="cl-pill-ok shrink-0 px-1.5 py-0.5 font-mono text-[9.5px]">
                     {status.tun_interface}
                   </span>
                 ) : status?.service_mode && status?.is_root ? (
                   <span className="cl-pill-ok shrink-0 px-1.5 py-0.5 text-[9.5px]">
-                    免密
+                    {m.tray.passwordlessShort}
                   </span>
                 ) : null}
               </div>
@@ -1466,17 +1450,17 @@ export default function TrayPopover() {
                   className="h-3.5 w-3.5 shrink-0"
                   style={{ color: "var(--text-secondary)" }}
                 />
-                <span className="shrink-0">局域网连接</span>
+                <span className="shrink-0">{m.tray.lanConnections}</span>
                 {effectiveAllowLan && status?.lan_ip && (
                   <button
                     type="button"
                     onClick={() => {
                       const ep = `${status.lan_ip}:${status.mixed_port}`;
                       navigator.clipboard?.writeText(ep).catch(() => {});
-                      notify("ok", `已复制 ${ep}`);
+                      notify("ok", fmt(m.common.copiedValue, { value: ep }));
                     }}
                     className="cl-pill-ok inline-flex min-w-0 items-center gap-1 truncate px-1.5 py-0.5 font-mono text-[9.5px] hover:opacity-80"
-                    title="点击复制局域网代理地址"
+                    title={m.tray.copyLanShortTooltip}
                   >
                     <span className="truncate">{status.lan_ip}</span>
                     <Copy className="h-2.5 w-2.5 shrink-0" />
@@ -1502,7 +1486,7 @@ export default function TrayPopover() {
               className="cl-btn-ghost -ml-1.5 inline-flex items-center gap-1.5 px-2 py-1 text-[12.5px]"
             >
               <ExternalLink className="h-3.5 w-3.5" />
-              <span>打开主窗口</span>
+              <span>{m.tray.openMainWindow}</span>
             </button>
 
             <button
@@ -1511,7 +1495,7 @@ export default function TrayPopover() {
               className="cl-btn-ghost -mr-1.5 inline-flex items-center gap-1.5 px-2 py-1 text-[12.5px]"
             >
               <Power className="h-3.5 w-3.5" />
-              <span>退出</span>
+              <span>{m.common.quit}</span>
             </button>
           </footer>
         </>

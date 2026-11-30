@@ -1,3 +1,4 @@
+import { fmt, getMessages, type ResolvedLocale } from "./i18n";
 import type { LatencyDisplayMode, NodeRuntimeTelemetry } from "./types";
 
 export const LATENCY_MODE_STORAGE_KEY = "prometheus-latency-mode";
@@ -25,19 +26,21 @@ export function pickLatencyMs(
 }
 
 export function formatLatencyTooltip(
-  tel: NodeRuntimeTelemetry | undefined
+  tel: NodeRuntimeTelemetry | undefined,
+  locale?: ResolvedLocale
 ): string | undefined {
   if (!tel) return undefined;
+  const lat = getMessages(locale).latency;
   const balanced = tel.latency_ms;
   const real = tel.real_latency_ms;
   if (balanced != null && real != null) {
-    return `平衡延迟 ${balanced} ms（不含握手）· 真实延迟 ${real} ms（含建连首包）`;
+    return fmt(lat.tooltipDual, { balanced, real });
   }
   if (balanced != null) {
-    return `延迟 ${balanced} ms（重新测速后可同时查看平衡与真实延迟）`;
+    return fmt(lat.tooltipBalancedOnly, { balanced });
   }
   if (real != null) {
-    return `真实延迟 ${real} ms`;
+    return fmt(lat.tooltipRealOnly, { real });
   }
   return undefined;
 }
