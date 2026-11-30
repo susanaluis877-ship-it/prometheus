@@ -14,7 +14,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::num::NonZeroU32;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
@@ -799,15 +799,104 @@ fn route_cmd_succeeded(output: &std::process::Output) -> bool {
     !route_output_has_error(&stderr, &stdout)
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_ifscope_routes(
+    netstat_out: &str,
+    iface_name: &str,
+) -> HashMap<&'static str, Vec<String>> {
+    let mut found: HashMap<&'static str, Vec<String>> = HashMap::new();
+    let mut in_ipv4 = false;
+    for line in netstat_out.lines() {
+        let trimmed = line.trim();
+        if trimmed == "Internet:" {
+            in_ipv4 = true;
+            continue;
+        }
+        if trimmed.starts_with("Internet6:") {
+            break;
+        }
+        if !in_ipv4 || trimmed.is_empty() || trimmed.starts_with("Destination") {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split_whitespace().collect();
+        if cols.len() < 4 {
+            continue;
+        }
+        let dest = match cols[0] {
+            "default" => "default",
+            "0/1" | "0.0.0.0/1" => "0.0.0.0/1",
+            "128.0/1" | "128.0.0.0/1" => "128.0.0.0/1",
+            _ => continue,
+        };
+        let gw = cols[1];
+        let flags = cols[2];
+        let netif = cols[3];
+        if netif == iface_name && flags.contains('U') && flags.contains('I') {
+            found.entry(dest).or_default().push(gw.to_string());
+        }
+    }
+    found
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_ifscope_gateway_matches(existing_gw: &str, desired_gw_v4: Option<&str>) -> bool {
+    match desired_gw_v4 {
+        Some(gw) => existing_gw == gw,
+        None => existing_gw.starts_with("link#"),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn probe_macos_ifscope_route_matches(
+    iface_name: &str,
+    dest: &str,
+    desired_gw_v4: Option<&str>,
+) -> bool {
+    let Ok(out) = Command::new("route")
+        .args(["-n", "get", "-ifscope", iface_name, dest])
+        .output()
+    else {
+        return false;
+    };
+    if !route_cmd_succeeded(&out) {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut iface_ok = false;
+    let mut flags_ok = false;
+    let mut gw_ok = desired_gw_v4.is_none();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(v) = trimmed.strip_prefix("interface:") {
+            iface_ok = v.trim() == iface_name;
+        } else if let Some(v) = trimmed.strip_prefix("flags:") {
+            flags_ok = v.contains("UP") && v.contains("IFSCOPE");
+        } else if let Some(v) = trimmed.strip_prefix("gateway:") {
+            if let Some(gw) = desired_gw_v4 {
+                gw_ok = v.trim() == gw;
+            }
+        }
+    }
+    iface_ok && flags_ok && gw_ok
+}
+
 /// Ensures macOS `RTF_IFSCOPE` (`-ifscope`) routes exist on `iface_name` for `default`, `0.0.0.0/1`,
 /// and `128.0.0.0/1` so `IP_BOUND_IF` sockets never fail with `Errno 51: Network is unreachable`
 /// when unscoped `/1` TUN split routes are active in the XNU radix table.
+///
+/// Crucially, macOS XNU permits `route -n add -net -ifscope <if> 0.0.0.0/1 <gw>` and `default`
+/// to succeed repeatedly (inserting duplicate multipath `UGScIg` entries), so we inspect
+/// `netstat -rn -f inet` first under a global lock, skip already-valid routes (zero mutation),
+/// and prune any leftover duplicates without ever dropping the last valid entry.
 pub fn ensure_macos_ifscope_routes(iface_name: &str, gateway: Option<IpAddr>) {
     #[cfg(target_os = "macos")]
     {
         if unsafe { libc::geteuid() } != 0 || iface_name.trim().is_empty() {
             return;
         }
+        static IFSCOPE_ROUTE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        let _lock = IFSCOPE_ROUTE_LOCK.get_or_init(|| Mutex::new(())).lock();
+
         let gw_v4 = gateway
             .or_else(|| lookup_interface_gateway_v4(iface_name))
             .and_then(|ip| match ip {
@@ -815,9 +904,16 @@ pub fn ensure_macos_ifscope_routes(iface_name: &str, gateway: Option<IpAddr>) {
                 IpAddr::V6(_) => None,
             });
 
+        let existing_table = Command::new("netstat")
+            .args(["-rn", "-f", "inet"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| parse_macos_ifscope_routes(&String::from_utf8_lossy(&o.stdout), iface_name));
+
         for dest in ["default", "0.0.0.0/1", "128.0.0.0/1"] {
-            let run_route = |verb: &str| -> std::io::Result<std::process::Output> {
-                if let Some(ref gw) = gw_v4 {
+            let run_route = |verb: &str, target_gw: Option<&str>| -> std::io::Result<std::process::Output> {
+                if let Some(gw) = target_gw {
                     Command::new("route")
                         .args(["-n", verb, "-net", "-ifscope", iface_name, dest, gw])
                         .output()
@@ -837,16 +933,95 @@ pub fn ensure_macos_ifscope_routes(iface_name: &str, gateway: Option<IpAddr>) {
                 }
             };
 
-            // Try `add` first so missing `-ifscope` routes are guaranteed to be created;
-            // fall back to `change` when an existing scoped entry triggers `File exists`,
-            // and finally `delete` + `add` if gateway/flag shape changed.
-            let add_ok = run_route("add")
+            if let Some(ref table) = existing_table {
+                let entries = table.get(dest).map(Vec::as_slice).unwrap_or(&[]);
+                let mut matching_count = 0usize;
+                let mut mismatched_gws: Vec<&str> = Vec::new();
+                for gw in entries {
+                    if macos_ifscope_gateway_matches(gw, gw_v4.as_deref()) {
+                        matching_count += 1;
+                    } else {
+                        mismatched_gws.push(gw.as_str());
+                    }
+                }
+
+                // Fast path: exact single matching `-ifscope` route already present -> zero mutation!
+                if matching_count == 1 && mismatched_gws.is_empty() {
+                    continue;
+                }
+
+                // Duplicate matching entries exist -> keep 1 valid entry active at all times and prune extras.
+                if matching_count > 1 {
+                    let extras = (matching_count - 1).min(256);
+                    for _ in 0..extras {
+                        let ok = run_route("delete", gw_v4.as_deref())
+                            .map(|o| route_cmd_succeeded(&o))
+                            .unwrap_or(false);
+                        if !ok {
+                            break;
+                        }
+                    }
+                }
+
+                // Remove any stale mismatched-gateway entries after ensuring a valid route exists.
+                if !mismatched_gws.is_empty() {
+                    let mut installed = matching_count > 0;
+                    if !installed {
+                        // Prefer atomic `change` in-place when replacing a stale route.
+                        if run_route("change", gw_v4.as_deref())
+                            .map(|o| route_cmd_succeeded(&o))
+                            .unwrap_or(false)
+                        {
+                            installed = true;
+                            // One mismatched entry was replaced in-place; delete any remaining stale ones.
+                            for stale_gw in mismatched_gws.iter().skip(1).take(256) {
+                                let arg = if stale_gw.starts_with("link#") {
+                                    None
+                                } else {
+                                    Some(*stale_gw)
+                                };
+                                let _ = run_route("delete", arg);
+                            }
+                        } else {
+                            for stale_gw in mismatched_gws.iter().take(256) {
+                                let arg = if stale_gw.starts_with("link#") {
+                                    None
+                                } else {
+                                    Some(*stale_gw)
+                                };
+                                let _ = run_route("delete", arg);
+                            }
+                        }
+                    } else {
+                        for stale_gw in mismatched_gws.iter().take(256) {
+                            let arg = if stale_gw.starts_with("link#") {
+                                None
+                            } else {
+                                Some(*stale_gw)
+                            };
+                            let _ = run_route("delete", arg);
+                        }
+                    }
+
+                    if installed {
+                        continue;
+                    }
+                } else if matching_count >= 1 {
+                    continue;
+                }
+            } else if probe_macos_ifscope_route_matches(iface_name, dest, gw_v4.as_deref()) {
+                // `netstat` unavailable fallback: `route -n get -ifscope` confirmed route already exists.
+                continue;
+            }
+
+            // Missing route: `add` first, fall back to `change`, then `delete + add`.
+            let add_ok = run_route("add", gw_v4.as_deref())
                 .map(|o| route_cmd_succeeded(&o))
                 .unwrap_or(false);
             if add_ok {
                 continue;
             }
-            let change_ok = run_route("change")
+            let change_ok = run_route("change", gw_v4.as_deref())
                 .map(|o| route_cmd_succeeded(&o))
                 .unwrap_or(false);
             if change_ok {
@@ -855,7 +1030,7 @@ pub fn ensure_macos_ifscope_routes(iface_name: &str, gateway: Option<IpAddr>) {
             let _ = Command::new("route")
                 .args(["-n", "delete", "-net", "-ifscope", iface_name, dest])
                 .output();
-            match run_route("add") {
+            match run_route("add", gw_v4.as_deref()) {
                 Ok(out) if route_cmd_succeeded(&out) => {}
                 Ok(out) => {
                     let err_txt = String::from_utf8_lossy(&out.stderr);
@@ -1135,6 +1310,45 @@ mod tests {
             "",
             "change net 128.0.0.0: gateway 192.168.1.2 scope en1\n"
         ));
+    }
+
+    #[test]
+    fn test_parse_macos_ifscope_routes_counts_duplicates_and_ignores_unscoped() {
+        let sample = "\
+Routing tables
+
+Internet:
+Destination        Gateway            Flags               Netif Expire
+0/1                link#30            UScg                utun4
+default            192.168.1.2        UGScg                 en1
+0/1                192.168.1.2        UGScIg                en1
+default            192.168.1.2        UGScIg                en1
+0/1                192.168.1.2        UGScIg                en1
+default            192.168.1.2        UGScIg                en1
+128.0/1            link#30            USc                 utun4
+128.0/1            192.168.1.2        UGScI                 en1
+128.0/1            10.0.0.1           UGScI                 en0
+
+Internet6:
+default            fe80::1%en1        UGcg                  en1
+";
+        let routes = parse_macos_ifscope_routes(sample, "en1");
+        assert_eq!(
+            routes.get("default").map(Vec::as_slice),
+            Some(&["192.168.1.2".to_string(), "192.168.1.2".to_string()][..])
+        );
+        assert_eq!(
+            routes.get("0.0.0.0/1").map(Vec::as_slice),
+            Some(&["192.168.1.2".to_string(), "192.168.1.2".to_string()][..])
+        );
+        assert_eq!(
+            routes.get("128.0.0.0/1").map(Vec::as_slice),
+            Some(&["192.168.1.2".to_string()][..])
+        );
+        assert!(macos_ifscope_gateway_matches("192.168.1.2", Some("192.168.1.2")));
+        assert!(!macos_ifscope_gateway_matches("10.0.0.1", Some("192.168.1.2")));
+        assert!(macos_ifscope_gateway_matches("link#14", None));
+        assert!(!macos_ifscope_gateway_matches("192.168.1.2", None));
     }
 
     #[cfg(target_os = "macos")]

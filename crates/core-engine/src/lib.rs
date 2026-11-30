@@ -2836,16 +2836,39 @@ impl InboundDispatcher for Engine {
                 Ok(())
             }
             RelayOutcome::Done(Err((e, up, down))) => {
-                conn_guard.finish(
-                    up,
-                    down,
-                    "error",
-                    Some(truncate_error_summary(&e.to_string())),
-                );
-                Err(e.into())
+                if is_benign_post_transfer_teardown(&e, up, down) {
+                    conn_guard.finish(up, down, "closed", None);
+                    Ok(())
+                } else {
+                    conn_guard.finish(
+                        up,
+                        down,
+                        "error",
+                        Some(truncate_error_summary(&e.to_string())),
+                    );
+                    Err(e.into())
+                }
             }
         }
     }
+}
+
+/// Distinguishes normal peer/CDN keep-alive teardown (`BrokenPipe`, `ConnectionReset`,
+/// `ConnectionAborted`, `NotConnected`, or post-transfer idle keepalive `TimedOut`) on
+/// connections that already completed bidirectional data transfer (`up > 0 && down > 0`)
+/// from genuine failures (dial errors, handshake errors, crypto `InvalidData`, zero-response drops).
+fn is_benign_post_transfer_teardown(err: &std::io::Error, up: u64, down: u64) -> bool {
+    if up == 0 || down == 0 {
+        return false;
+    }
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::NotConnected
+            | std::io::ErrorKind::TimedOut
+    )
 }
 
 fn truncate_error_summary(raw: &str) -> String {
@@ -3384,5 +3407,38 @@ mod relay_tests {
         let mut b3 = Vec::new();
         c3.read_to_end(&mut b3).await.unwrap();
         assert_eq!(b3, b"HTTP/1.1 200 Connection Established\r\n\r\n");
+    }
+
+    #[test]
+    fn test_benign_post_transfer_teardown_classification() {
+        use std::io::{Error, ErrorKind};
+
+        // Post-transfer peer/CDN keep-alive closures should classify as clean `closed`
+        for kind in [
+            ErrorKind::BrokenPipe,
+            ErrorKind::ConnectionReset,
+            ErrorKind::ConnectionAborted,
+            ErrorKind::NotConnected,
+            ErrorKind::TimedOut,
+        ] {
+            let err = Error::new(kind, "peer closed");
+            assert!(is_benign_post_transfer_teardown(&err, 1024, 2048));
+            // Zero upload or zero download MUST remain `error`
+            assert!(!is_benign_post_transfer_teardown(&err, 0, 2048));
+            assert!(!is_benign_post_transfer_teardown(&err, 1024, 0));
+            assert!(!is_benign_post_transfer_teardown(&err, 0, 0));
+        }
+
+        // Real protocol/crypto/network errors MUST stay `error` even after data transfer
+        for kind in [
+            ErrorKind::InvalidData,
+            ErrorKind::UnexpectedEof,
+            ErrorKind::AddrNotAvailable,
+            ErrorKind::WriteZero,
+            ErrorKind::Other,
+        ] {
+            let err = Error::new(kind, "protocol failure");
+            assert!(!is_benign_post_transfer_teardown(&err, 1656, 4276));
+        }
     }
 }

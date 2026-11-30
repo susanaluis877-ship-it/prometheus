@@ -501,6 +501,7 @@ pub struct RealityTlsStream<S> {
     post_hs_buf: BytesMut,
     write_cipher_buf: BytesMut,
     read_direct_raw: bool,
+    close_notify_sent: bool,
     eof: bool,
 }
 
@@ -536,6 +537,7 @@ impl<S> RealityTlsStream<S> {
             post_hs_buf: BytesMut::new(),
             write_cipher_buf: BytesMut::with_capacity(32 * 1024),
             read_direct_raw: false,
+            close_notify_sent: false,
             eof: false,
         }
     }
@@ -732,6 +734,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for RealityTlsStream<S> {
             return Poll::Ready(Ok(0));
         }
 
+        if this.close_notify_sent {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "TLS 1.3 连接已发送 close_notify",
+            )));
+        }
+
         let chunk_len = buf.len().min(MAX_TLS_PLAINTEXT);
         let record = this
             .write_keys
@@ -778,12 +787,49 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for RealityTlsStream<S> {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        // 1. Flush any queued encrypted application records first.
         match self.as_mut().poll_flush(cx) {
             Poll::Pending => return Poll::Pending,
             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
             Poll::Ready(Ok(())) => {}
         }
-        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+
+        // 2. Send a proper RFC 8446 TLS 1.3 encrypted `close_notify` alert (`0x15`: warning=1, close_notify=0)
+        // instead of issuing a raw TCP FIN (`SHUT_WR`) on the outer REALITY socket. Sending a raw TCP FIN
+        // without TLS `close_notify` causes Xray-core's `reality.Conn` to race teardown and emit an
+        // out-of-sequence 24B record (triggering `TLS 1.3 AES-128-GCM 解密校验失败` on idle/half-closed streams).
+        let this = self.as_mut().get_mut();
+        if !this.close_notify_sent {
+            let alert_rec = this
+                .write_keys
+                .seal_record(0x15, &[0x01, 0x00])
+                .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+            this.write_cipher_buf.extend_from_slice(&alert_rec);
+            this.close_notify_sent = true;
+        }
+
+        // 3. Flush the encrypted `close_notify` record to the underlying transport without half-closing
+        // the raw TCP socket so the peer can still cleanly finish any in-flight downlink records and its own `close_notify`.
+        // If the peer already closed the transport (e.g. right after sending its own `close_notify`),
+        // ignore benign peer-closed write errors during shutdown so half-close completes cleanly.
+        match self.as_mut().poll_flush(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
+            Poll::Ready(Err(e))
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::BrokenPipe
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::ConnectionAborted
+                        | io::ErrorKind::NotConnected
+                        | io::ErrorKind::WriteZero
+                ) =>
+            {
+                self.get_mut().write_cipher_buf.clear();
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+        }
     }
 }
 
@@ -1649,6 +1695,52 @@ mod tests {
         let mut resp = [0u8; 128];
         let n = c_tls.read(&mut resp).await.unwrap();
         assert_eq!(&resp[..n], b"world from reality");
+
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_reality_poll_shutdown_sends_tls13_close_notify_without_raw_tcp_fin() {
+        let server_sk = X25519StaticSecret::random_from_rng(OsRng);
+        let server_pk = X25519PublicKey::from(&server_sk);
+        let pbk_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(server_pk.as_bytes());
+        let expected_sid = decode_short_id(Some("6ba85179e30d4fc2")).unwrap();
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+
+        let server_task = tokio::spawn(async move {
+            let mut s_tls = accept_reality_for_test(server_io, &server_sk, expected_sid)
+                .await
+                .unwrap();
+            let mut req = Vec::new();
+            // Client will call `shutdown()` immediately after writing; server must see clean TLS EOF
+            // via decrypted `close_notify` (0x15) and STILL be able to send its response back!
+            s_tls.read_to_end(&mut req).await.unwrap();
+            assert_eq!(req, b"half-close request");
+
+            s_tls.write_all(b"clean downlink after close_notify").await.unwrap();
+            s_tls.flush().await.unwrap();
+            s_tls.shutdown().await.unwrap();
+        });
+
+        let cfg = RealityClientConfig {
+            server_name: "www.apple.com".to_string(),
+            public_key_b64: pbk_b64,
+            short_id_hex: Some("6ba85179e30d4fc2".to_string()),
+            alpn: vec!["h2".to_string(), "http/1.1".to_string()],
+        };
+        let mut c_tls = connect_reality(client_io, &cfg).await.unwrap();
+        c_tls.write_all(b"half-close request").await.unwrap();
+        c_tls.flush().await.unwrap();
+        c_tls.shutdown().await.unwrap();
+
+        // Subsequent writes after `close_notify` must be rejected cleanly with BrokenPipe.
+        let write_after = c_tls.write(b"late").await;
+        assert!(matches!(write_after, Err(ref e) if e.kind() == io::ErrorKind::BrokenPipe));
+
+        let mut resp = Vec::new();
+        c_tls.read_to_end(&mut resp).await.unwrap();
+        assert_eq!(resp, b"clean downlink after close_notify");
 
         server_task.await.unwrap();
     }
