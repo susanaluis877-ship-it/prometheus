@@ -178,13 +178,59 @@ impl OutboundHandler for VlessOutbound {
     }
 
     async fn connect_tcp(&self, target: &TargetAddr) -> Result<BoxedStream> {
-        let tcp = self
-            .dialer
-            .dial_tcp_target(&self.server, &self.dns)
-            .await
-            .with_context(|| format!("连接 VLESS 节点 '{}' TCP 失败", self.name))?;
-        let transport_stream = self.wrap_transport_stream(tcp).await?;
-        self.finish_vless_handshake(transport_stream, target)
+        let max_attempts = if self.transport == VlessTransport::Reality {
+            2
+        } else {
+            1
+        };
+        let mut last_err = None;
+        for attempt in 0..max_attempts {
+            let tcp = self
+                .dialer
+                .dial_tcp_target(&self.server, &self.dns)
+                .await
+                .with_context(|| format!("连接 VLESS 节点 '{}' TCP 失败", self.name))?;
+            let wrap_res = if self.transport == VlessTransport::Reality && attempt + 1 < max_attempts
+            {
+                // Bound first REALITY handshake attempt to 5.5s so a stalled server camouflage
+                // mirror (typically closing with `early eof` at ~5.0s) gets one transparent retry
+                // well inside the engine's 12s overall connect budget.
+                match tokio::time::timeout(
+                    std::time::Duration::from_millis(5500),
+                    self.wrap_transport_stream(tcp),
+                )
+                .await
+                {
+                    Ok(res) => res,
+                    Err(_) => Err(anyhow!(
+                        "VLESS REALITY 节点 '{}' 握手失败: 等待 ServerHello 超时",
+                        self.name
+                    )),
+                }
+            } else {
+                self.wrap_transport_stream(tcp).await
+            };
+
+            match wrap_res {
+                Ok(transport_stream) => {
+                    return self.finish_vless_handshake(transport_stream, target);
+                }
+                Err(err) => {
+                    if attempt + 1 < max_attempts && is_retryable_reality_handshake_error(&err) {
+                        tracing::debug!(
+                            "VLESS REALITY 节点 '{}' 握手遇瞬时中断，自动重试一次: {:#}",
+                            self.name,
+                            err
+                        );
+                        last_err = Some(err);
+                        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                        continue;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow!("连接 VLESS 节点 '{}' 失败", self.name)))
     }
 
     async fn connect_tcp_over_stream(
@@ -575,5 +621,69 @@ impl AsyncWrite for WsByteStream {
             .ws
             .poll_close_unpin(cx)
             .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))
+    }
+}
+
+/// Returns true only for transient transport/mirror-drop failures during the initial REALITY
+/// ServerHello handshake (when zero application bytes have been sent), never for permanent
+/// authentication or configuration errors (`pbk`/`sid`/`sni` mismatch).
+fn is_retryable_reality_handshake_error(err: &anyhow::Error) -> bool {
+    let full = format!("{:#}", err);
+    if full.contains("HMAC 校验不匹配")
+        || full.contains("未协商 TLS 1.3")
+        || full.contains("未配置 pbk")
+        || full.contains("解码失败")
+        || full.contains("长度必须为")
+        || full.contains("CertificateVerify")
+        || full.contains("Finished 校验失败")
+        || full.contains("不支持的 TLS 1.3")
+    {
+        return false;
+    }
+    for cause in err.chain() {
+        if let Some(io_err) = cause.downcast_ref::<io::Error>() {
+            if matches!(
+                io_err.kind(),
+                io::ErrorKind::UnexpectedEof
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::TimedOut
+            ) {
+                return true;
+            }
+        }
+    }
+    let low = full.to_ascii_lowercase();
+    low.contains("early eof")
+        || full.contains("等待 ServerHello 超时")
+        || full.contains("读取 ServerHello 记录头失败")
+        || low.contains("connection reset")
+        || low.contains("broken pipe")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_is_retryable_reality_handshake_error() {
+        let eof_err: anyhow::Error = io::Error::new(io::ErrorKind::UnexpectedEof, "early eof")
+            .into();
+        let wrapped = eof_err
+            .context("读取 ServerHello 记录头失败")
+            .context("VLESS REALITY 节点 'test' 握手失败");
+        assert!(is_retryable_reality_handshake_error(&wrapped));
+
+        let timeout_err = anyhow!("VLESS REALITY 节点 'test' 握手失败: 等待 ServerHello 超时");
+        assert!(is_retryable_reality_handshake_error(&timeout_err));
+
+        let bad_hmac = anyhow!(
+            "VLESS REALITY 节点 'test' 握手失败: REALITY 服务端证书 HMAC 校验不匹配 (pbk/sid/sni)"
+        );
+        assert!(!is_retryable_reality_handshake_error(&bad_hmac));
+
+        let non_tls13 = anyhow!("VLESS REALITY 节点 'test' 握手失败: 服务端未协商 TLS 1.3");
+        assert!(!is_retryable_reality_handshake_error(&non_tls13));
     }
 }

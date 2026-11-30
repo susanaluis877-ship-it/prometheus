@@ -1060,7 +1060,9 @@ pub async fn download_and_install_update_impl(app: AppHandle) -> Result<()> {
         .stderr(Stdio::null())
         .spawn();
 
-    // Prevent `RunEvent::Exit` from shutting down the newly handed-off daemon!
+    // Irreversibly prevent `RunEvent::Exit` (and any in-flight frontend `ensure_daemon_running` poll)
+    // from putting the newly handed-off daemon into standby or shutting it down during relaunch!
+    crate::UPDATE_HANDOFF_EXITING.store(true, AtomicOrdering::SeqCst);
     crate::DAEMON_SHUTDOWN_SENT.store(true, AtomicOrdering::SeqCst);
     tokio::time::sleep(Duration::from_millis(120)).await;
     app.exit(0);

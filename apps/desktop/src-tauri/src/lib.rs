@@ -28,6 +28,7 @@ const TRAY_WIDTH: f64 = 340.0;
 const TRAY_HEIGHT: f64 = 492.0;
 
 pub(crate) static DAEMON_SHUTDOWN_SENT: AtomicBool = AtomicBool::new(false);
+pub(crate) static UPDATE_HANDOFF_EXITING: AtomicBool = AtomicBool::new(false);
 pub(crate) static DAEMON_TRANSITION_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 static DAEMON_SPAWN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -157,6 +158,9 @@ fn daemon_post_simple(path: &str, json_body: &str, read_timeout_ms: u64) {
 }
 
 fn shutdown_daemon_once() {
+    if UPDATE_HANDOFF_EXITING.load(Ordering::SeqCst) {
+        return;
+    }
     if !DAEMON_SHUTDOWN_SENT.swap(true, Ordering::SeqCst) {
         let is_service_mode = daemon_get_status_flags_sync()
             .map(|(svc, _)| svc)
@@ -329,6 +333,9 @@ async fn ensure_daemon_running() -> Result<String, String> {
 }
 
 pub(crate) async fn ensure_daemon_running_impl() -> Result<String, String> {
+    if UPDATE_HANDOFF_EXITING.load(Ordering::SeqCst) {
+        return Ok(format!("http://{}", DAEMON_ADDR));
+    }
     if daemon_is_alive() {
         activate_if_standby_async().await;
         DAEMON_SHUTDOWN_SENT.store(false, Ordering::SeqCst);

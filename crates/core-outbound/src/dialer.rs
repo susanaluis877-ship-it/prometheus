@@ -221,11 +221,26 @@ impl ProtectedDialer {
                         // Brief settle pause when the same `en0` just reassociated / renewed IP
                         tokio::time::sleep(Duration::from_millis(120)).await;
                     }
-                    if let Ok(s) = self
-                        .dial_tcp_addr_with_iface(addr, Some(&fresh))
-                        .await
-                    {
-                        return Ok(s);
+                    match self.dial_tcp_addr_with_iface(addr, Some(&fresh)).await {
+                        Ok(s) => return Ok(s),
+                        Err(second_err)
+                            if self.is_tun_active() && is_transient_route_flap_error(&second_err) =>
+                        {
+                            // macOS `configd` asynchronously rebuilds `enX` routes for ~200-350ms right
+                            // after `networksetup -setv6off` / interface handoff; settle once more and
+                            // re-verify `-ifscope` routes so startup traffic never hits `os error 65`.
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                            if let Some(settled) = self.refresh_physical_interface() {
+                                ensure_macos_ifscope_routes(&settled.name, settled.gateway);
+                                if let Ok(s) = self
+                                    .dial_tcp_addr_with_iface(addr, Some(&settled))
+                                    .await
+                                {
+                                    return Ok(s);
+                                }
+                            }
+                        }
+                        Err(_) => {}
                     }
                 }
                 // If Prometheus's own TUN is NOT active, fall back once to unbound kernel routing
@@ -1003,10 +1018,14 @@ pub fn ensure_macos_ifscope_routes(iface_name: &str, gateway: Option<IpAddr>) {
                         }
                     }
 
-                    if installed {
+                    if installed
+                        && probe_macos_ifscope_route_matches(iface_name, dest, gw_v4.as_deref())
+                    {
                         continue;
                     }
-                } else if matching_count >= 1 {
+                } else if matching_count >= 1
+                    && probe_macos_ifscope_route_matches(iface_name, dest, gw_v4.as_deref())
+                {
                     continue;
                 }
             } else if probe_macos_ifscope_route_matches(iface_name, dest, gw_v4.as_deref()) {
@@ -1057,6 +1076,22 @@ pub fn ensure_macos_ifscope_routes(iface_name: &str, gateway: Option<IpAddr>) {
     {
         let _ = (iface_name, gateway);
     }
+}
+
+fn is_transient_route_flap_error(err: &anyhow::Error) -> bool {
+    for cause in err.chain() {
+        if let Some(io_err) = cause.downcast_ref::<io::Error>() {
+            if let Some(code) = io_err.raw_os_error() {
+                if matches!(
+                    code,
+                    libc::EHOSTUNREACH | libc::ENETUNREACH | libc::ENETDOWN | libc::EADDRNOTAVAIL
+                ) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 pub fn as_udp_exchange(dialer: &Arc<ProtectedDialer>) -> Arc<dyn ProtectedUdpExchange> {
