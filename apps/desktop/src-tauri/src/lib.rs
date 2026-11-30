@@ -232,16 +232,20 @@ fn resolve_daemon_binary() -> Result<PathBuf, String> {
             return Ok(sibling);
         }
     }
-    // Check workspace target directories during `tauri dev`
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    if let Some(workspace_root) = manifest_dir.parent().and_then(|p| p.parent()) {
-        for profile in ["debug", "release"] {
-            let candidate = workspace_root
-                .join("target")
-                .join(profile)
-                .join(DAEMON_BIN_NAME);
-            if candidate.exists() {
-                return Ok(candidate);
+    // Check workspace target directories during `tauri dev` only so release binaries
+    // never embed the local machine's `CARGO_MANIFEST_DIR` filesystem path.
+    #[cfg(debug_assertions)]
+    {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        if let Some(workspace_root) = manifest_dir.parent().and_then(|p| p.parent()) {
+            for profile in ["debug", "release"] {
+                let candidate = workspace_root
+                    .join("target")
+                    .join(profile)
+                    .join(DAEMON_BIN_NAME);
+                if candidate.exists() {
+                    return Ok(candidate);
+                }
             }
         }
     }
