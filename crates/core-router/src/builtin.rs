@@ -437,11 +437,15 @@ pub fn is_private_lan_target(norm_domain: Option<&str>, dst_ip: Option<IpAddr>) 
         }
     }
     if let Some(d) = norm_domain {
-        if d == "local"
+        if !d.contains('.')
+            || d == "local"
             || d.ends_with(".local")
             || d == "lan"
             || d.ends_with(".lan")
+            || d == "corp"
+            || d.ends_with(".corp")
             || d.ends_with(".internal")
+            || d.ends_with(".intranet")
             || d.ends_with(".home.arpa")
             || d.ends_with(".localdomain")
             || d == "router.asus.com"

@@ -140,7 +140,7 @@ impl OutboundHandler for DirectOutbound {
     }
 
     async fn connect_tcp(&self, target: &TargetAddr) -> Result<BoxedStream> {
-        let stream = self.dialer.dial_tcp_target(target, &self.dns).await?;
+        let stream = self.dialer.dial_tcp_direct_target(target, &self.dns).await?;
         Ok(Box::new(stream))
     }
 }

@@ -6,9 +6,18 @@ use ipnet::Ipv4Net;
 use parking_lot::Mutex;
 use std::collections::HashSet;
 use std::ffi::CStr;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::process::Command;
 use tracing::{info, warn};
+
+/// Real host/DHCP/VPN DNS servers & search domains discovered from macOS `ipconfig`, `scutil --dns`,
+/// and pre-TUN `saved_dns` (strictly excluding Prometheus Fake-IP `198.18.0.0/15` & loopback).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SystemDnsDiscovery {
+    pub servers: Vec<SocketAddr>,
+    pub search_domains: Vec<String>,
+    pub scoped_domain_servers: Vec<(String, Vec<SocketAddr>)>,
+}
 
 const BYPASS_DOMAINS: &[&str] = &[
     "127.0.0.1",
@@ -385,6 +394,99 @@ impl MacosNetManager {
         }
     }
 
+    /// Read-only discovery of the host's real non-Fake-IP DNS servers (pre-TUN manual DNS,
+    /// active physical interface DHCP `domain_name_server` / `domain_name`, and non-mDNS
+    /// `scutil --dns` resolvers including corporate VPN split-DNS).
+    pub fn discover_system_dns(
+        &self,
+        phys_if: Option<&str>,
+        fake_net: Option<Ipv4Net>,
+    ) -> SystemDnsDiscovery {
+        let mut out = SystemDnsDiscovery::default();
+        let mut seen_servers: HashSet<SocketAddr> = HashSet::new();
+        let mut seen_domains: HashSet<String> = HashSet::new();
+
+        let push_server = |sa: SocketAddr, list: &mut Vec<SocketAddr>, seen: &mut HashSet<SocketAddr>| {
+            if is_usable_system_dns_ip(sa.ip(), fake_net) && seen.insert(sa) {
+                list.push(sa);
+            }
+        };
+        let push_domain = |raw: &str, list: &mut Vec<String>, seen: &mut HashSet<String>| {
+            let norm = raw
+                .trim()
+                .trim_start_matches('.')
+                .trim_end_matches('.')
+                .to_ascii_lowercase();
+            if !norm.is_empty() && norm != "local" && seen.insert(norm.clone()) {
+                list.push(norm);
+            }
+        };
+
+        // 1. Pre-TUN saved manual DNS servers (if user had explicit DNS set before TUN took over)
+        if let Some(ref saved) = *self.saved_dns.lock() {
+            for s in &saved.servers {
+                if let Ok(ip) = s.trim().parse::<IpAddr>() {
+                    push_server(SocketAddr::new(ip, 53), &mut out.servers, &mut seen_servers);
+                }
+            }
+        }
+
+        // 2. Active physical interface DHCP packet (`ipconfig getpacket <en0>`):
+        //    Preserves corporate DHCP DNS and `domain_name` search suffix
+        //    EVEN WHILE Prometheus TUN has replaced SystemConfiguration DNS with `198.18.0.2`!
+        let mut candidate_ifaces = Vec::new();
+        if let Some(p) = phys_if.map(str::trim).filter(|s| !s.is_empty()) {
+            candidate_ifaces.push(p.to_string());
+        } else if let Some(p) = detect_macos_default_interface() {
+            candidate_ifaces.push(p.name);
+        }
+        if !candidate_ifaces.iter().any(|i| i == "en0") {
+            candidate_ifaces.push("en0".to_string());
+        }
+        for iface in &candidate_ifaces {
+            if let Ok(cmd_out) = Command::new("ipconfig").args(["getpacket", iface]).output() {
+                if cmd_out.status.success() {
+                    let txt = String::from_utf8_lossy(&cmd_out.stdout);
+                    let (dhcp_servers, dhcp_domains) = parse_ipconfig_dhcp_packet(&txt, fake_net);
+                    let had_any = !dhcp_servers.is_empty() || !dhcp_domains.is_empty();
+                    for sa in dhcp_servers {
+                        push_server(sa, &mut out.servers, &mut seen_servers);
+                    }
+                    for d in dhcp_domains {
+                        push_domain(&d, &mut out.search_domains, &mut seen_domains);
+                    }
+                    if had_any {
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 3. `scutil --dns` (captures corporate VPN domain-scoped split-DNS & search domains)
+        if let Ok(cmd_out) = Command::new("scutil").arg("--dns").output() {
+            if cmd_out.status.success() {
+                let txt = String::from_utf8_lossy(&cmd_out.stdout);
+                let parsed = parse_scutil_dns_output(&txt, fake_net);
+                for sa in parsed.servers {
+                    push_server(sa, &mut out.servers, &mut seen_servers);
+                }
+                for d in parsed.search_domains {
+                    push_domain(&d, &mut out.search_domains, &mut seen_domains);
+                }
+                for (dom, srvs) in parsed.scoped_domain_servers {
+                    if !srvs.is_empty() {
+                        push_domain(&dom, &mut out.search_domains, &mut seen_domains);
+                        if !out.scoped_domain_servers.iter().any(|(d, _)| d == &dom) {
+                            out.scoped_domain_servers.push((dom, srvs));
+                        }
+                    }
+                }
+            }
+        }
+
+        out
+    }
+
     pub fn restore_tun_dns(&self) {
         if let Some(saved) = self.saved_dns.lock().take() {
             if saved.servers.is_empty() {
@@ -712,6 +814,186 @@ fn flush_macos_dns_cache() {
         .output();
 }
 
+fn is_usable_system_dns_ip(ip: IpAddr, fake_net: Option<Ipv4Net>) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            if v4.is_loopback()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_link_local()
+            {
+                return false;
+            }
+            if let Some(net) = fake_net {
+                if net.contains(&v4) {
+                    return false;
+                }
+            }
+            true
+        }
+        IpAddr::V6(v6) => !v6.is_loopback() && !v6.is_unspecified() && !v6.is_multicast(),
+    }
+}
+
+fn parse_ipconfig_dhcp_packet(
+    text: &str,
+    fake_net: Option<Ipv4Net>,
+) -> (Vec<SocketAddr>, Vec<String>) {
+    let mut servers = Vec::new();
+    let mut domains = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("domain_name_server") {
+            if let Some((_, val)) = rest.split_once(':') {
+                let inner = val.trim().trim_matches(|c| c == '{' || c == '}');
+                for token in inner.split(',') {
+                    if let Ok(ip) = token.trim().parse::<IpAddr>() {
+                        if is_usable_system_dns_ip(ip, fake_net) {
+                            let sa = SocketAddr::new(ip, 53);
+                            if !servers.contains(&sa) {
+                                servers.push(sa);
+                            }
+                        }
+                    }
+                }
+            }
+        } else if trimmed.starts_with("domain_name ")
+            || trimmed.starts_with("domain_name(")
+            || trimmed.starts_with("domain_search")
+        {
+            if let Some((_, val)) = trimmed.split_once(':') {
+                let inner = val.trim().trim_matches(|c| c == '{' || c == '}');
+                for token in inner.split(',') {
+                    let dom = token
+                        .trim()
+                        .trim_matches('"')
+                        .trim_start_matches('.')
+                        .trim_end_matches('.')
+                        .to_ascii_lowercase();
+                    if !dom.is_empty() && !domains.contains(&dom) {
+                        domains.push(dom);
+                    }
+                }
+            }
+        }
+    }
+    (servers, domains)
+}
+
+fn parse_scutil_dns_output(text: &str, fake_net: Option<Ipv4Net>) -> SystemDnsDiscovery {
+    let mut out = SystemDnsDiscovery::default();
+    let mut seen_servers: HashSet<SocketAddr> = HashSet::new();
+    let mut seen_domains: HashSet<String> = HashSet::new();
+
+    let flush_block = |is_mdns: bool,
+                       domain: &mut Option<String>,
+                       search: &mut Vec<String>,
+                       srvs: &mut Vec<SocketAddr>,
+                       out: &mut SystemDnsDiscovery,
+                       seen_s: &mut HashSet<SocketAddr>,
+                       seen_d: &mut HashSet<String>| {
+        if !is_mdns {
+            for s in search.drain(..) {
+                if !s.is_empty() && s != "local" && seen_d.insert(s.clone()) {
+                    out.search_domains.push(s);
+                }
+            }
+            if let Some(dom) = domain.take() {
+                if !dom.is_empty()
+                    && !dom.ends_with(".arpa")
+                    && dom != "local"
+                    && !srvs.is_empty()
+                {
+                    if seen_d.insert(dom.clone()) {
+                        out.search_domains.push(dom.clone());
+                    }
+                    if !out.scoped_domain_servers.iter().any(|(d, _)| d == &dom) {
+                        out.scoped_domain_servers.push((dom, srvs.clone()));
+                    }
+                }
+            } else {
+                for &sa in srvs.iter() {
+                    if seen_s.insert(sa) {
+                        out.servers.push(sa);
+                    }
+                }
+            }
+        } else {
+            domain.take();
+            search.clear();
+        }
+        srvs.clear();
+    };
+
+    let mut cur_mdns = false;
+    let mut cur_domain: Option<String> = None;
+    let mut cur_search: Vec<String> = Vec::new();
+    let mut cur_servers: Vec<SocketAddr> = Vec::new();
+
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with("resolver #") || t.starts_with("DNS configuration") {
+            flush_block(
+                cur_mdns,
+                &mut cur_domain,
+                &mut cur_search,
+                &mut cur_servers,
+                &mut out,
+                &mut seen_servers,
+                &mut seen_domains,
+            );
+            cur_mdns = false;
+            continue;
+        }
+        if let Some((k, v)) = t.split_once(':') {
+            let key = k.trim();
+            let val = v.trim();
+            if key == "options" && val.to_ascii_lowercase().contains("mdns") {
+                cur_mdns = true;
+            } else if key == "domain" {
+                let d = val
+                    .trim_start_matches('.')
+                    .trim_end_matches('.')
+                    .to_ascii_lowercase();
+                if !d.is_empty() {
+                    cur_domain = Some(d);
+                }
+            } else if key.starts_with("search domain[") {
+                let d = val
+                    .trim_start_matches('.')
+                    .trim_end_matches('.')
+                    .to_ascii_lowercase();
+                if !d.is_empty() {
+                    cur_search.push(d);
+                }
+            } else if key.starts_with("nameserver[") {
+                // Handle optional `%ifname` scope suffix on link-local IPv6
+                let clean_ip = val.split('%').next().unwrap_or(val).trim();
+                if let Ok(ip) = clean_ip.parse::<IpAddr>() {
+                    if is_usable_system_dns_ip(ip, fake_net) {
+                        let sa = SocketAddr::new(ip, 53);
+                        if !cur_servers.contains(&sa) {
+                            cur_servers.push(sa);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    flush_block(
+        cur_mdns,
+        &mut cur_domain,
+        &mut cur_search,
+        &mut cur_servers,
+        &mut out,
+        &mut seen_servers,
+        &mut seen_domains,
+    );
+
+    out
+}
+
 fn run_cmd(bin: &str, args: &[&str]) -> Result<()> {
     let output = Command::new(bin)
         .args(args)
@@ -812,6 +1094,60 @@ IPv6 Router: 2001:db8::1
                 },
                 true
             )
+        );
+    }
+
+    #[test]
+    fn test_parse_ipconfig_dhcp_packet_and_scutil_dns() {
+        let fake_net: Option<Ipv4Net> = Some("198.18.0.0/15".parse().unwrap());
+        let dhcp_sample = "\
+yiaddr = 10.10.1.42
+router (ip_mult): {10.10.1.1}
+domain_name_server (ip_mult): {10.0.0.53, 10.0.0.54, 198.18.0.2}
+domain_name (string): corp.example
+";
+        let (srvs, doms) = parse_ipconfig_dhcp_packet(dhcp_sample, fake_net);
+        assert_eq!(
+            srvs,
+            vec![
+                "10.0.0.53:53".parse::<SocketAddr>().unwrap(),
+                "10.0.0.54:53".parse::<SocketAddr>().unwrap(),
+            ]
+        );
+        assert_eq!(doms, vec!["corp.example".to_string()]);
+
+        let scutil_sample = "\
+DNS configuration
+
+resolver #1
+  search domain[0] : corp.example
+  nameserver[0] : 198.18.0.2
+  flags    : Request A records
+
+resolver #2
+  domain   : local
+  options  : mdns
+  nameserver[0] : 10.0.0.53
+
+resolver #3
+  domain   : corp.example.com
+  nameserver[0] : 10.10.0.2
+  nameserver[1] : 10.10.0.3
+";
+        let parsed = parse_scutil_dns_output(scutil_sample, fake_net);
+        assert!(parsed.servers.is_empty(), "Fake-IP 198.18.0.2 must be filtered out");
+        assert!(parsed.search_domains.contains(&"corp.example".to_string()));
+        assert!(parsed
+            .search_domains
+            .contains(&"corp.example.com".to_string()));
+        assert_eq!(parsed.scoped_domain_servers.len(), 1);
+        assert_eq!(parsed.scoped_domain_servers[0].0, "corp.example.com");
+        assert_eq!(
+            parsed.scoped_domain_servers[0].1,
+            vec![
+                "10.10.0.2:53".parse::<SocketAddr>().unwrap(),
+                "10.10.0.3:53".parse::<SocketAddr>().unwrap(),
+            ]
         );
     }
 }

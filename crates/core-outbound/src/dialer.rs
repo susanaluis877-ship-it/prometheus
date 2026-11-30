@@ -13,7 +13,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::num::NonZeroU32;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -35,6 +35,7 @@ pub struct PhysicalInterface {
 pub struct ProtectedDialer {
     bound_iface: RwLock<Option<PhysicalInterface>>,
     tun_active: AtomicBool,
+    own_tun_if_index: AtomicU32,
     recent_outbound_flows: Mutex<HashMap<(u16, u16), Instant>>,
     connect_timeout: Duration,
     doh_tls_connector: TlsConnector,
@@ -57,6 +58,7 @@ impl ProtectedDialer {
         Self {
             bound_iface: RwLock::new(detected),
             tun_active: AtomicBool::new(false),
+            own_tun_if_index: AtomicU32::new(0),
             recent_outbound_flows: Mutex::new(HashMap::with_capacity(128)),
             connect_timeout: Duration::from_secs(5),
             doh_tls_connector: TlsConnector::from(Arc::new(tls_cfg)),
@@ -65,10 +67,61 @@ impl ProtectedDialer {
 
     pub fn set_tun_active(&self, active: bool) {
         self.tun_active.store(active, Ordering::Relaxed);
+        if !active {
+            self.own_tun_if_index.store(0, Ordering::Relaxed);
+        }
+    }
+
+    pub fn set_own_tun_interface(&self, if_name: Option<&str>) {
+        #[cfg(unix)]
+        {
+            let idx = if_name
+                .and_then(|n| CString::new(n).ok())
+                .map(|c| unsafe { libc::if_nametoindex(c.as_ptr()) })
+                .unwrap_or(0);
+            self.own_tun_if_index.store(idx, Ordering::Relaxed);
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = if_name;
+            self.own_tun_if_index.store(0, Ordering::Relaxed);
+        }
     }
 
     pub fn is_tun_active(&self) -> bool {
         self.tun_active.load(Ordering::Relaxed)
+    }
+
+    /// Detects if macOS's kernel routing table explicitly routes `addr` to a different non-Prometheus
+    /// interface (e.g. a corporate VPN / Zero-Trust `utun` carrying private subnets or host routes).
+    /// Returns `Some(if_index)` ONLY when `route_idx != 0 && route_idx != own_tun_if_index &&
+    /// route_idx != phys_idx && route_idx != lo0`, guaranteeing zero loop into Prometheus's own TUN!
+    fn resolve_non_prometheus_vpn_if_index(
+        &self,
+        addr: SocketAddr,
+        phys_idx: Option<u32>,
+    ) -> Option<u32> {
+        let IpAddr::V4(v4) = addr.ip() else {
+            return None;
+        };
+        if v4.is_loopback() || v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast() {
+            return None;
+        }
+        let route_idx = lookup_macos_route_if_index(v4)?;
+        if route_idx == 0 {
+            return None;
+        }
+        let own_tun = self.own_tun_if_index.load(Ordering::Relaxed);
+        if own_tun != 0 && route_idx == own_tun {
+            return None;
+        }
+        if phys_idx == Some(route_idx) {
+            return None;
+        }
+        if is_loopback_if_index(route_idx) {
+            return None;
+        }
+        Some(route_idx)
     }
 
     /// Returns the primary physical interface's current IPv4 address via zero-subprocess `getifaddrs`.
@@ -135,6 +188,21 @@ impl ProtectedDialer {
         } else {
             None
         };
+
+        // Respect explicit corporate VPN / ZTNA routes (e.g. `10/8 -> utunX` where `utunX != own_tun`)
+        // so office & remote VPN intranet traffic flows cleanly through the corporate tunnel!
+        if !is_loopback {
+            if let Some(vpn_if_idx) =
+                self.resolve_non_prometheus_vpn_if_index(addr, iface.as_ref().map(|i| i.index))
+            {
+                if let Ok(s) = self
+                    .dial_tcp_addr_with_explicit_if_index(addr, vpn_if_idx)
+                    .await
+                {
+                    return Ok(s);
+                }
+            }
+        }
 
         match self
             .dial_tcp_addr_with_iface(addr, iface.as_ref())
@@ -255,6 +323,60 @@ impl ProtectedDialer {
         Ok(stream)
     }
 
+    /// Dials a destination bound via `IP_BOUND_IF` to an explicit non-Prometheus interface index
+    /// (such as a corporate VPN `utun`) without forcing the physical Wi-Fi source IPv4.
+    async fn dial_tcp_addr_with_explicit_if_index(
+        &self,
+        addr: SocketAddr,
+        if_index: u32,
+    ) -> Result<TcpStream> {
+        let domain = if addr.is_ipv4() {
+            Domain::IPV4
+        } else {
+            Domain::IPV6
+        };
+        let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))
+            .context("创建 VPN 出站 TCP Socket 失败")?;
+        bind_socket_to_interface(&socket, if_index, addr.is_ipv6())?;
+        socket.set_nodelay(true)?;
+        let keepalive = TcpKeepalive::new()
+            .with_time(Duration::from_secs(15))
+            .with_interval(Duration::from_secs(10));
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "linux",
+            target_os = "freebsd"
+        ))]
+        let keepalive = keepalive.with_retries(3);
+        let _ = socket.set_tcp_keepalive(&keepalive);
+        socket.set_nonblocking(true)?;
+
+        match socket.connect(&addr.into()) {
+            Ok(()) => {}
+            Err(err)
+                if err.raw_os_error() == Some(libc::EINPROGRESS)
+                    || err.kind() == io::ErrorKind::WouldBlock => {}
+            Err(err) => {
+                return Err(err).with_context(|| format!("经由 VPN 接口连接目标失败: {}", addr));
+            }
+        }
+        if let Ok(local_sa) = socket.local_addr() {
+            if let Some(sa) = local_sa.as_socket() {
+                self.record_outbound_flow(sa.port(), addr.port());
+            }
+        }
+        let std_stream: std::net::TcpStream = socket.into();
+        let stream = TcpStream::from_std(std_stream)?;
+        tokio::time::timeout(self.connect_timeout, stream.writable())
+            .await
+            .with_context(|| format!("经由 VPN 接口连接目标超时: {}", addr))??;
+        if let Some(err) = stream.take_error()? {
+            return Err(err).with_context(|| format!("经由 VPN 接口 TCP 握手失败: {}", addr));
+        }
+        Ok(stream)
+    }
+
     pub async fn dial_tcp_target(
         &self,
         target: &TargetAddr,
@@ -268,6 +390,50 @@ impl ProtectedDialer {
             }
         };
         self.dial_tcp_addr(addr).await
+    }
+
+    /// Dials a `DIRECT` target using `resolve_direct_ip` (preferring real system/DHCP/VPN DNS
+    /// for split-horizon corporate domains with automatic fallback to public DNS/DoH).
+    pub async fn dial_tcp_direct_target(
+        &self,
+        target: &TargetAddr,
+        dns: &DnsEngine,
+    ) -> Result<TcpStream> {
+        let addr = match target {
+            TargetAddr::Ip(ip, port) => SocketAddr::new(*ip, *port),
+            TargetAddr::Domain(host, port) => {
+                let ip = dns.resolve_direct_ip(host).await?;
+                SocketAddr::new(ip, *port)
+            }
+        };
+        self.dial_tcp_addr(addr).await
+    }
+
+    pub fn bind_udp_socket_for_target(&self, target: SocketAddr) -> Result<UdpSocket> {
+        if !target.ip().is_loopback() {
+            let phys_idx = self.bound_iface.read().as_ref().map(|i| i.index);
+            if let Some(vpn_idx) = self.resolve_non_prometheus_vpn_if_index(target, phys_idx) {
+                let domain = if target.is_ipv6() {
+                    Domain::IPV6
+                } else {
+                    Domain::IPV4
+                };
+                let local_addr = if target.is_ipv6() {
+                    SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+                } else {
+                    SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+                };
+                let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+                if bind_socket_to_interface(&socket, vpn_idx, target.is_ipv6()).is_ok()
+                    && socket.bind(&local_addr.into()).is_ok()
+                {
+                    socket.set_nonblocking(true)?;
+                    let std_udp: std::net::UdpSocket = socket.into();
+                    return Ok(UdpSocket::from_std(std_udp)?);
+                }
+            }
+        }
+        self.bind_udp_socket(target.is_ipv6(), target.ip().is_loopback())
     }
 
     pub fn bind_udp_socket(&self, ipv6: bool, for_loopback: bool) -> Result<UdpSocket> {
@@ -324,7 +490,7 @@ impl Default for ProtectedDialer {
 #[async_trait]
 impl ProtectedUdpExchange for ProtectedDialer {
     async fn exchange_udp(&self, server: SocketAddr, packet: &[u8]) -> Result<Vec<u8>> {
-        let udp = match self.bind_udp_socket(server.is_ipv6(), server.ip().is_loopback()) {
+        let udp = match self.bind_udp_socket_for_target(server) {
             Ok(u) => u,
             Err(e) => {
                 if !server.ip().is_loopback() {
@@ -333,7 +499,7 @@ impl ProtectedUdpExchange for ProtectedDialer {
                             ensure_macos_ifscope_routes(&fresh.name, fresh.gateway);
                         }
                     }
-                    self.bind_udp_socket(server.is_ipv6(), false).or(Err(e))?
+                    self.bind_udp_socket_for_target(server).or(Err(e))?
                 } else {
                     return Err(e);
                 }
@@ -344,7 +510,7 @@ impl ProtectedUdpExchange for ProtectedDialer {
                 if let Some(fresh) = self.refresh_physical_interface() {
                     ensure_macos_ifscope_routes(&fresh.name, fresh.gateway);
                 }
-                let retry_udp = self.bind_udp_socket(server.is_ipv6(), false)?;
+                let retry_udp = self.bind_udp_socket_for_target(server)?;
                 retry_udp.send_to(packet, server).await.or(Err(send_err))?;
                 let mut buf = vec![0u8; 4096];
                 let (n, _) =
@@ -617,21 +783,22 @@ pub fn ensure_macos_ifscope_routes(iface_name: &str, gateway: Option<IpAddr>) {
 
         for dest in ["default", "0.0.0.0/1", "128.0.0.0/1"] {
             if let Some(ref gw) = gw_v4 {
-                let add_ok = Command::new("route")
-                    .args(["-n", "add", "-net", "-ifscope", iface_name, dest, gw])
+                // Try `change` FIRST so repeated calls update in place instead of creating duplicate `-ifscope` routes
+                let change_ok = Command::new("route")
+                    .args(["-n", "change", "-net", "-ifscope", iface_name, dest, gw])
                     .output()
                     .map(|o| o.status.success())
                     .unwrap_or(false);
-                if !add_ok {
+                if !change_ok {
                     let _ = Command::new("route")
-                        .args(["-n", "change", "-net", "-ifscope", iface_name, dest, gw])
+                        .args(["-n", "add", "-net", "-ifscope", iface_name, dest, gw])
                         .output();
                 }
             } else {
-                let _ = Command::new("route")
+                let change_ok = Command::new("route")
                     .args([
                         "-n",
-                        "add",
+                        "change",
                         "-net",
                         "-ifscope",
                         iface_name,
@@ -639,7 +806,23 @@ pub fn ensure_macos_ifscope_routes(iface_name: &str, gateway: Option<IpAddr>) {
                         "-interface",
                         iface_name,
                     ])
-                    .output();
+                    .output()
+                    .map(|o| o.status.success())
+                    .unwrap_or(false);
+                if !change_ok {
+                    let _ = Command::new("route")
+                        .args([
+                            "-n",
+                            "add",
+                            "-net",
+                            "-ifscope",
+                            iface_name,
+                            dest,
+                            "-interface",
+                            iface_name,
+                        ])
+                        .output();
+                }
             }
         }
     }
@@ -759,5 +942,133 @@ fn detect_active_interface_ipv4(preferred_iface: Option<&str>) -> Option<Ipv4Add
     {
         let _ = preferred_iface;
         None
+    }
+}
+
+fn is_loopback_if_index(if_index: u32) -> bool {
+    #[cfg(unix)]
+    {
+        if if_index == 0 {
+            return false;
+        }
+        let lo = CString::new("lo0").ok().map(|c| unsafe { libc::if_nametoindex(c.as_ptr()) });
+        lo == Some(if_index)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = if_index;
+        false
+    }
+}
+
+/// Zero-subprocess macOS kernel routing table lookup (`PF_ROUTE` `RTM_GET`) returning the
+/// egress `if_index` that macOS would choose for `dst_v4`.
+pub fn lookup_macos_route_if_index(dst_v4: Ipv4Addr) -> Option<u32> {
+    #[cfg(target_os = "macos")]
+    {
+        static RTM_SEQ: AtomicI32 = AtomicI32::new(1);
+        const RTM_VERSION: u8 = 5;
+        const RTM_GET: u8 = 4;
+        const RTA_DST: i32 = 0x1;
+
+        struct FdGuard(libc::c_int);
+        impl Drop for FdGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    libc::close(self.0);
+                }
+            }
+        }
+
+        let fd = unsafe { libc::socket(libc::PF_ROUTE, libc::SOCK_RAW, libc::AF_UNSPEC) };
+        if fd < 0 {
+            return None;
+        }
+        let _guard = FdGuard(fd);
+
+        let tv = libc::timeval {
+            tv_sec: 0,
+            tv_usec: 150_000,
+        };
+        unsafe {
+            let _ = libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_RCVTIMEO,
+                &tv as *const libc::timeval as *const libc::c_void,
+                std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+            );
+            let _ = libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_SNDTIMEO,
+                &tv as *const libc::timeval as *const libc::c_void,
+                std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+            );
+        }
+
+        let pid = std::process::id() as i32;
+        let seq = RTM_SEQ.fetch_add(1, Ordering::Relaxed);
+
+        // macOS `rt_msghdr` (92 bytes) + `sockaddr_in` (16 bytes) = 108 bytes
+        let mut msg = [0u8; 108];
+        let msg_len = msg.len() as u16;
+        msg[0..2].copy_from_slice(&msg_len.to_ne_bytes());
+        msg[2] = RTM_VERSION;
+        msg[3] = RTM_GET;
+        msg[12..16].copy_from_slice(&RTA_DST.to_ne_bytes());
+        msg[16..20].copy_from_slice(&pid.to_ne_bytes());
+        msg[20..24].copy_from_slice(&seq.to_ne_bytes());
+        // `sockaddr_in` at offset 92
+        msg[92] = 16; // sin_len
+        msg[93] = libc::AF_INET as u8; // sin_family
+        msg[96..100].copy_from_slice(&dst_v4.octets());
+
+        let sent = unsafe {
+            libc::write(fd, msg.as_ptr() as *const libc::c_void, msg.len())
+        };
+        if sent != msg.len() as isize {
+            return None;
+        }
+
+        let mut reply = [0u8; 2048];
+        for _ in 0..8 {
+            let n = unsafe {
+                libc::read(fd, reply.as_mut_ptr() as *mut libc::c_void, reply.len())
+            };
+            if n < 24 {
+                return None;
+            }
+            let r_type = reply[3];
+            let r_pid = i32::from_ne_bytes([reply[16], reply[17], reply[18], reply[19]]);
+            let r_seq = i32::from_ne_bytes([reply[20], reply[21], reply[22], reply[23]]);
+            if r_type == RTM_GET && r_pid == pid && r_seq == seq {
+                let r_errno = i32::from_ne_bytes([reply[24], reply[25], reply[26], reply[27]]);
+                if r_errno != 0 {
+                    return None;
+                }
+                let idx = u16::from_ne_bytes([reply[4], reply[5]]) as u32;
+                return if idx > 0 { Some(idx) } else { None };
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = dst_v4;
+        None
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_macos_pf_route_rtm_get_lookup() {
+        // Pure read-only kernel routing query (does not touch any interface or active TUN)
+        let lo_idx = lookup_macos_route_if_index(Ipv4Addr::LOCALHOST).expect("route to 127.0.0.1");
+        assert!(lo_idx > 0);
+        assert!(is_loopback_if_index(lo_idx));
     }
 }

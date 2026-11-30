@@ -230,7 +230,11 @@ impl Engine {
         }
         let net_mgr = Arc::new(MacosNetManager::new());
 
-        net_mgr.recover_stale_dns(&fake_pool.dns_server_ip().to_string());
+        // Only recover stale TUN DNS during real daemon startups (`watch_file == true`) so
+        // isolated unit/E2E tests NEVER mutate live macOS network settings!
+        if watch_file {
+            net_mgr.recover_stale_dns(&fake_pool.dns_server_ip().to_string());
+        }
 
         let (event_tx, _) = broadcast::channel(64);
 
@@ -260,6 +264,10 @@ impl Engine {
             connections: Mutex::new(VecDeque::with_capacity(MAX_RECENT_CONNECTIONS)),
             event_tx,
         });
+
+        if watch_file {
+            engine.refresh_system_dns();
+        }
 
         if start_in_standby {
             info!("Prometheus Engine 已进入系统服务待命模式（未接管网络，等待桌面客户端激活）");
@@ -307,10 +315,39 @@ impl Engine {
         Ok(engine)
     }
 
+    fn refresh_system_dns(&self) {
+        let phys_if = self.dialer.current_interface().map(|i| i.name);
+        let fake_net = Some(self.dns.fake_pool().network());
+        let disc = self
+            .net_mgr
+            .discover_system_dns(phys_if.as_deref(), fake_net);
+        if !disc.servers.is_empty()
+            || !disc.search_domains.is_empty()
+            || !disc.scoped_domain_servers.is_empty()
+        {
+            info!(
+                "已同步宿主机/企业内网 DNS: servers={:?}, search_domains={:?}, scoped_domains={}",
+                disc.servers,
+                disc.search_domains,
+                disc.scoped_domain_servers.len()
+            );
+        }
+        self.router
+            .update_local_search_domains(disc.search_domains.clone());
+        self.dns.update_system_dns(
+            disc.servers,
+            disc.search_domains,
+            disc.scoped_domain_servers,
+        );
+    }
+
     fn spawn_telemetry_loop(weak: std::sync::Weak<Self>) {
         tokio::spawn(async move {
             let mut prev_up = 0u64;
             let mut prev_down = 0u64;
+            let mut prev_phys_ip = weak
+                .upgrade()
+                .and_then(|e| e.dialer.current_bound_ipv4());
             let mut tick = 0u64;
             let mut interval = tokio::time::interval(Duration::from_millis(250));
 
@@ -332,6 +369,17 @@ impl Engine {
                 }
                 if tick % 8 == 0 {
                     eng.dns.fake_pool().flush_if_dirty();
+                }
+                // Detect Wi-Fi / corporate office <-> home IP roam (or periodic 30s VPN DNS refresh)
+                if tick % 20 == 0 && eng._watcher.lock().is_some() && !eng.is_standby() {
+                    let cur_ip = eng.dialer.current_bound_ipv4();
+                    if cur_ip != prev_phys_ip || tick % 120 == 0 {
+                        prev_phys_ip = cur_ip;
+                        let eng_dns = eng.clone();
+                        tokio::task::spawn_blocking(move || {
+                            eng_dns.refresh_system_dns();
+                        });
+                    }
                 }
 
                 if eng.event_tx.receiver_count() > 0 {
@@ -1388,6 +1436,7 @@ impl Engine {
                 self.restart_mixed_listener().await?;
             }
             self.standby.store(false, Ordering::SeqCst);
+            self.refresh_system_dns();
 
             let cfg = self.config.read().clone();
             if cfg.inbound.system_proxy && !*self.system_proxy_active.lock() {
@@ -1466,6 +1515,7 @@ impl Engine {
                 self.restart_mixed_listener().await?;
             }
             self.standby.store(false, Ordering::SeqCst);
+            self.refresh_system_dns();
         }
         let mut guard = self.tun_handle.lock().await;
         if enabled {
@@ -1488,6 +1538,7 @@ impl Engine {
             {
                 Ok(handle) => {
                     *guard = Some(handle);
+                    self.refresh_system_dns();
                 }
                 Err(e) => {
                     self.dialer.set_tun_active(false);
@@ -2344,10 +2395,11 @@ impl InboundDispatcher for Engine {
             };
         }
 
-        // If routing DIRECT for a domain target, resolve real IP (warm in DNS cache for DirectOutbound) so UI displays both Domain & IP
+        // If routing DIRECT for a domain target, resolve real IP (preferring host/DHCP corporate DNS,
+        // warmed in DNS cache for DirectOutbound) so UI displays both Domain & real intranet/CDN IP
         if decision.target == "DIRECT" && ctx.dst_ip.is_none() {
             if let TargetAddr::Domain(ref host, _) = target {
-                if let Ok(real_ip) = self.dns.resolve_real_ip(host).await {
+                if let Ok(real_ip) = self.dns.resolve_direct_ip(host).await {
                     ctx.dst_ip = Some(real_ip);
                 }
             }

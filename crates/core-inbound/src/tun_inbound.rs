@@ -18,6 +18,7 @@ pub struct TunHandle {
     stop_tx: watch::Sender<bool>,
     tasks: Vec<JoinHandle<()>>,
     net_mgr: Arc<MacosNetManager>,
+    dialer: Arc<ProtectedDialer>,
 }
 
 impl TunHandle {
@@ -27,6 +28,7 @@ impl TunHandle {
 
     pub async fn stop(mut self) {
         let _ = self.stop_tx.send(true);
+        self.dialer.set_own_tun_interface(None);
         self.net_mgr.teardown_tun_routes_and_dns();
         for task in self.tasks.drain(..) {
             task.abort();
@@ -77,6 +79,7 @@ pub async fn start_tun_inbound(
     let if_name = dev
         .name()
         .unwrap_or_else(|_| "utun-prometheus".to_string());
+    dialer.set_own_tun_interface(Some(&if_name));
 
     // Configure macOS `-ifscope` physical routes, upstream server `/32` bypasses, TUN split routes & Fake-IP DNS
     if let Err(e) = net_mgr.setup_tun_routes_and_dns(
@@ -86,6 +89,7 @@ pub async fn start_tun_inbound(
         phys.as_ref(),
         bypass_ips,
     ) {
+        dialer.set_own_tun_interface(None);
         net_mgr.teardown_tun_routes_and_dns();
         return Err(e);
     }
@@ -232,7 +236,7 @@ pub async fn start_tun_inbound(
                         {
                             let d_ref = dialer_udp.clone();
                             tokio::spawn(async move {
-                                if let Ok(out_sock) = d_ref.bind_udp_socket(dst_addr.is_ipv6(), dst_addr.ip().is_loopback()) {
+                                if let Ok(out_sock) = d_ref.bind_udp_socket_for_target(dst_addr) {
                                     if out_sock.send_to(&payload, dst_addr).await.is_ok() {
                                         let mut rbuf = vec![0u8; 4096];
                                         if let Ok(Ok((n, _))) = tokio::time::timeout(Duration::from_secs(4), out_sock.recv_from(&mut rbuf)).await {
@@ -255,5 +259,6 @@ pub async fn start_tun_inbound(
         stop_tx,
         tasks,
         net_mgr,
+        dialer,
     })
 }

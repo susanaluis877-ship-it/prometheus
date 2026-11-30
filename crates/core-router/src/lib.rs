@@ -221,6 +221,7 @@ struct RouterSnapshot {
 pub struct Router {
     inner: ArcSwap<RouterSnapshot>,
     builtin_db: ArcSwap<BuiltinRulesetDb>,
+    local_search_domains: ArcSwap<Vec<String>>,
 }
 
 impl Router {
@@ -237,7 +238,24 @@ impl Router {
         Ok(Self {
             inner: ArcSwap::from_pointee(snapshot),
             builtin_db: ArcSwap::new(db),
+            local_search_domains: ArcSwap::from_pointee(Vec::new()),
         })
+    }
+
+    /// Updates dynamic DHCP/VPN corporate search domains (e.g. `corp.example`) honored by
+    /// Built-in Rule #1 (`PRIVATE-NET -> DIRECT`) strictly via zero-DNS suffix matching.
+    pub fn update_local_search_domains(&self, domains: Vec<String>) {
+        let cleaned: Vec<String> = domains
+            .into_iter()
+            .map(|d| {
+                d.trim()
+                    .trim_start_matches('.')
+                    .trim_end_matches('.')
+                    .to_ascii_lowercase()
+            })
+            .filter(|d| !d.is_empty() && d != "local")
+            .collect();
+        self.local_search_domains.store(Arc::new(cleaned));
     }
 
     pub fn update_from_config(&self, cfg: &AppConfig) -> Result<()> {
@@ -283,12 +301,20 @@ impl Router {
         norm_domain: Option<&str>,
         ctx: &RouteContext,
     ) -> Option<RouteDecision> {
-        // 1. Private LAN & CGNAT Direct
-        if b.private_direct && is_private_lan_target(norm_domain, ctx.dst_ip) {
-            return Some(RouteDecision {
-                target: "DIRECT".to_string(),
-                matched_rule: "[内置] PRIVATE-NET,DIRECT".to_string(),
+        // 1. Private LAN, CGNAT & Dynamic Corporate Search-Domain Direct (zero DNS lookup)
+        if b.private_direct {
+            let is_search_match = norm_domain.map_or(false, |d| {
+                let search = self.local_search_domains.load();
+                search
+                    .iter()
+                    .any(|sd| d == sd.as_str() || d.ends_with(&format!(".{}", sd)))
             });
+            if is_private_lan_target(norm_domain, ctx.dst_ip) || is_search_match {
+                return Some(RouteDecision {
+                    target: "DIRECT".to_string(),
+                    matched_rule: "[内置] PRIVATE-NET,DIRECT".to_string(),
+                });
+            }
         }
 
         // 6 (UDP fast-path). QUIC (UDP :443) Reject
@@ -793,5 +819,27 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(router.route(&mut c_brew).target, "REJECT");
+
+        // Dynamic corporate DHCP search domains match Built-in Rule #1 (`PRIVATE-NET`) with zero DNS queries
+        router.update_local_search_domains(vec!["corp.example".to_string()]);
+        cfg.rules.push("FINAL,Proxy-A".to_string());
+        cfg.rules.retain(|r| r != "FINAL,DIRECT");
+        router.update_from_config(&cfg).unwrap();
+
+        let mut c_corp = RouteContext {
+            domain: Some("git.corp.example".into()),
+            dst_port: 443,
+            ..Default::default()
+        };
+        let dec_corp = router.route(&mut c_corp);
+        assert_eq!(dec_corp.target, "DIRECT");
+        assert_eq!(dec_corp.matched_rule, "[内置] PRIVATE-NET,DIRECT");
+
+        let mut c_overseas = RouteContext {
+            domain: Some("claude.ai".into()),
+            dst_port: 443,
+            ..Default::default()
+        };
+        assert_eq!(router.route(&mut c_overseas).target, "Proxy-A");
     }
 }
