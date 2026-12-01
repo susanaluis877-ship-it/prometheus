@@ -389,3 +389,28 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
         Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_http_proxy_parsers_accept_underscore_domains() {
+        let t1 = parse_authority_target("svc_agent.corp.example:4252", 443).unwrap();
+        assert_eq!(
+            t1,
+            TargetAddr::Domain("svc_agent.corp.example".to_string(), 4252)
+        );
+
+        let (t2, rel) = parse_plain_http_proxy_uri(
+            "http://svc_agent.corp.example:8080/health?ok=1",
+            "Host: svc_agent.corp.example:8080\r\n",
+        )
+        .unwrap();
+        assert_eq!(
+            t2,
+            TargetAddr::Domain("svc_agent.corp.example".to_string(), 8080)
+        );
+        assert_eq!(rel, "/health?ok=1");
+    }
+}

@@ -5,6 +5,7 @@ pub use fake_ip::{normalize_domain, FakeIpPool};
 use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
 use hickory_proto::op::{Header, Message, MessageType, OpCode, Query, ResponseCode};
+use hickory_proto::rr::domain::Label;
 use hickory_proto::rr::rdata::A;
 use hickory_proto::rr::{DNSClass, Name, RData, Record, RecordType};
 use hickory_proto::serialize::binary::BinDecodable;
@@ -50,6 +51,7 @@ pub struct DnsEngine {
     fake_pool: Arc<FakeIpPool>,
     resolvers: RwLock<Vec<UpstreamResolver>>,
     policies: RwLock<Vec<(String, UpstreamResolver)>>,
+    fake_ip_filter: RwLock<Vec<String>>,
     system_resolvers: RwLock<Vec<SocketAddr>>,
     scoped_domain_resolvers: RwLock<Vec<(String, Vec<SocketAddr>)>>,
     local_search_domains: RwLock<Vec<String>>,
@@ -67,6 +69,7 @@ impl DnsEngine {
             fake_pool,
             resolvers: RwLock::new(parse_resolvers(nameservers)),
             policies: RwLock::new(Vec::new()),
+            fake_ip_filter: RwLock::new(Vec::new()),
             system_resolvers: RwLock::new(Vec::new()),
             scoped_domain_resolvers: RwLock::new(Vec::new()),
             local_search_domains: RwLock::new(Vec::new()),
@@ -91,6 +94,25 @@ impl DnsEngine {
             }
         }
         *self.policies.write() = compiled;
+    }
+
+    /// Updates optional `fake_ip_filter` patterns; matching domains bypass Fake-IP allocation
+    /// in TUN DNS and return their real IPv4 `A` record directly.
+    pub fn update_fake_ip_filter(&self, patterns: &[String]) {
+        let compiled: Vec<String> = patterns
+            .iter()
+            .map(|p| p.trim().trim_end_matches('.').to_ascii_lowercase())
+            .filter(|p| !p.is_empty())
+            .collect();
+        *self.fake_ip_filter.write() = compiled;
+    }
+
+    fn should_skip_fake_ip(&self, domain: &str) -> bool {
+        let guard = self.fake_ip_filter.read();
+        if guard.is_empty() {
+            return false;
+        }
+        guard.iter().any(|pat| domain_matches_policy(pat, domain))
     }
 
     /// Updates discovered host/DHCP/VPN system DNS servers & search domains (filtering out Fake-IPs).
@@ -170,14 +192,46 @@ impl DnsEngine {
             return Ok(resp.to_vec()?);
         };
 
-        let domain = normalize_domain(&first_q.name().to_utf8());
+        let domain = dns_name_to_domain(first_q.name());
         match first_q.query_type() {
             RecordType::A => {
-                let ip = if domain == "localhost" {
-                    Ipv4Addr::LOCALHOST
-                } else {
-                    self.fake_pool.allocate_or_get(&domain)
-                };
+                if domain == "localhost" {
+                    let mut rec = Record::from_rdata(
+                        first_q.name().clone(),
+                        1,
+                        RData::A(A(Ipv4Addr::LOCALHOST)),
+                    );
+                    rec.set_dns_class(DNSClass::IN);
+                    resp.add_answer(rec);
+                    resp.set_header(header);
+                    return Ok(resp.to_vec()?);
+                }
+                if self.should_skip_fake_ip(&domain) {
+                    // Bypass Fake-IP and return the real IPv4 `A` record via protected upstream DNS
+                    // (explicitly disabling OS `lookup_host` fallback to avoid self-recursion).
+                    match self
+                        .resolve_real_ip_inner(&domain, true, true, false)
+                        .await
+                    {
+                        Ok(IpAddr::V4(real_ip)) => {
+                            let mut rec = Record::from_rdata(
+                                first_q.name().clone(),
+                                60,
+                                RData::A(A(real_ip)),
+                            );
+                            rec.set_dns_class(DNSClass::IN);
+                            resp.add_answer(rec);
+                            resp.set_header(header);
+                            return Ok(resp.to_vec()?);
+                        }
+                        _ => {
+                            header.set_response_code(ResponseCode::NXDomain);
+                            resp.set_header(header);
+                            return Ok(resp.to_vec()?);
+                        }
+                    }
+                }
+                let ip = self.fake_pool.allocate_or_get(&domain);
                 let mut rec = Record::from_rdata(first_q.name().clone(), 1, RData::A(A(ip)));
                 rec.set_dns_class(DNSClass::IN);
                 resp.add_answer(rec);
@@ -225,14 +279,14 @@ impl DnsEngine {
     /// fallback) so split-horizon and intranet-only domains resolve to their internal corporate IPs
     /// natively without affecting proxied overseas traffic.
     pub async fn resolve_direct_ip(&self, host: &str) -> Result<IpAddr> {
-        self.resolve_real_ip_inner(host, true, true).await
+        self.resolve_real_ip_inner(host, true, true, true).await
     }
 
     /// Resolves a real hostname to `IpAddr` (used for proxy server endpoints & explicit IP-CIDR lookups).
     /// Prefers configured DNS/DoH first for public hosts to prevent captive/Wi-Fi DNS hijacking of proxy
     /// servers, while honoring corporate scoped/search domains and falling back to system/DHCP DNS on NXDOMAIN.
     pub async fn resolve_real_ip(&self, host: &str) -> Result<IpAddr> {
-        self.resolve_real_ip_inner(host, true, false).await
+        self.resolve_real_ip_inner(host, true, false, true).await
     }
 
     fn is_local_or_scoped_domain(&self, domain: &str) -> bool {
@@ -322,6 +376,7 @@ impl DnsEngine {
         host: &str,
         allow_policy_doh: bool,
         prefer_system_dns: bool,
+        allow_os_fallback: bool,
     ) -> Result<IpAddr> {
         let trimmed = host.trim().trim_matches(|c| c == '[' || c == ']');
         if let Ok(ip) = IpAddr::from_str(trimmed) {
@@ -348,19 +403,51 @@ impl DnsEngine {
             }
         }
 
-        let wire = build_a_query_wire(&domain)?;
+        let wire_res = build_a_query_wire(&domain);
 
-        // 1. Check domain-specific `nameserver-policy` (e.g. `*.bestvmr.com` -> custom AliDNS DoH)
-        if allow_policy_doh {
-            let matched_policy = {
-                let guard = self.policies.read();
-                guard
-                    .iter()
-                    .find(|(pat, _)| domain_matches_policy(pat, &domain))
-                    .map(|(_, r)| r.clone())
-            };
-            if let Some(pol_res) = matched_policy {
-                if let Ok(raw_resp) = self.query_resolver(&pol_res, &wire, false).await {
+        if let Ok(ref wire) = wire_res {
+            // 1. Check domain-specific `nameserver-policy` (e.g. `*.example.com` -> custom DoH)
+            if allow_policy_doh {
+                let matched_policy = {
+                    let guard = self.policies.read();
+                    guard
+                        .iter()
+                        .find(|(pat, _)| domain_matches_policy(pat, &domain))
+                        .map(|(_, r)| r.clone())
+                };
+                if let Some(pol_res) = matched_policy {
+                    if let Ok(raw_resp) = self.query_resolver(&pol_res, wire, false).await {
+                        if let Some((ip, ttl)) = extract_first_ipv4(&raw_resp) {
+                            if !self.fake_pool.is_fake_ip(ip) {
+                                self.cache.lock().put(domain, (ip, Instant::now() + ttl));
+                                return Ok(ip);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. For `DIRECT` traffic OR known corporate/local/search domains: query real system/DHCP/VPN DNS FIRST!
+            let query_sys_first = prefer_system_dns || self.is_local_or_scoped_domain(&domain);
+            if query_sys_first {
+                if let Some((ip, ttl)) = self.try_system_dns_for_domain(&domain, wire).await {
+                    self.cache.lock().put(domain, (ip, Instant::now() + ttl));
+                    return Ok(ip);
+                }
+            }
+
+            // 3. Try configured resolvers + built-in AliDNS & DNSPod DoH fallback when UDP :53 is blocked
+            let mut resolvers = self.resolvers.read().clone();
+            if !resolvers
+                .iter()
+                .any(|r| matches!(r, UpstreamResolver::Doh(_)))
+            {
+                resolvers.insert(0, UpstreamResolver::Doh(DEFAULT_ALIDNS_DOH.to_string()));
+            }
+            resolvers.push(UpstreamResolver::Doh(DEFAULT_DNSPOD_DOH.to_string()));
+
+            for res in resolvers {
+                if let Ok(raw_resp) = self.query_resolver(&res, wire, false).await {
                     if let Some((ip, ttl)) = extract_first_ipv4(&raw_resp) {
                         if !self.fake_pool.is_fake_ip(ip) {
                             self.cache.lock().put(domain, (ip, Instant::now() + ttl));
@@ -369,58 +456,39 @@ impl DnsEngine {
                     }
                 }
             }
-        }
 
-        // 2. For `DIRECT` traffic OR known corporate/local/search domains: query real system/DHCP/VPN DNS FIRST!
-        let query_sys_first = prefer_system_dns || self.is_local_or_scoped_domain(&domain);
-        if query_sys_first {
-            if let Some((ip, ttl)) = self.try_system_dns_for_domain(&domain, &wire).await {
-                self.cache.lock().put(domain, (ip, Instant::now() + ttl));
-                return Ok(ip);
-            }
-        }
-
-        // 3. Try configured resolvers + built-in AliDNS & DNSPod DoH fallback when UDP :53 is blocked
-        let mut resolvers = self.resolvers.read().clone();
-        if !resolvers
-            .iter()
-            .any(|r| matches!(r, UpstreamResolver::Doh(_)))
-        {
-            resolvers.insert(0, UpstreamResolver::Doh(DEFAULT_ALIDNS_DOH.to_string()));
-        }
-        resolvers.push(UpstreamResolver::Doh(DEFAULT_DNSPOD_DOH.to_string()));
-
-        for res in resolvers {
-            if let Ok(raw_resp) = self.query_resolver(&res, &wire, false).await {
-                if let Some((ip, ttl)) = extract_first_ipv4(&raw_resp) {
-                    if !self.fake_pool.is_fake_ip(ip) {
-                        self.cache.lock().put(domain, (ip, Instant::now() + ttl));
-                        return Ok(ip);
-                    }
+            // 4. Fallback to system/DHCP/VPN DNS if public DNS returned NXDOMAIN (e.g. intranet host or proxy)
+            if !query_sys_first {
+                if let Some((ip, ttl)) = self.try_system_dns_for_domain(&domain, wire).await {
+                    self.cache.lock().put(domain, (ip, Instant::now() + ttl));
+                    return Ok(ip);
                 }
             }
         }
 
-        // 4. Fallback to system/DHCP/VPN DNS if public DNS returned NXDOMAIN (e.g. intranet host or proxy)
-        if !query_sys_first {
-            if let Some((ip, ttl)) = self.try_system_dns_for_domain(&domain, &wire).await {
-                self.cache.lock().put(domain, (ip, Instant::now() + ttl));
-                return Ok(ip);
-            }
-        }
-
         // 5. Last-resort OS resolver (filtering out Fake-IP ranges such as Surge/Clash 198.18.0.0/15)
-        let lookup = tokio::net::lookup_host((trimmed, 0))
-            .await
-            .with_context(|| format!("DNS 解析失败: {}", domain))?;
-        for sock_addr in lookup {
-            let ip = sock_addr.ip();
-            if !self.fake_pool.is_fake_ip(ip) {
-                self.cache
-                    .lock()
-                    .put(domain, (ip, Instant::now() + Duration::from_secs(60)));
-                return Ok(ip);
+        if allow_os_fallback {
+            match tokio::net::lookup_host((trimmed, 0)).await {
+                Ok(lookup) => {
+                    for sock_addr in lookup {
+                        let ip = sock_addr.ip();
+                        if !self.fake_pool.is_fake_ip(ip) {
+                            self.cache
+                                .lock()
+                                .put(domain, (ip, Instant::now() + Duration::from_secs(60)));
+                            return Ok(ip);
+                        }
+                    }
+                }
+                Err(os_err) => {
+                    if let Err(wire_err) = wire_res {
+                        return Err(wire_err);
+                    }
+                    return Err(os_err).with_context(|| format!("DNS 解析失败: {}", domain));
+                }
             }
+        } else if let Err(wire_err) = wire_res {
+            return Err(wire_err);
         }
 
         bail!("无法解析域名真实 IP: {}", host)
@@ -501,8 +569,62 @@ impl DnsEngine {
     }
 }
 
+/// Extracts a normalized domain string from a DNS wire `Name`, preserving IDNA punycode decoding
+/// for `xn--` labels without introducing presentation-format backslash escapes on relaxed ASCII labels.
+fn dns_name_to_domain(name: &Name) -> String {
+    let mut out = String::new();
+    for (idx, raw_label) in name.iter().enumerate() {
+        if idx > 0 {
+            out.push('.');
+        }
+        if raw_label.starts_with(b"xn--") {
+            if let Ok(lbl) = Label::from_raw_bytes(raw_label) {
+                out.push_str(&lbl.to_utf8());
+                continue;
+            }
+        }
+        out.push_str(&String::from_utf8_lossy(raw_label));
+    }
+    normalize_domain(&out)
+}
+
+/// Parses a domain name into an FQDN DNS wire `Name`, accepting both standard IDNA/UTF-8 names
+/// and non-strict RFC 2181 intranet labels containing underscores (`_`) in any position (e.g.,
+/// `svc_agent.corp.example`, `end_.corp.example`, `_srv.corp.example`) or legacy leading hyphens.
+fn parse_dns_query_name(domain: &str) -> Result<Name> {
+    let trimmed = domain.trim().trim_end_matches('.');
+    if trimmed.is_empty() {
+        bail!("无效的域名: 域名为空");
+    }
+    let fqdn = format!("{}.", trimmed);
+    if let Ok(name) = Name::from_str_relaxed(&fqdn) {
+        return Ok(name);
+    }
+
+    let mut labels = Vec::new();
+    for raw_label in trimmed.split('.') {
+        if raw_label.is_empty() {
+            bail!("无效的域名: 包含空标签 '{}'", domain);
+        }
+        let label = Label::from_utf8(raw_label)
+            .or_else(|_| Label::from_ascii(raw_label))
+            .or_else(|err| {
+                if raw_label.bytes().all(|b| b.is_ascii_graphic()) {
+                    Label::from_raw_bytes(raw_label.as_bytes())
+                } else {
+                    Err(err)
+                }
+            })
+            .with_context(|| format!("无效的域名标签 '{}'", raw_label))?;
+        labels.push(label);
+    }
+    let mut name = Name::from_labels(labels).context("无效的域名")?;
+    name.set_fqdn(true);
+    Ok(name)
+}
+
 fn build_a_query_wire(domain: &str) -> Result<Vec<u8>> {
-    let name = Name::from_utf8(format!("{}.", domain)).context("无效的域名")?;
+    let name = parse_dns_query_name(domain)?;
     let mut msg = Message::new();
     let tx_id: u16 = rand::thread_rng().gen();
     msg.set_id(tx_id);
@@ -526,9 +648,18 @@ fn extract_first_ipv4(raw_resp: &[u8]) -> Option<(IpAddr, Duration)> {
 }
 
 fn domain_matches_policy(pat: &str, domain: &str) -> bool {
+    let pat = pat.trim().trim_end_matches('.');
+    if pat.is_empty() {
+        return false;
+    }
+    if pat == "*" {
+        return true;
+    }
     if let Some(rest) = pat.strip_prefix("+.") {
         domain == rest || domain.ends_with(&format!(".{}", rest))
     } else if let Some(rest) = pat.strip_prefix("*.") {
+        domain.ends_with(&format!(".{}", rest))
+    } else if let Some(rest) = pat.strip_prefix('.') {
         domain.ends_with(&format!(".{}", rest))
     } else {
         domain == pat
@@ -651,11 +782,13 @@ mod tests {
     impl ProtectedUdpExchange for SplitHorizonMockExchange {
         async fn exchange_udp(&self, server: SocketAddr, packet: &[u8]) -> Result<Vec<u8>> {
             let req = Message::from_bytes(packet)?;
-            let dom = normalize_domain(&req.queries()[0].name().to_utf8());
+            let dom = dns_name_to_domain(req.queries()[0].name());
             if server == self.corp_dns {
                 match dom.as_str() {
                     "intranet.example.com" => Ok(make_a_reply(packet, Some(Ipv4Addr::new(10, 20, 30, 40)))),
                     "wiki.example.com" => Ok(make_a_reply(packet, Some(Ipv4Addr::new(10, 20, 30, 50)))),
+                    "svc_agent.corp.example" => Ok(make_a_reply(packet, Some(Ipv4Addr::new(10, 20, 30, 60)))),
+                    "app_node_01.internal.example" => Ok(make_a_reply(packet, Some(Ipv4Addr::new(10, 20, 30, 61)))),
                     "my-vps.example.com" => Ok(make_a_reply(packet, Some(Ipv4Addr::new(192, 0, 2, 99)))),
                     _ => Ok(make_a_reply(packet, None)),
                 }
@@ -703,5 +836,120 @@ mod tests {
         // 4. Proxy server endpoint (`resolve_real_ip`) prefers configured public DNS over DHCP DNS!
         let vps_ip = engine.resolve_real_ip("my-vps.example.com").await.unwrap();
         assert_eq!(vps_ip, IpAddr::V4(Ipv4Addr::new(203, 0, 113, 44)));
+    }
+
+    #[tokio::test]
+    async fn test_underscore_domains_wire_encoding_and_direct_resolution() {
+        for valid in [
+            "svc_agent.corp.example",
+            "app_node_01.internal.example",
+            "end_.corp.example",
+            "_srv.corp.example",
+            "-legacy.corp.example",
+            "my_dev_box",
+        ] {
+            let wire = build_a_query_wire(valid).expect("underscore/relaxed domain must encode");
+            let parsed = Message::from_bytes(&wire).expect("encoded query must decode cleanly");
+            assert_eq!(parsed.queries().len(), 1);
+            assert_eq!(dns_name_to_domain(parsed.queries()[0].name()), valid);
+        }
+
+        assert!(build_a_query_wire("").is_err());
+        assert!(build_a_query_wire("bad..corp.example").is_err());
+
+        let pool = Arc::new(FakeIpPool::new("198.18.0.0/15".parse().unwrap(), 512));
+        let corp_dns: SocketAddr = "10.0.0.53:53".parse().unwrap();
+        let public_dns: SocketAddr = "223.5.5.5:53".parse().unwrap();
+        let mock = Arc::new(SplitHorizonMockExchange {
+            corp_dns,
+            public_dns,
+        });
+        let engine = DnsEngine::new(pool.clone(), &["223.5.5.5:53".to_string()], mock);
+        engine.update_system_dns(
+            vec![corp_dns],
+            vec!["corp.example".to_string()],
+            Vec::new(),
+        );
+
+        // 1. TUN DNS Fake-IP allocation + reverse lookup works seamlessly for underscore domains
+        let q_wire = build_a_query_wire("svc_agent.corp.example").unwrap();
+        let resp_wire = engine.handle_tun_dns_packet(&q_wire).await.unwrap();
+        let resp = Message::from_bytes(&resp_wire).unwrap();
+        assert_eq!(resp.response_code(), ResponseCode::NoError);
+        let RData::A(fake_a) = resp.answers()[0].data().unwrap() else {
+            panic!("expected Fake-IP A record");
+        };
+        assert!(pool.is_fake_ip(IpAddr::V4(fake_a.0)));
+        assert_eq!(
+            pool.lookup_domain(fake_a.0).as_deref(),
+            Some("svc_agent.corp.example")
+        );
+
+        // 2. Direct upstream DNS resolution succeeds for middle & multi-underscore domains
+        let direct_ip = engine
+            .resolve_direct_ip("svc_agent.corp.example")
+            .await
+            .unwrap();
+        assert_eq!(direct_ip, IpAddr::V4(Ipv4Addr::new(10, 20, 30, 60)));
+
+        let multi_ip = engine
+            .resolve_direct_ip("app_node_01.internal.example")
+            .await
+            .unwrap();
+        assert_eq!(multi_ip, IpAddr::V4(Ipv4Addr::new(10, 20, 30, 61)));
+    }
+
+    #[tokio::test]
+    async fn test_tun_dns_fake_ip_filter_returns_real_ip() {
+        let pool = Arc::new(FakeIpPool::new("198.18.0.0/15".parse().unwrap(), 512));
+        let corp_dns: SocketAddr = "10.0.0.53:53".parse().unwrap();
+        let public_dns: SocketAddr = "223.5.5.5:53".parse().unwrap();
+        let mock = Arc::new(SplitHorizonMockExchange {
+            corp_dns,
+            public_dns,
+        });
+        let engine = DnsEngine::new(pool.clone(), &["223.5.5.5:53".to_string()], mock);
+        engine.update_system_dns(
+            vec![corp_dns],
+            vec!["corp.example".to_string()],
+            Vec::new(),
+        );
+        engine.update_fake_ip_filter(&[
+            "svc_agent.corp.example".to_string(),
+            "*.internal.example".to_string(),
+        ]);
+
+        // 1. Exact filter match -> returns real IPv4 `10.20.30.60`, NOT Fake-IP
+        let q1 = build_a_query_wire("svc_agent.corp.example").unwrap();
+        let r1 = Message::from_bytes(&engine.handle_tun_dns_packet(&q1).await.unwrap()).unwrap();
+        assert_eq!(r1.response_code(), ResponseCode::NoError);
+        let RData::A(a1) = r1.answers()[0].data().unwrap() else {
+            panic!("expected real A record");
+        };
+        assert_eq!(a1.0, Ipv4Addr::new(10, 20, 30, 60));
+        assert!(!pool.is_fake_ip(IpAddr::V4(a1.0)));
+
+        // 2. Wildcard filter match -> returns real IPv4 `10.20.30.61`, NOT Fake-IP
+        let q2 = build_a_query_wire("app_node_01.internal.example").unwrap();
+        let r2 = Message::from_bytes(&engine.handle_tun_dns_packet(&q2).await.unwrap()).unwrap();
+        assert_eq!(r2.response_code(), ResponseCode::NoError);
+        let RData::A(a2) = r2.answers()[0].data().unwrap() else {
+            panic!("expected real A record");
+        };
+        assert_eq!(a2.0, Ipv4Addr::new(10, 20, 30, 61));
+
+        // 3. Unmatched domain still receives Fake-IP
+        let q3 = build_a_query_wire("public-only.example.cn").unwrap();
+        let r3 = Message::from_bytes(&engine.handle_tun_dns_packet(&q3).await.unwrap()).unwrap();
+        let RData::A(a3) = r3.answers()[0].data().unwrap() else {
+            panic!("expected Fake-IP A record");
+        };
+        assert!(pool.is_fake_ip(IpAddr::V4(a3.0)));
+
+        // 4. Filtered domain with NXDOMAIN returns NXDomain cleanly (no recursion, no Fake-IP)
+        let q4 = build_a_query_wire("missing_svc.internal.example").unwrap();
+        let r4 = Message::from_bytes(&engine.handle_tun_dns_packet(&q4).await.unwrap()).unwrap();
+        assert_eq!(r4.response_code(), ResponseCode::NXDomain);
+        assert!(r4.answers().is_empty());
     }
 }

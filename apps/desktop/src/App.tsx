@@ -6800,7 +6800,7 @@ function SettingsModal({
                     color: "var(--text-secondary)",
                   }}
                 >
-                  v{updateInfo?.current_version ?? "0.1.0-beta.18"}
+                  v{updateInfo?.current_version ?? "0.1.0-beta.19"}
                 </span>
                 {checkedUpToDate && !updateInfo?.has_update && (
                   <span className="text-[11px]" style={{ color: "var(--ok-text)" }}>

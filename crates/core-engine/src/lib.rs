@@ -253,6 +253,7 @@ impl Engine {
             as_udp_exchange(&dialer),
         ));
         dns.update_policies(&merged_dns_policies(&cfg));
+        dns.update_fake_ip_filter(&cfg.dns.fake_ip_filter);
 
         let ruleset_dir = config_path.parent().map(|p| p.join("rulesets"));
         let router = Arc::new(Router::from_config_with_ruleset_dir(
@@ -626,6 +627,7 @@ impl Engine {
 
         self.dns.update_nameservers(&new_cfg.dns.nameservers);
         self.dns.update_policies(&merged_dns_policies(&new_cfg));
+        self.dns.update_fake_ip_filter(&new_cfg.dns.fake_ip_filter);
         self.outbounds
             .reload(&new_cfg.outbounds, &new_cfg.subscriptions)?;
         self.net_mgr

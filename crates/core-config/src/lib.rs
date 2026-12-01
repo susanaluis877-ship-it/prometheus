@@ -301,6 +301,14 @@ pub struct DnsConfig {
     pub nameservers: Vec<String>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub nameserver_policy: HashMap<String, String>,
+    /// Optional domain patterns (`foo.example`, `*.corp.example`, `+.corp.example`) that bypass
+    /// TUN Fake-IP allocation and receive their real IPv4 `A` record directly from upstream DNS.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        alias = "fake-ip-filter"
+    )]
+    pub fake_ip_filter: Vec<String>,
 }
 
 impl Default for DnsConfig {
@@ -308,6 +316,7 @@ impl Default for DnsConfig {
         Self {
             nameservers: default_nameservers(),
             nameserver_policy: HashMap::new(),
+            fake_ip_filter: Vec::new(),
         }
     }
 }
@@ -1753,5 +1762,27 @@ rules:
         assert!(healed.rules.iter().any(|r| r == "FINAL,DIRECT"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_dns_fake_ip_filter_yaml_alias_and_default() {
+        let cfg_kebab: AppConfig = serde_yaml::from_str(
+            r#"
+dns:
+  nameservers:
+    - 223.5.5.5:53
+  fake-ip-filter:
+    - "*.internal.example"
+    - "svc_agent.corp.example"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            cfg_kebab.dns.fake_ip_filter,
+            vec!["*.internal.example", "svc_agent.corp.example"]
+        );
+
+        let cfg_default = AppConfig::default();
+        assert!(cfg_default.dns.fake_ip_filter.is_empty());
     }
 }

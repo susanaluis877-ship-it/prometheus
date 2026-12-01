@@ -152,6 +152,7 @@ export interface AppConfig {
   dns: {
     nameservers: string[];
     nameserver_policy?: Record<string, string>;
+    fake_ip_filter?: string[];
   };
   builtin_rules?: BuiltinRulesConfig;
   outbounds: OutboundConfig[];
