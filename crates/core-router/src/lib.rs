@@ -35,7 +35,9 @@ pub enum CompiledRule {
         net: IpNet,
         target: String,
         raw: String,
-        no_resolve: bool,
+        /// `true` ONLY when explicitly opted in via `,resolve` (default is strict `no-resolve`
+        /// so `IP-CIDR` rules never leak overseas domains to local DNS).
+        resolve: bool,
     },
     ProcessName {
         pattern: String,
@@ -208,6 +210,14 @@ pub struct RouteDecision {
     pub matched_rule: String,
 }
 
+/// Incremental routing result supporting strict sequential evaluation without eager DNS leaks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RouteStep {
+    Matched(RouteDecision),
+    /// Reached an explicit `,resolve` `IP-CIDR` rule with a domain target whose IP is not yet resolved.
+    NeedsDnsResolve,
+}
+
 struct RouterSnapshot {
     mode: RoutingMode,
     selected_global: Option<String>,
@@ -215,7 +225,6 @@ struct RouterSnapshot {
     builtin: BuiltinRulesConfig,
     rules: Vec<CompiledRule>,
     has_process_rules: bool,
-    has_resolvable_public_cidr: bool,
 }
 
 pub struct Router {
@@ -274,15 +283,7 @@ impl Router {
         st
     }
 
-    /// Returns `true` if the active custom ruleset contains at least one public `IP-CIDR` rule without `no-resolve`.
-    /// Note: Built-in `GEOIP,CN` is strictly `no-resolve` so uncertain domains NEVER trigger local DNS leaks!
-    pub fn has_resolvable_public_cidr_rules(&self) -> bool {
-        let snap = self.inner.load();
-        snap.mode == RoutingMode::Rule && snap.has_resolvable_public_cidr
-    }
-
     /// Evaluates ONLY the high-priority Built-in Rules (in `Rule` mode) without touching DNS.
-    /// Used by `Engine` before any custom `IP-CIDR` resolution and inside `route()`.
     pub fn match_builtin_only(&self, ctx: &RouteContext) -> Option<RouteDecision> {
         let snap = self.inner.load();
         if snap.mode != RoutingMode::Rule {
@@ -370,23 +371,37 @@ impl Router {
         None
     }
 
+    /// Evaluates routing rules strictly in order, returning `RouteStep::NeedsDnsResolve` ONLY if
+    /// evaluation passes all higher-priority rules and reaches an explicit `,resolve` `IP-CIDR` rule
+    /// for a domain target whose IP is not yet known.
+    pub fn route_step(&self, ctx: &mut RouteContext) -> RouteStep {
+        self.eval_route(ctx, true)
+    }
+
     pub fn route(&self, ctx: &mut RouteContext) -> RouteDecision {
+        match self.eval_route(ctx, false) {
+            RouteStep::Matched(dec) => dec,
+            RouteStep::NeedsDnsResolve => unreachable!("allow_needs_resolve=false never requests DNS"),
+        }
+    }
+
+    fn eval_route(&self, ctx: &mut RouteContext, allow_needs_resolve: bool) -> RouteStep {
         let snap = self.inner.load();
         if snap.mode == RoutingMode::Direct {
-            return RouteDecision {
+            return RouteStep::Matched(RouteDecision {
                 target: "DIRECT".to_string(),
                 matched_rule: "MODE:DIRECT".to_string(),
-            };
+            });
         }
 
         // Built-in anti-loop & control-plane safety guard:
         // Loopback (`127.0.0.0/8`, `::1`, `localhost`, `*.localhost`) and link-local/multicast addresses
         // MUST NEVER fall into a remote proxy outbound even when `MODE:GLOBAL` or `FINAL,<Proxy>` is active!
         if is_loopback_or_local_only(ctx) {
-            return RouteDecision {
+            return RouteStep::Matched(RouteDecision {
                 target: "DIRECT".to_string(),
                 matched_rule: "LOOPBACK,DIRECT".to_string(),
-            };
+            });
         }
 
         if snap.mode == RoutingMode::Global {
@@ -395,10 +410,10 @@ impl Router {
                 .clone()
                 .or_else(|| snap.first_outbound.clone())
                 .unwrap_or_else(|| "DIRECT".to_string());
-            return RouteDecision {
+            return RouteStep::Matched(RouteDecision {
                 target: chosen,
                 matched_rule: "MODE:GLOBAL".to_string(),
-            };
+            });
         }
 
         let norm_domain = ctx
@@ -410,7 +425,7 @@ impl Router {
         if let Some(builtin_dec) =
             self.eval_builtin_rules(&snap.builtin, norm_domain.as_deref(), ctx)
         {
-            return builtin_dec;
+            return RouteStep::Matched(builtin_dec);
         }
 
         if snap.has_process_rules {
@@ -425,10 +440,10 @@ impl Router {
                     raw,
                 } => {
                     if norm_domain.as_deref() == Some(domain.as_str()) {
-                        return RouteDecision {
+                        return RouteStep::Matched(RouteDecision {
                             target: target.clone(),
                             matched_rule: raw.clone(),
-                        };
+                        });
                     }
                 }
                 CompiledRule::DomainSuffix {
@@ -439,10 +454,10 @@ impl Router {
                 } => {
                     if let Some(ref d) = norm_domain {
                         if d == suffix || d.ends_with(dot_suffix) {
-                            return RouteDecision {
+                            return RouteStep::Matched(RouteDecision {
                                 target: target.clone(),
                                 matched_rule: raw.clone(),
-                            };
+                            });
                         }
                     }
                 }
@@ -453,23 +468,28 @@ impl Router {
                 } => {
                     if let Some(ref d) = norm_domain {
                         if d.contains(keyword) {
-                            return RouteDecision {
+                            return RouteStep::Matched(RouteDecision {
                                 target: target.clone(),
                                 matched_rule: raw.clone(),
-                            };
+                            });
                         }
                     }
                 }
                 CompiledRule::IpCidr {
-                    net, target, raw, ..
+                    net,
+                    target,
+                    raw,
+                    resolve,
                 } => {
                     if let Some(ip) = ctx.dst_ip {
-                        if net.contains(&ip) {
-                            return RouteDecision {
+                        if (ctx.domain.is_none() || *resolve) && net.contains(&ip) {
+                            return RouteStep::Matched(RouteDecision {
                                 target: target.clone(),
                                 matched_rule: raw.clone(),
-                            };
+                            });
                         }
+                    } else if allow_needs_resolve && *resolve && ctx.domain.is_some() {
+                        return RouteStep::NeedsDnsResolve;
                     }
                 }
                 CompiledRule::ProcessName {
@@ -482,10 +502,10 @@ impl Router {
                         ctx.process_name.as_deref(),
                         ctx.process_path.as_deref(),
                     ) {
-                        return RouteDecision {
+                        return RouteStep::Matched(RouteDecision {
                             target: target.clone(),
                             matched_rule: raw.clone(),
-                        };
+                        });
                     }
                 }
                 CompiledRule::ProcessPath {
@@ -495,26 +515,26 @@ impl Router {
                 } => {
                     if let Some(ref actual_path) = ctx.process_path {
                         if matches_process_path(pattern, actual_path) {
-                            return RouteDecision {
+                            return RouteStep::Matched(RouteDecision {
                                 target: target.clone(),
                                 matched_rule: raw.clone(),
-                            };
+                            });
                         }
                     }
                 }
                 CompiledRule::Final { target, raw } => {
-                    return RouteDecision {
+                    return RouteStep::Matched(RouteDecision {
                         target: target.clone(),
                         matched_rule: raw.clone(),
-                    };
+                    });
                 }
             }
         }
 
-        RouteDecision {
+        RouteStep::Matched(RouteDecision {
             target: "DIRECT".to_string(),
             matched_rule: "FINAL,DIRECT".to_string(),
-        }
+        })
     }
 }
 
@@ -538,30 +558,9 @@ fn is_loopback_or_local_only(ctx: &RouteContext) -> bool {
     false
 }
 
-fn is_private_or_special_net(net: &IpNet) -> bool {
-    match net.addr() {
-        IpAddr::V4(v4) => {
-            v4.is_private()
-                || v4.is_loopback()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_multicast()
-                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64)
-        }
-        IpAddr::V6(v6) => {
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (v6.segments()[0] & 0xfe00) == 0xfc00
-                || (v6.segments()[0] & 0xffc0) == 0xfe80
-        }
-    }
-}
-
 fn compile_snapshot(cfg: &AppConfig) -> Result<RouterSnapshot> {
     let mut rules = Vec::with_capacity(cfg.rules.len());
     let mut has_process_rules = false;
-    let mut has_resolvable_public_cidr = false;
 
     for line in &cfg.rules {
         let raw = line.trim();
@@ -606,15 +605,14 @@ fn compile_snapshot(cfg: &AppConfig) -> Result<RouterSnapshot> {
                 let net: IpNet = pat
                     .parse()
                     .with_context(|| format!("无效的 IP-CIDR 网段 '{}' (规则: '{}')", pat, raw))?;
-                let no_resolve = rest.iter().any(|s| s.eq_ignore_ascii_case("no-resolve"));
-                if !no_resolve && !is_private_or_special_net(&net) {
-                    has_resolvable_public_cidr = true;
-                }
+                let explicit_no_resolve = rest.iter().any(|s| s.eq_ignore_ascii_case("no-resolve"));
+                let resolve = !explicit_no_resolve
+                    && rest.iter().any(|s| s.eq_ignore_ascii_case("resolve"));
                 rules.push(CompiledRule::IpCidr {
                     net,
                     target: (*target).to_string(),
                     raw: raw.to_string(),
-                    no_resolve,
+                    resolve,
                 });
             }
             ["PROCESS-NAME", pat, target, ..] => {
@@ -650,7 +648,6 @@ fn compile_snapshot(cfg: &AppConfig) -> Result<RouterSnapshot> {
         builtin: cfg.builtin_rules.clone(),
         rules,
         has_process_rules,
-        has_resolvable_public_cidr,
     })
 }
 
@@ -841,5 +838,92 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(router.route(&mut c_overseas).target, "Proxy-A");
+    }
+
+    #[test]
+    fn test_ip_cidr_zero_dns_leak_default_and_sequential_short_circuit() {
+        let mut cfg = AppConfig::default();
+        cfg.outbounds.push(OutboundConfig::Socks5 {
+            name: "Proxy-A".to_string(),
+            server: "127.0.0.1".to_string(),
+            port: 1080,
+            username: None,
+            password: None,
+            exit_ip: None,
+            country_code: None,
+            subscription_id: None,
+            detour: None,
+        });
+
+        // 1. Default `IP-CIDR` (without `,resolve`) MUST NEVER trigger local DNS for any domain!
+        cfg.rules = vec![
+            "IP-CIDR,203.0.113.0/24,DIRECT".to_string(),
+            "FINAL,Proxy-A".to_string(),
+        ];
+        let router = Router::from_config(&cfg).unwrap();
+
+        let mut c_domain = RouteContext {
+            domain: Some("claude.ai".into()),
+            dst_port: 443,
+            ..Default::default()
+        };
+        assert_eq!(
+            router.route_step(&mut c_domain),
+            RouteStep::Matched(RouteDecision {
+                target: "Proxy-A".to_string(),
+                matched_rule: "FINAL,Proxy-A".to_string(),
+            })
+        );
+
+        let mut c_direct_ip = RouteContext {
+            dst_ip: Some("203.0.113.42".parse().unwrap()),
+            dst_port: 8080,
+            ..Default::default()
+        };
+        assert_eq!(
+            router.route_step(&mut c_direct_ip),
+            RouteStep::Matched(RouteDecision {
+                target: "DIRECT".to_string(),
+                matched_rule: "IP-CIDR,203.0.113.0/24,DIRECT".to_string(),
+            })
+        );
+
+        // 2. Explicit `,resolve` CIDR STILL short-circuits on earlier rules (zero DNS for `openai.com`),
+        //    and only requests DNS when evaluation genuinely reaches the `,resolve` CIDR rule!
+        cfg.rules = vec![
+            "DOMAIN-SUFFIX,openai.com,Proxy-A".to_string(),
+            "IP-CIDR,203.0.113.0/24,DIRECT,resolve".to_string(),
+            "FINAL,Proxy-A".to_string(),
+        ];
+        router.update_from_config(&cfg).unwrap();
+
+        let mut c_before = RouteContext {
+            domain: Some("api.openai.com".into()),
+            dst_port: 443,
+            ..Default::default()
+        };
+        assert_eq!(
+            router.route_step(&mut c_before),
+            RouteStep::Matched(RouteDecision {
+                target: "Proxy-A".to_string(),
+                matched_rule: "DOMAIN-SUFFIX,openai.com,Proxy-A".to_string(),
+            })
+        );
+
+        let mut c_needs_dns = RouteContext {
+            domain: Some("svc.example.org".into()),
+            dst_port: 8080,
+            ..Default::default()
+        };
+        assert_eq!(
+            router.route_step(&mut c_needs_dns),
+            RouteStep::NeedsDnsResolve
+        );
+
+        c_needs_dns.dst_ip = Some("203.0.113.99".parse().unwrap());
+        assert_eq!(router.route(&mut c_needs_dns).target, "DIRECT");
+
+        c_needs_dns.dst_ip = Some("198.51.100.77".parse().unwrap());
+        assert_eq!(router.route(&mut c_needs_dns).target, "Proxy-A");
     }
 }

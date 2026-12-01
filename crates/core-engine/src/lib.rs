@@ -24,7 +24,7 @@ use core_outbound::{
     BoxedStream, NodeRuntimeTelemetry, OutboundHandler, OutboundManager, SubscriptionRuntime,
 };
 pub use core_router::{BuiltinRulesetStatus, RouteDecision};
-use core_router::{match_sub_rules, BuiltinRulesetDb, RouteContext, Router};
+use core_router::{match_sub_rules, BuiltinRulesetDb, RouteContext, RouteStep, Router};
 use notify::RecommendedWatcher;
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
@@ -2535,19 +2535,21 @@ impl InboundDispatcher for Engine {
         let mut ctx = RouteContext::from_target(&target, Some(src_addr));
         ctx.populate_process_info();
 
-        if ctx.dst_ip.is_none()
-            && self.router.has_resolvable_public_cidr_rules()
-            && self.router.match_builtin_only(&ctx).is_none()
-        {
-            if let Some(ref dom) = ctx.domain {
-                if !dom.eq_ignore_ascii_case("localhost") && !dom.ends_with(".localhost") {
-                    if let Ok(resolved_ip) = self.dns.resolve_real_ip(dom).await {
-                        ctx.dst_ip = Some(resolved_ip);
+        // Evaluate rules strictly in order: zero local DNS lookup for domains unless evaluation
+        // falls past all earlier rules and hits an explicit `,resolve` `IP-CIDR` rule.
+        let mut decision = match self.router.route_step(&mut ctx) {
+            RouteStep::Matched(dec) => dec,
+            RouteStep::NeedsDnsResolve => {
+                if let Some(ref dom) = ctx.domain {
+                    if !dom.eq_ignore_ascii_case("localhost") && !dom.ends_with(".localhost") {
+                        if let Ok(resolved_ip) = self.dns.resolve_real_ip(dom).await {
+                            ctx.dst_ip = Some(resolved_ip);
+                        }
                     }
                 }
+                self.router.route(&mut ctx)
             }
-        }
-        let mut decision = self.router.route(&mut ctx);
+        };
 
         // Guard 3: Never route traffic targeting a proxy server's own `(host, port)` through that same proxy!
         if self

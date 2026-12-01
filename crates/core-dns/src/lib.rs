@@ -55,7 +55,9 @@ pub struct DnsEngine {
     system_resolvers: RwLock<Vec<SocketAddr>>,
     scoped_domain_resolvers: RwLock<Vec<(String, Vec<SocketAddr>)>>,
     local_search_domains: RwLock<Vec<String>>,
-    cache: Mutex<LruCache<String, (IpAddr, Instant)>>,
+    /// Keyed by `(prefer_system_dns, domain)` so public/proxy resolutions never poison
+    /// split-horizon `DIRECT` corporate DNS resolutions (and vice versa).
+    cache: Mutex<LruCache<(bool, String), (IpAddr, Instant)>>,
     udp_exchange: Arc<dyn ProtectedUdpExchange>,
 }
 
@@ -393,13 +395,14 @@ impl DnsEngine {
             return Ok(DNSPOD_BOOTSTRAP_IP);
         }
 
+        let cache_key = (prefer_system_dns, domain.clone());
         {
             let mut cache = self.cache.lock();
-            if let Some((ip, exp)) = cache.get(&domain).copied() {
+            if let Some((ip, exp)) = cache.get(&cache_key).copied() {
                 if Instant::now() < exp {
                     return Ok(ip);
                 }
-                cache.pop(&domain);
+                cache.pop(&cache_key);
             }
         }
 
@@ -419,7 +422,7 @@ impl DnsEngine {
                     if let Ok(raw_resp) = self.query_resolver(&pol_res, wire, false).await {
                         if let Some((ip, ttl)) = extract_first_ipv4(&raw_resp) {
                             if !self.fake_pool.is_fake_ip(ip) {
-                                self.cache.lock().put(domain, (ip, Instant::now() + ttl));
+                                self.cache.lock().put(cache_key, (ip, Instant::now() + ttl));
                                 return Ok(ip);
                             }
                         }
@@ -431,7 +434,7 @@ impl DnsEngine {
             let query_sys_first = prefer_system_dns || self.is_local_or_scoped_domain(&domain);
             if query_sys_first {
                 if let Some((ip, ttl)) = self.try_system_dns_for_domain(&domain, wire).await {
-                    self.cache.lock().put(domain, (ip, Instant::now() + ttl));
+                    self.cache.lock().put(cache_key, (ip, Instant::now() + ttl));
                     return Ok(ip);
                 }
             }
@@ -450,7 +453,7 @@ impl DnsEngine {
                 if let Ok(raw_resp) = self.query_resolver(&res, wire, false).await {
                     if let Some((ip, ttl)) = extract_first_ipv4(&raw_resp) {
                         if !self.fake_pool.is_fake_ip(ip) {
-                            self.cache.lock().put(domain, (ip, Instant::now() + ttl));
+                            self.cache.lock().put(cache_key, (ip, Instant::now() + ttl));
                             return Ok(ip);
                         }
                     }
@@ -460,7 +463,7 @@ impl DnsEngine {
             // 4. Fallback to system/DHCP/VPN DNS if public DNS returned NXDOMAIN (e.g. intranet host or proxy)
             if !query_sys_first {
                 if let Some((ip, ttl)) = self.try_system_dns_for_domain(&domain, wire).await {
-                    self.cache.lock().put(domain, (ip, Instant::now() + ttl));
+                    self.cache.lock().put(cache_key, (ip, Instant::now() + ttl));
                     return Ok(ip);
                 }
             }
@@ -475,7 +478,7 @@ impl DnsEngine {
                         if !self.fake_pool.is_fake_ip(ip) {
                             self.cache
                                 .lock()
-                                .put(domain, (ip, Instant::now() + Duration::from_secs(60)));
+                                .put(cache_key, (ip, Instant::now() + Duration::from_secs(60)));
                             return Ok(ip);
                         }
                     }
@@ -517,9 +520,10 @@ impl DnsEngine {
                             Some(ip)
                         } else {
                             let norm_h = normalize_domain(h);
+                            let boot_key = (false, norm_h.clone());
                             let cached_boot = {
                                 let mut c = self.cache.lock();
-                                c.get(&norm_h).and_then(|(ip, exp)| {
+                                c.get(&boot_key).and_then(|(ip, exp)| {
                                     if Instant::now() < *exp {
                                         Some(*ip)
                                     } else {
@@ -545,7 +549,7 @@ impl DnsEngine {
                                         if let Some((ip, ttl)) = extract_first_ipv4(&resp) {
                                             self.cache
                                                 .lock()
-                                                .put(norm_h, (ip, Instant::now() + ttl));
+                                                .put(boot_key, (ip, Instant::now() + ttl));
                                             resolved_boot = Some(ip);
                                             break;
                                         }
@@ -825,9 +829,17 @@ mod tests {
         let intra_ip = engine.resolve_direct_ip("intranet.example.com").await.unwrap();
         assert_eq!(intra_ip, IpAddr::V4(Ipv4Addr::new(10, 20, 30, 40)));
 
-        // 2. Split-horizon corporate domain: DIRECT prefers internal corporate IP `10.20.30.50`
-        let wiki_ip = engine.resolve_direct_ip("wiki.example.com").await.unwrap();
-        assert_eq!(wiki_ip, IpAddr::V4(Ipv4Addr::new(10, 20, 30, 50)));
+        // 2. Split-horizon domain: public lookup (`resolve_real_ip`) MUST NOT poison `resolve_direct_ip`!
+        let wiki_pub_ip = engine.resolve_real_ip("wiki.example.com").await.unwrap();
+        assert_eq!(wiki_pub_ip, IpAddr::V4(Ipv4Addr::new(198, 51, 100, 33)));
+        let wiki_direct_ip = engine.resolve_direct_ip("wiki.example.com").await.unwrap();
+        assert_eq!(wiki_direct_ip, IpAddr::V4(Ipv4Addr::new(10, 20, 30, 50)));
+        // And `resolve_real_ip` remains unaffected by the corporate cache entry too!
+        let wiki_pub_ip_again = engine.resolve_real_ip("wiki.example.com").await.unwrap();
+        assert_eq!(
+            wiki_pub_ip_again,
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 33))
+        );
 
         // 3. Public-only domain where corporate DNS returns NXDOMAIN -> smoothly falls back to configured public DNS!
         let pub_ip = engine.resolve_direct_ip("public-only.example.cn").await.unwrap();

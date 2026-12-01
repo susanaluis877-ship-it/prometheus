@@ -252,6 +252,7 @@ interface ParsedTopRule {
   kind: string;
   pattern: string;
   target: string;
+  option?: string;
   noResolve: boolean;
   isFinal: boolean;
 }
@@ -265,19 +266,23 @@ function parseTopRule(raw: string): ParsedTopRule {
       kind: "FINAL",
       pattern: "",
       target: parts[1] ?? "DIRECT",
+      option: undefined,
       noResolve: false,
       isFinal: true,
     };
   }
-  const noResolve =
-    parts.length >= 4 && parts[parts.length - 1].toLowerCase() === "no-resolve";
-  const target = noResolve
+  const lastLower = parts.length >= 4 ? parts[parts.length - 1].toLowerCase() : "";
+  const option =
+    lastLower === "no-resolve" || lastLower === "resolve" ? lastLower : undefined;
+  const noResolve = option === "no-resolve";
+  const target = option
     ? parts[parts.length - 2] ?? "DIRECT"
     : parts[parts.length - 1] ?? "DIRECT";
   return {
     kind: rawKind,
     pattern: parts[1] ?? "",
     target,
+    option,
     noResolve,
     isFinal: false,
   };
@@ -289,6 +294,9 @@ function formatTopRule(parsed: ParsedTopRule): string {
   }
   const base = `${parsed.kind.trim()},${parsed.pattern.trim()},${parsed.target.trim()}`;
   const isCidr = parsed.kind === "IP-CIDR" || parsed.kind === "IP-CIDR6";
+  if (isCidr && parsed.option) {
+    return `${base},${parsed.option}`;
+  }
   return isCidr && parsed.noResolve ? `${base},no-resolve` : base;
 }
 
@@ -650,6 +658,7 @@ export default function App() {
   const [editRulePattern, setEditRulePattern] = useState("");
   const [editRuleTarget, setEditRuleTarget] = useState("DIRECT");
   const [editRuleNoResolve, setEditRuleNoResolve] = useState(false);
+  const [editRuleOption, setEditRuleOption] = useState<string | undefined>(undefined);
   const [editRuleIsFinal, setEditRuleIsFinal] = useState(false);
 
   // Event remediation selections & Activity filter / Request Inspector Drawer
@@ -1676,6 +1685,7 @@ export default function App() {
       topLevelTargets.includes(parsed.target) ? parsed.target : "DIRECT"
     );
     setEditRuleNoResolve(parsed.noResolve);
+    setEditRuleOption(parsed.option);
   };
 
   const handleCancelEditRule = () => {
@@ -1692,6 +1702,7 @@ export default function App() {
       kind: editRuleKind,
       pattern: editRulePattern,
       target: editRuleTarget,
+      option: editRuleOption,
       noResolve: editRuleNoResolve,
       isFinal: editRuleIsFinal,
     });
@@ -6800,7 +6811,7 @@ function SettingsModal({
                     color: "var(--text-secondary)",
                   }}
                 >
-                  v{updateInfo?.current_version ?? "0.1.0-beta.19"}
+                  v{updateInfo?.current_version ?? "0.1.0-beta.20"}
                 </span>
                 {checkedUpToDate && !updateInfo?.has_update && (
                   <span className="text-[11px]" style={{ color: "var(--ok-text)" }}>
