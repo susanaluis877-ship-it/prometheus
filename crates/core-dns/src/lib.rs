@@ -41,9 +41,10 @@ pub trait ProtectedUdpExchange: Send + Sync {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum UpstreamResolver {
     Udp(SocketAddr),
+    UdpHost(String, u16),
     Doh(String),
 }
 
@@ -497,6 +498,94 @@ impl DnsEngine {
         bail!("无法解析域名真实 IP: {}", host)
     }
 
+    /// Resolves a DNS server's own hostname (for DoH or `host:port` UDP policy resolvers)
+    /// using built-in bootstrap DoH, configured IP resolvers, or system DNS, caching under `(false, host)`.
+    async fn resolve_bootstrap_host(&self, host: &str) -> Result<Option<IpAddr>> {
+        let trimmed = host.trim().trim_matches(|c| c == '[' || c == ']');
+        if let Ok(ip) = trimmed.parse::<IpAddr>() {
+            return Ok(Some(ip));
+        }
+        let norm_h = normalize_domain(trimmed);
+        if norm_h.is_empty() {
+            return Ok(None);
+        }
+        if norm_h == "localhost" {
+            return Ok(Some(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        }
+        if norm_h == "dns.alidns.com" {
+            return Ok(Some(ALIDNS_BOOTSTRAP_IP));
+        }
+        if norm_h == "doh.pub" {
+            return Ok(Some(DNSPOD_BOOTSTRAP_IP));
+        }
+
+        let boot_key = (false, norm_h.clone());
+        let cached_boot = {
+            let mut c = self.cache.lock();
+            c.get(&boot_key).and_then(|(ip, exp)| {
+                if Instant::now() < *exp {
+                    Some(*ip)
+                } else {
+                    None
+                }
+            })
+        };
+        if let Some(ip) = cached_boot {
+            return Ok(Some(ip));
+        }
+
+        let boot_wire = build_a_query_wire(&norm_h)?;
+
+        // 1. Built-in bootstrap DoH endpoints (immune to UDP :53 blocks / captive hijacking)
+        for (boot_url, boot_ip) in [
+            (DEFAULT_ALIDNS_DOH, ALIDNS_BOOTSTRAP_IP),
+            (DEFAULT_ALIDNS_DOH, ALIDNS_SECONDARY_IP),
+            (DEFAULT_DNSPOD_DOH, DNSPOD_BOOTSTRAP_IP),
+        ] {
+            if let Ok(resp) = self
+                .udp_exchange
+                .exchange_doh(boot_url, Some(boot_ip), &boot_wire)
+                .await
+            {
+                if let Some((ip, ttl)) = extract_first_ipv4(&resp) {
+                    if !self.fake_pool.is_fake_ip(ip) {
+                        self.cache.lock().put(boot_key, (ip, Instant::now() + ttl));
+                        return Ok(Some(ip));
+                    }
+                }
+            }
+        }
+
+        // 2. Fallback to configured numeric UDP resolvers (e.g. `223.5.5.5:53`)
+        let udp_servers: Vec<SocketAddr> = self
+            .resolvers
+            .read()
+            .iter()
+            .filter_map(|r| match r {
+                UpstreamResolver::Udp(sa) => Some(*sa),
+                _ => None,
+            })
+            .collect();
+        for sa in udp_servers {
+            if let Ok(resp) = self.udp_exchange.exchange_udp(sa, &boot_wire).await {
+                if let Some((ip, ttl)) = extract_first_ipv4(&resp) {
+                    if !self.fake_pool.is_fake_ip(ip) {
+                        self.cache.lock().put(boot_key, (ip, Instant::now() + ttl));
+                        return Ok(Some(ip));
+                    }
+                }
+            }
+        }
+
+        // 3. Fallback to discovered host/DHCP/VPN system DNS (e.g. corporate internal DNS hostname)
+        if let Some((ip, ttl)) = self.try_system_dns_for_domain(&norm_h, &boot_wire).await {
+            self.cache.lock().put(boot_key, (ip, Instant::now() + ttl));
+            return Ok(Some(ip));
+        }
+
+        Ok(None)
+    }
+
     async fn query_resolver(
         &self,
         resolver: &UpstreamResolver,
@@ -505,6 +594,14 @@ impl DnsEngine {
     ) -> Result<Vec<u8>> {
         match resolver {
             UpstreamResolver::Udp(sa) => self.udp_exchange.exchange_udp(*sa, wire).await,
+            UpstreamResolver::UdpHost(host, port) => {
+                let ip = self
+                    .resolve_bootstrap_host(host)
+                    .await?
+                    .ok_or_else(|| anyhow!("无法解析上游 DNS 服务器域名: {}:{}", host, port))?;
+                let sa = SocketAddr::new(ip, *port);
+                self.udp_exchange.exchange_udp(sa, wire).await
+            }
             UpstreamResolver::Doh(doh_url) => {
                 let bootstrap_ip = if doh_url.contains("dns.alidns.com")
                     || doh_url.contains("223.5.5.5")
@@ -516,48 +613,7 @@ impl DnsEngine {
                     Some(DNSPOD_BOOTSTRAP_IP)
                 } else if let Ok(u) = Url::parse(doh_url) {
                     if let Some(h) = u.host_str() {
-                        if let Ok(ip) = h.parse::<IpAddr>() {
-                            Some(ip)
-                        } else {
-                            let norm_h = normalize_domain(h);
-                            let boot_key = (false, norm_h.clone());
-                            let cached_boot = {
-                                let mut c = self.cache.lock();
-                                c.get(&boot_key).and_then(|(ip, exp)| {
-                                    if Instant::now() < *exp {
-                                        Some(*ip)
-                                    } else {
-                                        None
-                                    }
-                                })
-                            };
-                            if let Some(ip) = cached_boot {
-                                Some(ip)
-                            } else {
-                                let boot_wire = build_a_query_wire(&norm_h)?;
-                                let mut resolved_boot = None;
-                                for (boot_url, boot_ip) in [
-                                    (DEFAULT_ALIDNS_DOH, ALIDNS_BOOTSTRAP_IP),
-                                    (DEFAULT_ALIDNS_DOH, ALIDNS_SECONDARY_IP),
-                                    (DEFAULT_DNSPOD_DOH, DNSPOD_BOOTSTRAP_IP),
-                                ] {
-                                    if let Ok(resp) = self
-                                        .udp_exchange
-                                        .exchange_doh(boot_url, Some(boot_ip), &boot_wire)
-                                        .await
-                                    {
-                                        if let Some((ip, ttl)) = extract_first_ipv4(&resp) {
-                                            self.cache
-                                                .lock()
-                                                .put(boot_key, (ip, Instant::now() + ttl));
-                                            resolved_boot = Some(ip);
-                                            break;
-                                        }
-                                    }
-                                }
-                                resolved_boot
-                            }
-                        }
+                        self.resolve_bootstrap_host(h).await?
                     } else {
                         None
                     }
@@ -670,17 +726,56 @@ fn domain_matches_policy(pat: &str, domain: &str) -> bool {
     }
 }
 
+fn is_valid_dns_host_token(host: &str) -> bool {
+    !host.is_empty()
+        && host.contains('.')
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
+}
+
 fn parse_single_resolver(raw: &str) -> Option<UpstreamResolver> {
-    let trimmed = raw.trim();
-    if trimmed.starts_with("https://") {
-        Some(UpstreamResolver::Doh(trimmed.to_string()))
-    } else if let Ok(sa) = SocketAddr::from_str(trimmed) {
-        Some(UpstreamResolver::Udp(sa))
-    } else if let Ok(ip) = IpAddr::from_str(trimmed) {
-        Some(UpstreamResolver::Udp(SocketAddr::new(ip, 53)))
-    } else {
-        None
+    // Strip optional Clash policy outbound suffixes such as `#DIRECT` / `#PROXY`
+    let cleaned = raw.trim().split('#').next().unwrap_or("").trim();
+    if cleaned.is_empty() {
+        return None;
     }
+    if cleaned.starts_with("https://") {
+        return Some(UpstreamResolver::Doh(cleaned.to_string()));
+    }
+
+    // Support `udp://host:port`, `host:port`, `ip:port`, and bare `ip` / `host`
+    let addr_part = cleaned
+        .strip_prefix("udp://")
+        .unwrap_or(cleaned)
+        .trim_end_matches('/');
+    if addr_part.is_empty() || addr_part.contains("://") {
+        return None;
+    }
+    if let Ok(sa) = SocketAddr::from_str(addr_part) {
+        return Some(UpstreamResolver::Udp(sa));
+    }
+    if let Ok(ip) = IpAddr::from_str(addr_part) {
+        return Some(UpstreamResolver::Udp(SocketAddr::new(ip, 53)));
+    }
+    if let Some((h, p_str)) = addr_part.rsplit_once(':') {
+        if let Ok(port) = p_str.parse::<u16>() {
+            if port > 0 {
+                let host = h.trim().trim_matches(|c| c == '[' || c == ']');
+                if let Ok(ip) = IpAddr::from_str(host) {
+                    return Some(UpstreamResolver::Udp(SocketAddr::new(ip, port)));
+                }
+                if is_valid_dns_host_token(host) {
+                    return Some(UpstreamResolver::UdpHost(normalize_domain(host), port));
+                }
+            }
+        }
+        return None;
+    }
+    if is_valid_dns_host_token(addr_part) {
+        return Some(UpstreamResolver::UdpHost(normalize_domain(addr_part), 53));
+    }
+    None
 }
 
 fn parse_resolvers(raw: &[String]) -> Vec<UpstreamResolver> {
@@ -963,5 +1058,80 @@ mod tests {
         let r4 = Message::from_bytes(&engine.handle_tun_dns_packet(&q4).await.unwrap()).unwrap();
         assert_eq!(r4.response_code(), ResponseCode::NXDomain);
         assert!(r4.answers().is_empty());
+    }
+
+    struct PolicyUdpHostMockExchange {
+        public_dns: SocketAddr,
+        custom_policy_dns: SocketAddr,
+    }
+
+    #[async_trait]
+    impl ProtectedUdpExchange for PolicyUdpHostMockExchange {
+        async fn exchange_udp(&self, server: SocketAddr, packet: &[u8]) -> Result<Vec<u8>> {
+            let req = Message::from_bytes(packet)?;
+            let dom = dns_name_to_domain(req.queries()[0].name());
+            if server == self.public_dns {
+                match dom.as_str() {
+                    "dns-api.provider.example" => {
+                        Ok(make_a_reply(packet, Some(Ipv4Addr::new(198, 51, 100, 10))))
+                    }
+                    _ => Ok(make_a_reply(packet, None)),
+                }
+            } else if server == self.custom_policy_dns {
+                match dom.as_str() {
+                    "node-a.edge.example" => {
+                        Ok(make_a_reply(packet, Some(Ipv4Addr::new(203, 0, 113, 88))))
+                    }
+                    _ => Ok(make_a_reply(packet, None)),
+                }
+            } else {
+                bail!("unexpected UDP server {}", server)
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_nameserver_policy_hostname_port_udp_resolver() {
+        assert_eq!(
+            parse_single_resolver("dns-api.provider.example:22850"),
+            Some(UpstreamResolver::UdpHost(
+                "dns-api.provider.example".to_string(),
+                22850
+            ))
+        );
+        assert_eq!(
+            parse_single_resolver("udp://dns-api.provider.example:22850#DIRECT"),
+            Some(UpstreamResolver::UdpHost(
+                "dns-api.provider.example".to_string(),
+                22850
+            ))
+        );
+        assert_eq!(
+            parse_single_resolver("https://doh.provider.example/dns-query#DIRECT"),
+            Some(UpstreamResolver::Doh(
+                "https://doh.provider.example/dns-query".to_string()
+            ))
+        );
+        assert_eq!(parse_single_resolver("tls://dns.provider.example:853"), None);
+
+        let pool = Arc::new(FakeIpPool::new("198.18.0.0/15".parse().unwrap(), 512));
+        let public_dns: SocketAddr = "223.5.5.5:53".parse().unwrap();
+        let custom_policy_dns: SocketAddr = "198.51.100.10:22850".parse().unwrap();
+        let mock = Arc::new(PolicyUdpHostMockExchange {
+            public_dns,
+            custom_policy_dns,
+        });
+        let engine = DnsEngine::new(pool, &["223.5.5.5:53".to_string()], mock);
+        let mut policies = HashMap::new();
+        policies.insert(
+            "*.edge.example".to_string(),
+            "dns-api.provider.example:22850".to_string(),
+        );
+        engine.update_policies(&policies);
+
+        // `node-a.edge.example` returns NXDOMAIN on public DNS, but resolves via bootstrapped
+        // hostname:port UDP policy resolver `dns-api.provider.example:22850` -> `198.51.100.10:22850`!
+        let ip = engine.resolve_real_ip("node-a.edge.example").await.unwrap();
+        assert_eq!(ip, IpAddr::V4(Ipv4Addr::new(203, 0, 113, 88)));
     }
 }

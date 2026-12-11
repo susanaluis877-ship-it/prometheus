@@ -45,6 +45,65 @@ struct DaemonState {
     handoff_plan: Arc<Mutex<Option<HandoffPlan>>>,
 }
 
+/// Raises `RLIMIT_NOFILE` on startup so macOS `LaunchDaemon` instances (whose default soft limit
+/// is only 256 file descriptors) never hit `EMFILE (Too many open files)` under concurrent traffic.
+#[cfg(unix)]
+fn raise_open_file_limit(desired: u64) {
+    let mut rl = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) } != 0 {
+        return;
+    }
+    let prev_cur = rl.rlim_cur;
+    if prev_cur >= desired as libc::rlim_t {
+        return;
+    }
+    let target_max = if rl.rlim_max == libc::RLIM_INFINITY {
+        desired as libc::rlim_t
+    } else {
+        rl.rlim_max.max(desired as libc::rlim_t)
+    };
+    for cand in [desired as libc::rlim_t, 32768, 16384, 10240, 4096] {
+        if cand <= prev_cur {
+            break;
+        }
+        let try_both = libc::rlimit {
+            rlim_cur: cand,
+            rlim_max: target_max.max(cand),
+        };
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &try_both) } == 0 {
+            info!(
+                "已提升进程文件描述符上限 RLIMIT_NOFILE: {} -> {}",
+                prev_cur, cand
+            );
+            return;
+        }
+        let capped_cur = if rl.rlim_max == libc::RLIM_INFINITY {
+            cand
+        } else {
+            cand.min(rl.rlim_max)
+        };
+        if capped_cur > prev_cur {
+            let try_soft = libc::rlimit {
+                rlim_cur: capped_cur,
+                rlim_max: rl.rlim_max,
+            };
+            if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &try_soft) } == 0 {
+                info!(
+                    "已提升进程文件描述符软上限 RLIMIT_NOFILE: {} -> {}",
+                    prev_cur, capped_cur
+                );
+                return;
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn raise_open_file_limit(_desired: u64) {}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -53,6 +112,8 @@ async fn main() -> Result<()> {
                 .unwrap_or_else(|_| "info,core_engine=info,core_inbound=info".into()),
         )
         .init();
+
+    raise_open_file_limit(65536);
 
     let args: Vec<String> = std::env::args().collect();
     let mut api_port: u16 = 19090;

@@ -144,6 +144,16 @@ pub fn render_launch_daemon_plist(daemon_bin: &Path, config_path: &Path) -> Stri
     <string>{log}</string>
     <key>ProcessType</key>
     <string>Background</string>
+    <key>SoftResourceLimits</key>
+    <dict>
+        <key>NumberOfFiles</key>
+        <integer>65536</integer>
+    </dict>
+    <key>HardResourceLimits</key>
+    <dict>
+        <key>NumberOfFiles</key>
+        <integer>65536</integer>
+    </dict>
 </dict>
 </plist>
 "#,
@@ -545,6 +555,8 @@ mod tests {
         assert!(daemon_xml.contains("alice &amp; bob"));
         assert!(daemon_xml.contains("<key>KeepAlive</key>\n    <true/>"));
         assert!(daemon_xml.contains("<key>ThrottleInterval</key>\n    <integer>2</integer>"));
+        assert!(daemon_xml.contains("<key>SoftResourceLimits</key>"));
+        assert!(daemon_xml.contains("<key>NumberOfFiles</key>\n        <integer>65536</integer>"));
         assert_eq!(
             parse_plist_program_first_arg(&daemon_xml).as_deref(),
             Some("/Applications/Prometheus.app/Contents/MacOS/prometheus-daemon")
