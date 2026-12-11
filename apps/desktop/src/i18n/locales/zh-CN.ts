@@ -348,6 +348,7 @@ export const zhCN = {
     searchConnPlaceholder: "过滤域名 / IP / 节点 / 状态...",
     clearSearchTooltip: "清除搜索词",
     focusActiveTotal: "{active} 活跃 / {total} 条",
+    viaRelay: "经 {via}",
     liveRate: "实时速率",
     processTrafficInList: "进程流量 (当前列表)",
     disconnectProcessTooltip: "断开该进程当前所有活跃连接",

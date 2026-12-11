@@ -21,7 +21,7 @@ import { api, ApiClientError, DAEMON_WS } from "./api";
 import {
   countryNameShort,
   formatCountry,
-  localizeDaemonText,
+  parseOutboundChainDisplay,
   useI18n,
   type ResolvedLocale,
 } from "./i18n";
@@ -1381,17 +1381,34 @@ export default function TrayPopover() {
                             </div>
                           )}
                         </div>
-                        <span
-                          className={`max-w-[116px] shrink-0 truncate px-1.5 py-0.5 font-mono text-[10px] font-medium ${
-                            c.status === "rejected" || c.outbound.includes("REJECT")
-                              ? "cl-pill-danger"
-                              : c.outbound === "DIRECT"
-                              ? "cl-pill-ok"
-                              : "cl-pill-accent"
-                          }`}
-                        >
-                          {localizeDaemonText(c.outbound, locale)}
-                        </span>
+                        {(() => {
+                          const chain = parseOutboundChainDisplay(c.outbound, locale);
+                          return (
+                            <span
+                              title={chain.full}
+                              className={`max-w-[116px] shrink-0 truncate px-1.5 py-0.5 font-mono text-[10px] font-medium ${
+                                c.status === "rejected" || c.outbound.includes("REJECT")
+                                  ? "cl-pill-danger"
+                                  : c.outbound === "DIRECT"
+                                  ? "cl-pill-ok"
+                                  : chain.isRelayFallback
+                                  ? "cl-pill"
+                                  : "cl-pill-accent"
+                              }`}
+                              style={
+                                chain.isRelayFallback
+                                  ? {
+                                      color: "#b45309",
+                                      backgroundColor: "rgba(217, 119, 6, 0.12)",
+                                      borderColor: "rgba(217, 119, 6, 0.28)",
+                                    }
+                                  : undefined
+                              }
+                            >
+                              {chain.via ? `↳ ${chain.exit}` : chain.exit}
+                            </span>
+                          );
+                        })()}
                       </button>
                     ))
                   )}

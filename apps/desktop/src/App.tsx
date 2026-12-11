@@ -38,6 +38,7 @@ import {
   getMessages,
   localizeDaemonText,
   localizeUpdateProgress,
+  parseOutboundChainDisplay,
   SUPPORTED_LANGUAGES,
   useI18n,
   type ResolvedLocale,
@@ -4421,7 +4422,7 @@ export default function App() {
                       const live = isConnectionLive(c.status);
                       const statusMeta = getConnectionStatusMeta(c.status, locale);
                       const displayError = localizeDaemonText(c.error_message, locale);
-                      const displayOutbound = localizeDaemonText(c.outbound, locale);
+                      const outboundChain = parseOutboundChainDisplay(c.outbound, locale);
                       const durationText =
                         live || (c.closed_at_ms != null && c.closed_at_ms - c.timestamp_ms >= 1000)
                           ? formatConnDuration(c.timestamp_ms, c.closed_at_ms, nowMs)
@@ -4561,21 +4562,26 @@ export default function App() {
                             )}
                           </div>
 
-                          {/* Col 4: Semantic Outbound Pill + De-duplicated Rule Summary */}
-                          <div className="min-w-0" title={c.matched_rule}>
-                            <div>
+                          {/* Col 4: Semantic Outbound Pill (Final Exit First) + Compact Relay Tag + Rule */}
+                          <div
+                            className="min-w-0"
+                            title={`${outboundChain.full}\n${c.matched_rule}`}
+                          >
+                            <div className="flex min-w-0 items-center gap-1.5">
                               <span
-                                className={`inline-block max-w-full truncate whitespace-nowrap px-2 py-0.5 font-mono text-[11px] font-medium ${
+                                className={`inline-block truncate whitespace-nowrap px-2 py-0.5 font-mono text-[11px] font-medium ${
+                                  outboundChain.via ? "max-w-[70%] shrink-0" : "max-w-full"
+                                } ${
                                   c.status === "rejected" || c.outbound.includes("REJECT")
                                     ? "cl-pill-danger"
                                     : c.outbound === "DIRECT"
                                     ? "cl-pill-ok"
-                                    : c.outbound.startsWith("DIRECT (跳板降级)")
+                                    : outboundChain.isRelayFallback
                                     ? "cl-pill"
                                     : "cl-pill-accent"
                                 }`}
                                 style={
-                                  c.outbound.startsWith("DIRECT (跳板降级)")
+                                  outboundChain.isRelayFallback
                                     ? {
                                         color: "#b45309",
                                         backgroundColor: "rgba(217, 119, 6, 0.12)",
@@ -4584,8 +4590,20 @@ export default function App() {
                                     : undefined
                                 }
                               >
-                                {displayOutbound}
+                                {outboundChain.exit}
                               </span>
+                              {outboundChain.via && (
+                                <span
+                                  className="min-w-0 truncate font-mono text-[10.5px]"
+                                  style={{
+                                    color: outboundChain.isRelayFallback
+                                      ? "#b45309"
+                                      : "var(--text-muted)",
+                                  }}
+                                >
+                                  {fmt(m.activity.viaRelay, { via: outboundChain.via })}
+                                </span>
+                              )}
                             </div>
                             <div
                               className="mt-0.5 truncate font-mono text-[10.5px]"
@@ -6175,8 +6193,10 @@ function ConnectionRuleDrawer({
       (t) => t !== "DIRECT" && t !== "REJECT"
     );
     if (conn.outbound === "DIRECT" && firstProxy) return firstProxy;
+    const rawParts = conn.outbound.split(" → ");
+    const rawExit = rawParts[rawParts.length - 1]?.trim() ?? conn.outbound;
     const currentTop = topLevelTargets.find(
-      (t) => conn.outbound === t || conn.outbound.startsWith(`${t} `)
+      (t) => rawExit === t || rawExit.startsWith(`${t} `)
     );
     return currentTop ?? firstProxy ?? "DIRECT";
   });
@@ -6438,7 +6458,7 @@ function ConnectionRuleDrawer({
                   {m.drawer.inboundAndOutbound}
                 </div>
                 <div
-                  className="mt-0.5 truncate font-mono"
+                  className="mt-0.5 break-words font-mono"
                   title={localizeDaemonText(conn.outbound, locale)}
                 >
                   {conn.inbound} → {localizeDaemonText(conn.outbound, locale)}
@@ -6811,7 +6831,7 @@ function SettingsModal({
                     color: "var(--text-secondary)",
                   }}
                 >
-                  v{updateInfo?.current_version ?? "0.1.0-beta.20"}
+                  v{updateInfo?.current_version ?? "0.1.0-beta.21"}
                 </span>
                 {checkedUpToDate && !updateInfo?.has_update && (
                   <span className="text-[11px]" style={{ color: "var(--ok-text)" }}>

@@ -366,6 +366,7 @@ export const en: Messages = {
     noMatchingProcess: "No matching process found",
     searchConnPlaceholder: "Filter domain / IP / node / status...",
     clearSearchTooltip: "Clear search",
+    viaRelay: "via {via}",
     focusActiveTotal: "{active} active / {total} total",
     liveRate: "Live Speed",
     processTrafficInList: "Process Traffic (Visible)",

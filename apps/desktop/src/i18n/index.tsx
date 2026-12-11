@@ -137,6 +137,42 @@ export function localizeDaemonText(
   }
 }
 
+export interface OutboundChainDisplay {
+  /** Final egress exit node/subscription (shown prominently, e.g. `ExitNode`). */
+  exit: string;
+  /** Upstream detour relay chain when chained (e.g. `FrontRelay (HK-01)`), or `null`. */
+  via: string | null;
+  /** Full localized chain string (`FrontRelay (HK-01) → ExitNode`) for tooltips & drawers. */
+  full: string;
+  /** True when the upstream relay failed and fell back to direct dial (`DIRECT (跳板降级) → ...`). */
+  isRelayFallback: boolean;
+}
+
+/**
+ * Splits a daemon outbound chain label (`Relay → Exit`) so compact UI views can highlight the
+ * actual final egress exit (`Exit`) without the front detour relay truncating it out of sight.
+ */
+export function parseOutboundChainDisplay(
+  rawOutbound: string,
+  locale?: ResolvedLocale
+): OutboundChainDisplay {
+  const full = localizeDaemonText(rawOutbound, locale) || rawOutbound;
+  const isRelayFallback = rawOutbound.startsWith("DIRECT (跳板降级)");
+  const parts = full
+    .split(" → ")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (parts.length >= 2) {
+    return {
+      exit: parts[parts.length - 1],
+      via: parts.slice(0, -1).join(" → "),
+      full,
+      isRelayFallback,
+    };
+  }
+  return { exit: full, via: null, full, isRelayFallback };
+}
+
 export function localizeUpdateProgress(
   progress: UpdateProgressPayload,
   locale?: ResolvedLocale
