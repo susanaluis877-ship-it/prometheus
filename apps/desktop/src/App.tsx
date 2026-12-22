@@ -51,6 +51,7 @@ import {
   pickLatencyMs,
   readStoredLatencyMode,
 } from "./latency";
+import { ProcessIcon, requestProcessIcons } from "./processIcons";
 import type {
   AppConfig,
   BuiltinRulesConfig,
@@ -1097,6 +1098,12 @@ export default function App() {
     if (connProcessFilter === "all") return connections;
     return connections.filter((c) => getConnProcessKey(c) === connProcessFilter);
   }, [connections, connProcessFilter]);
+
+  // Batch-prefetch macOS app icons for visible connection processes (deduplicated & cached).
+  useEffect(() => {
+    if (connections.length === 0) return;
+    requestProcessIcons(connections.map((c) => c.process_path));
+  }, [connections]);
 
   const connCounts = useMemo(() => {
     let active = 0;
@@ -4357,17 +4364,14 @@ export default function App() {
                           title={m.activity.processFilterTooltip}
                         >
                           {selectedProcessSummary ? (
-                            <span
-                              className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                                selectedProcessSummary.activeCount > 0 ? "animate-pulse" : ""
-                              }`}
-                              style={{
-                                backgroundColor:
-                                  selectedProcessSummary.activeCount > 0
-                                    ? "var(--ok-text)"
-                                    : "var(--accent-text)",
-                                opacity: selectedProcessSummary.activeCount > 0 ? 1 : 0.6,
-                              }}
+                            <ProcessIcon
+                              processPath={selectedProcessSummary.samplePath}
+                              processName={
+                                selectedProcessSummary.key === UNKNOWN_PROCESS_KEY
+                                  ? null
+                                  : selectedProcessSummary.label
+                              }
+                              size={16}
                             />
                           ) : (
                             <Cpu
@@ -4511,28 +4515,31 @@ export default function App() {
                                     title={p.samplePath ?? p.label}
                                   >
                                     <div className="flex min-w-0 items-center gap-2">
-                                      <span
-                                        className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                                          p.activeCount > 0 ? "animate-pulse" : ""
-                                        }`}
-                                        style={{
-                                          backgroundColor:
-                                            p.activeCount > 0
-                                              ? "var(--ok-text)"
-                                              : "var(--text-muted)",
-                                          opacity: p.activeCount > 0 ? 1 : 0.35,
-                                        }}
+                                      <ProcessIcon
+                                        processPath={p.samplePath}
+                                        processName={
+                                          p.key === UNKNOWN_PROCESS_KEY ? null : p.label
+                                        }
+                                        size={20}
                                       />
                                       <div className="min-w-0">
-                                        <div
-                                          className="truncate font-medium"
-                                          style={{
-                                            color: isSel
-                                              ? "var(--accent-text)"
-                                              : "var(--text-primary)",
-                                          }}
-                                        >
-                                          {p.label}
+                                        <div className="flex items-center gap-1.5">
+                                          <span
+                                            className="truncate font-medium"
+                                            style={{
+                                              color: isSel
+                                                ? "var(--accent-text)"
+                                                : "var(--text-primary)",
+                                            }}
+                                          >
+                                            {p.label}
+                                          </span>
+                                          {p.activeCount > 0 && (
+                                            <span
+                                              className="h-1.5 w-1.5 shrink-0 rounded-full animate-pulse"
+                                              style={{ backgroundColor: "var(--ok-text)" }}
+                                            />
+                                          )}
                                         </div>
                                         <div
                                           className="mt-0.5 font-mono text-[10.5px] tabular-nums"
@@ -4621,17 +4628,14 @@ export default function App() {
                       }}
                     >
                       <div className="flex min-w-0 items-center gap-2.5">
-                        <span
-                          className={`h-2 w-2 shrink-0 rounded-full ${
-                            selectedProcessSummary.activeCount > 0 ? "animate-pulse" : ""
-                          }`}
-                          style={{
-                            backgroundColor:
-                              selectedProcessSummary.activeCount > 0
-                                ? "var(--ok-text)"
-                                : "var(--text-muted)",
-                            opacity: selectedProcessSummary.activeCount > 0 ? 1 : 0.45,
-                          }}
+                        <ProcessIcon
+                          processPath={selectedProcessSummary.samplePath}
+                          processName={
+                            selectedProcessSummary.key === UNKNOWN_PROCESS_KEY
+                              ? null
+                              : selectedProcessSummary.label
+                          }
+                          size={24}
                         />
                         <div className="min-w-0">
                           <div className="flex items-center gap-2">
@@ -4850,53 +4854,63 @@ export default function App() {
                             ) : null}
                           </div>
 
-                          {/* Col 3: Initiator Process Name (click to filter process traffic) + Compact Path */}
-                          <div className="min-w-0" title={c.process_path ?? c.source}>
-                            {c.process_name ? (
-                              <>
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    const pKey = getConnProcessKey(c);
-                                    setConnProcessFilter((prev) => (prev === pKey ? "all" : pKey));
-                                  }}
-                                  className="block max-w-full truncate text-left font-medium transition-colors hover:text-[var(--accent-text)] hover:underline"
-                                  style={{
-                                    color:
+                          {/* Col 3: Initiator Process Icon + Name (click to filter) + Compact Path */}
+                          <div
+                            className="flex min-w-0 items-center gap-2"
+                            title={c.process_path ?? c.source}
+                          >
+                            <ProcessIcon
+                              processPath={c.process_path}
+                              processName={c.process_name}
+                              size={22}
+                            />
+                            <div className="min-w-0 flex-1">
+                              {c.process_name ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      const pKey = getConnProcessKey(c);
+                                      setConnProcessFilter((prev) => (prev === pKey ? "all" : pKey));
+                                    }}
+                                    className="block max-w-full truncate text-left font-medium transition-colors hover:text-[var(--accent-text)] hover:underline"
+                                    style={{
+                                      color:
+                                        connProcessFilter === getConnProcessKey(c)
+                                          ? "var(--accent-text)"
+                                          : undefined,
+                                    }}
+                                    title={
                                       connProcessFilter === getConnProcessKey(c)
-                                        ? "var(--accent-text)"
-                                        : undefined,
-                                  }}
-                                  title={
-                                    connProcessFilter === getConnProcessKey(c)
-                                      ? fmt(m.activity.clickToClearProcess, {
-                                          name: c.process_name,
-                                        })
-                                      : fmt(m.activity.clickToFilterProcess, {
-                                          name: c.process_name,
-                                        })
-                                  }
-                                >
-                                  {c.process_name}
-                                </button>
-                                {c.process_path && (
-                                  <div
-                                    className="mt-0.5 truncate font-mono text-[10.5px]"
-                                    style={{ color: "var(--text-muted)" }}
+                                        ? fmt(m.activity.clickToClearProcess, {
+                                            name: c.process_name,
+                                          })
+                                        : fmt(m.activity.clickToFilterProcess, {
+                                            name: c.process_name,
+                                          })
+                                    }
                                   >
-                                    {formatCompactProcessPath(c.process_path)}
-                                  </div>
-                                )}
-                              </>
-                            ) : (
-                              <span
-                                className="truncate font-mono text-[11px]"
-                                style={{ color: "var(--text-muted)" }}
-                              >
-                                {c.source}
-                              </span>
-                            )}
+                                    {c.process_name}
+                                  </button>
+                                  {c.process_path && (
+                                    <div
+                                      className="mt-0.5 truncate font-mono text-[10.5px]"
+                                      style={{ color: "var(--text-muted)" }}
+                                    >
+                                      {formatCompactProcessPath(c.process_path)}
+                                    </div>
+                                  )}
+                                </>
+                              ) : (
+                                <span
+                                  className="block truncate font-mono text-[11px]"
+                                  style={{ color: "var(--text-muted)" }}
+                                >
+                                  {c.source}
+                                </span>
+                              )}
+                            </div>
                           </div>
 
                           {/* Col 4: Semantic Outbound Pill (Final Exit First) + Compact Relay Tag + Rule */}
@@ -6775,8 +6789,15 @@ function ConnectionRuleDrawer({
                 </div>
               </div>
 
-              <div className="mt-1 font-medium">
-                {conn.process_name ?? m.drawer.unknownLocalProcess}
+              <div className="mt-1.5 flex items-center gap-2.5">
+                <ProcessIcon
+                  processPath={conn.process_path}
+                  processName={conn.process_name}
+                  size={26}
+                />
+                <div className="min-w-0 flex-1 truncate font-medium">
+                  {conn.process_name ?? m.drawer.unknownLocalProcess}
+                </div>
               </div>
               {conn.process_path && (
                 <div
@@ -7176,7 +7197,7 @@ function SettingsModal({
                     color: "var(--text-secondary)",
                   }}
                 >
-                  v{updateInfo?.current_version ?? "0.1.0-beta.26"}
+                  v{updateInfo?.current_version ?? "0.1.0-beta.27"}
                 </span>
                 {checkedUpToDate && !updateInfo?.has_update && (
                   <span className="text-[11px]" style={{ color: "var(--ok-text)" }}>

@@ -1,3 +1,4 @@
+mod icons;
 mod service;
 mod updater;
 
@@ -688,6 +689,14 @@ fn hide_tray_window(app: tauri::AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn get_process_icons(
+    app: tauri::AppHandle,
+    paths: Vec<String>,
+) -> std::collections::HashMap<String, Option<String>> {
+    icons::resolve_process_icons_batch(&app, paths).await
+}
+
+#[tauri::command]
 fn quit_app(app: tauri::AppHandle) {
     shutdown_daemon_once();
     app.exit(0);
@@ -758,6 +767,7 @@ pub fn run() {
             set_window_theme,
             open_main_window,
             hide_tray_window,
+            get_process_icons,
             quit_app
         ])
         .setup(|app| {

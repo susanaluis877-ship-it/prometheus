@@ -32,6 +32,7 @@ import {
   pickLatencyMs,
   readStoredLatencyMode,
 } from "./latency";
+import { ProcessIcon, requestProcessIcons } from "./processIcons";
 import type {
   AppConfig,
   ConnectionRecord,
@@ -189,6 +190,11 @@ export default function TrayPopover() {
   const [config, setConfig] = useState<AppConfig | null>(null);
   const [connections, setConnections] = useState<ConnectionRecord[]>([]);
   const [wsConnected, setWsConnected] = useState(false);
+
+  useEffect(() => {
+    if (connections.length === 0) return;
+    requestProcessIcons(connections.slice(0, 4).map((c) => c.process_path));
+  }, [connections]);
 
   const [trayTab, setTrayTab] = useState<TrayTab>("route");
   const [drillPeer, setDrillPeer] = useState<TrayDrillPeer | null>(null);
@@ -1368,18 +1374,25 @@ export default function TrayPopover() {
                         className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left transition-colors hover:bg-[var(--bg-subtle)]"
                         style={{ borderColor: "var(--border-subtle)" }}
                       >
-                        <div className="min-w-0">
-                          <div className="truncate font-mono text-[11.5px] font-medium">
-                            {splitHost(c.destination)}
-                          </div>
-                          {c.process_name && (
-                            <div
-                              className="truncate text-[10px]"
-                              style={{ color: "var(--text-muted)" }}
-                            >
-                              {c.process_name}
+                        <div className="flex min-w-0 items-center gap-2">
+                          <ProcessIcon
+                            processPath={c.process_path}
+                            processName={c.process_name}
+                            size={18}
+                          />
+                          <div className="min-w-0">
+                            <div className="truncate font-mono text-[11.5px] font-medium">
+                              {splitHost(c.destination)}
                             </div>
-                          )}
+                            {c.process_name && (
+                              <div
+                                className="truncate text-[10px]"
+                                style={{ color: "var(--text-muted)" }}
+                              >
+                                {c.process_name}
+                              </div>
+                            )}
+                          </div>
                         </div>
                         {(() => {
                           const chain = parseOutboundChainDisplay(c.outbound, locale);

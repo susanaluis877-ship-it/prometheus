@@ -202,7 +202,7 @@ impl RouteContext {
             if let Some(info) = process::find_process_by_local_addr(src) {
                 self.process_pid = Some(info.pid);
                 self.process_name = Some(info.name);
-                self.process_path = Some(info.path);
+                self.process_path = (!info.path.is_empty()).then_some(info.path);
             }
         }
     }

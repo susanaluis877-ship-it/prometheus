@@ -35,7 +35,8 @@ pub fn display_name_from_path(path: &str) -> String {
 }
 
 /// Resolves the local process (`pid`, `name`, `path`) owning a client TCP source `SocketAddr` on macOS
-/// in `< 0.3ms` with zero subprocess spawning via `sysctlbyname("net.inet.tcp.pcblist_n")` + `proc_pidpath`.
+/// in `< 0.3ms` with zero subprocess spawning via `sysctlbyname("net.inet.tcp.pcblist_n")` +
+/// three-tier Darwin identity lookup (`proc_pidpath` -> `KERN_PROCARGS2` -> `proc_name`).
 #[cfg(target_os = "macos")]
 pub fn find_process_by_local_addr(local_peer: SocketAddr) -> Option<ProcessInfo> {
     let target_port = local_peer.port();
@@ -44,8 +45,7 @@ pub fn find_process_by_local_addr(local_peer: SocketAddr) -> Option<ProcessInfo>
     }
 
     let pid = lookup_tcp_owner_pid_sysctl(local_peer)?;
-    let path = resolve_pid_path_cached(pid)?;
-    let name = display_name_from_path(&path);
+    let (name, path) = resolve_pid_identity_cached(pid)?;
     Some(ProcessInfo {
         pid: pid as u32,
         name,
@@ -63,34 +63,47 @@ pub fn find_process_name_by_local_addr(local_peer: SocketAddr) -> Option<String>
 }
 
 #[cfg(target_os = "macos")]
-fn pid_path_cache() -> &'static Mutex<HashMap<i32, (String, Instant)>> {
-    static CACHE: OnceLock<Mutex<HashMap<i32, (String, Instant)>>> = OnceLock::new();
+fn pid_identity_cache() -> &'static Mutex<HashMap<i32, (String, String, Instant)>> {
+    static CACHE: OnceLock<Mutex<HashMap<i32, (String, String, Instant)>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::with_capacity(256)))
 }
 
 #[cfg(target_os = "macos")]
-fn resolve_pid_path_cached(pid: i32) -> Option<String> {
+fn resolve_pid_identity_cached(pid: i32) -> Option<(String, String)> {
     if pid <= 0 {
         return None;
     }
     let now = Instant::now();
     {
-        let mut cache = pid_path_cache().lock();
-        if let Some((cached_path, ts)) = cache.get(&pid) {
+        let mut cache = pid_identity_cache().lock();
+        if let Some((cached_name, cached_path, ts)) = cache.get(&pid) {
             if now.saturating_duration_since(*ts) <= Duration::from_secs(20) {
-                return Some(cached_path.clone());
+                return Some((cached_name.clone(), cached_path.clone()));
             }
             cache.remove(&pid);
         }
     }
 
-    let path = raw_proc_pidpath(pid)?;
-    let mut cache = pid_path_cache().lock();
+    // Three-tier lookup:
+    // 1. `proc_pidpath`: fastest path lookup for live on-disk binaries.
+    // 2. `sysctl([CTL_KERN, KERN_PROCARGS2, pid])`: recovers full exec path even when an app/CLI
+    //    auto-updated in-place and unlinked the running process's vnode (where `proc_pidpath`
+    //    returns `ENOENT`).
+    // 3. `proc_name`: final fallback when full exec path is unavailable (e.g. `EPERM` non-root).
+    let (name, path) = if let Some(p) = raw_proc_pidpath(pid).or_else(|| raw_sysctl_procargs2_path(pid)) {
+        (display_name_from_path(&p), p)
+    } else if let Some(n) = raw_proc_name(pid) {
+        (n, String::new())
+    } else {
+        return None;
+    };
+
+    let mut cache = pid_identity_cache().lock();
     if cache.len() >= 512 {
-        cache.retain(|_, (_, ts)| now.saturating_duration_since(*ts) <= Duration::from_secs(20));
+        cache.retain(|_, (_, _, ts)| now.saturating_duration_since(*ts) <= Duration::from_secs(20));
     }
-    cache.insert(pid, (path.clone(), now));
-    Some(path)
+    cache.insert(pid, (name.clone(), path.clone(), now));
+    Some((name, path))
 }
 
 #[cfg(target_os = "macos")]
@@ -114,6 +127,80 @@ fn raw_proc_pidpath(pid: i32) -> Option<String> {
         None
     } else {
         Some(path)
+    }
+}
+
+/// Parses the NUL-terminated `exec_path` immediately following `argc: i32` in a Darwin
+/// `KERN_PROCARGS2` buffer.
+fn parse_procargs2_exec_path(raw: &[u8]) -> Option<String> {
+    if raw.len() <= 4 {
+        return None;
+    }
+    let rest = &raw[4..];
+    let end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+    let path = std::str::from_utf8(&rest[..end]).ok()?.trim();
+    if path.is_empty() {
+        None
+    } else {
+        Some(path.to_string())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn raw_sysctl_procargs2_path(pid: i32) -> Option<String> {
+    let mut mib: [libc::c_int; 3] = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+    let mut needed: libc::size_t = 0;
+    let rc_len = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as libc::c_uint,
+            std::ptr::null_mut(),
+            &mut needed,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc_len != 0 || needed <= 4 {
+        return None;
+    }
+    // Cap allocation to avoid oversized buffers for processes with huge env blocks;
+    // `exec_path` is always at byte offset 4 at the very start of the buffer.
+    let mut size = needed.min(256 * 1024);
+    let mut buf = vec![0u8; size];
+    let rc_read = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as libc::c_uint,
+            buf.as_mut_ptr() as *mut libc::c_void,
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc_read != 0 || size <= 4 || size > buf.len() {
+        return None;
+    }
+    parse_procargs2_exec_path(&buf[..size])
+}
+
+#[cfg(target_os = "macos")]
+fn raw_proc_name(pid: i32) -> Option<String> {
+    extern "C" {
+        fn proc_name(pid: libc::c_int, buffer: *mut libc::c_void, buffersize: u32) -> libc::c_int;
+    }
+    const MAX_NAME_LEN: usize = 256;
+    let mut buf = [0u8; MAX_NAME_LEN];
+    let ret = unsafe { proc_name(pid, buf.as_mut_ptr() as *mut libc::c_void, MAX_NAME_LEN as u32) };
+    if ret <= 0 {
+        return None;
+    }
+    let slice = &buf[..(ret as usize).min(MAX_NAME_LEN)];
+    let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+    let name = std::str::from_utf8(&slice[..end]).ok()?.trim().to_string();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name)
     }
 }
 
@@ -262,5 +349,27 @@ mod tests {
             "Telegram"
         );
         assert_eq!(display_name_from_path("/opt/homebrew/bin/curl"), "curl");
+    }
+
+    #[test]
+    fn test_parse_procargs2_exec_path_and_self_lookup() {
+        let mut fake_buf = Vec::new();
+        fake_buf.extend_from_slice(&2i32.to_ne_bytes());
+        fake_buf.extend_from_slice(b"/usr/local/bin/example-cli\0\0arg0\0");
+        assert_eq!(
+            parse_procargs2_exec_path(&fake_buf).as_deref(),
+            Some("/usr/local/bin/example-cli")
+        );
+        assert_eq!(parse_procargs2_exec_path(&[0, 0, 0]), None);
+        assert_eq!(parse_procargs2_exec_path(&[1, 0, 0, 0, 0]), None);
+
+        #[cfg(target_os = "macos")]
+        {
+            let self_pid = std::process::id() as i32;
+            let p2 = raw_sysctl_procargs2_path(self_pid);
+            assert!(p2.is_some(), "KERN_PROCARGS2 must resolve current process path");
+            let pn = raw_proc_name(self_pid);
+            assert!(pn.is_some(), "proc_name must resolve current process name");
+        }
     }
 }
