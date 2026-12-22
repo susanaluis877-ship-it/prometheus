@@ -364,9 +364,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for VlessClientStream<S> {
                 Poll::Ready(Ok(())) => {
                     let filled = rbuf.filled();
                     if filled.is_empty() {
+                        // If the client never sent any payload (e.g. Chromium/Electron speculative
+                        // TCP preconnect closed after idle timeout), the VLESS request header was
+                        // never even transmitted — treat remote EOF as a clean close instead of a
+                        // false-positive UUID/header error.
+                        if this.pending_req_hdr.is_some() {
+                            return Poll::Ready(Ok(()));
+                        }
                         return Poll::Ready(Err(io::Error::new(
                             io::ErrorKind::UnexpectedEof,
-                            "VLESS 服务端在返回响应头前断开连接 (请检查 UUID 是否正确)",
+                            "VLESS 服务端在返回响应头前断开连接（目标无响应/拒绝或 UUID 不匹配）",
                         )));
                     }
                     this.resp_parse_buf.extend_from_slice(filled);
@@ -685,5 +692,31 @@ mod tests {
 
         let non_tls13 = anyhow!("VLESS REALITY 节点 'test' 握手失败: 服务端未协商 TLS 1.3");
         assert!(!is_retryable_reality_handshake_error(&non_tls13));
+    }
+
+    #[tokio::test]
+    async fn test_vless_idle_preconnect_eof_is_clean_close_not_uuid_error() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Case 1: Client never sends any bytes (idle speculative preconnect) and remote closes
+        // after idle timeout -> `VlessClientStream` must return clean EOF `Ok(0)`, NOT an error.
+        let (client_side, server_side) = tokio::io::duplex(256);
+        drop(server_side);
+        let mut vless_idle = VlessClientStream::new(client_side, vec![0u8; 24]);
+        let mut buf = [0u8; 32];
+        let n = vless_idle.read(&mut buf).await.unwrap();
+        assert_eq!(n, 0);
+
+        // Case 2: Client DID transmit payload (consuming `pending_req_hdr`), then remote closes
+        // before sending the 2-byte VLESS response header -> must still report `UnexpectedEof`.
+        let (client_side2, mut server_side2) = tokio::io::duplex(256);
+        let mut vless_sent = VlessClientStream::new(client_side2, vec![0u8; 24]);
+        vless_sent.write_all(b"hello").await.unwrap();
+        vless_sent.flush().await.unwrap();
+        let mut drained = [0u8; 64];
+        let _ = server_side2.read(&mut drained).await.unwrap();
+        drop(server_side2);
+        let err = vless_sent.read(&mut buf).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
     }
 }
