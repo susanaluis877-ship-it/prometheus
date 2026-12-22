@@ -6,7 +6,9 @@ pub use builtin::{BuiltinRulesetDb, BuiltinRulesetStatus};
 use anyhow::{bail, Context, Result};
 use arc_swap::ArcSwap;
 use builtin::{is_explicit_cn_domain, is_private_lan_target};
-use core_config::{AppConfig, BuiltinRulesConfig, RoutingMode, SubInternalRule, TargetAddr};
+use core_config::{
+    is_builtin_group_rule, AppConfig, BuiltinRulesConfig, RoutingMode, SubInternalRule, TargetAddr,
+};
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, SocketAddr};
@@ -49,6 +51,8 @@ pub enum CompiledRule {
         target: String,
         raw: String,
     },
+    /// First-class Built-in Rules Group evaluated inline at its configured position in `rules`.
+    BuiltinGroup,
     Final {
         target: String,
         raw: String,
@@ -421,19 +425,21 @@ impl Router {
             .as_deref()
             .map(|d| d.trim().trim_end_matches('.').to_ascii_lowercase());
 
-        // Stage A: High-priority Built-in Rules (evaluated strictly BEFORE user custom rules, zero DNS leaks!)
-        if let Some(builtin_dec) =
-            self.eval_builtin_rules(&snap.builtin, norm_domain.as_deref(), ctx)
-        {
-            return RouteStep::Matched(builtin_dec);
-        }
-
         if snap.has_process_rules {
             ctx.populate_process_info();
         }
 
+        // Unified ordered rule pipeline: custom rules above `BUILTIN-GROUP` override built-in
+        // rulesets, while custom rules below `BUILTIN-GROUP` act as fallbacks before `FINAL`.
         for rule in &snap.rules {
             match rule {
+                CompiledRule::BuiltinGroup => {
+                    if let Some(builtin_dec) =
+                        self.eval_builtin_rules(&snap.builtin, norm_domain.as_deref(), ctx)
+                    {
+                        return RouteStep::Matched(builtin_dec);
+                    }
+                }
                 CompiledRule::Domain {
                     domain,
                     target,
@@ -559,12 +565,20 @@ fn is_loopback_or_local_only(ctx: &RouteContext) -> bool {
 }
 
 fn compile_snapshot(cfg: &AppConfig) -> Result<RouterSnapshot> {
-    let mut rules = Vec::with_capacity(cfg.rules.len());
+    let mut rules = Vec::with_capacity(cfg.rules.len() + 1);
     let mut has_process_rules = false;
+    let mut has_builtin_group = false;
 
     for line in &cfg.rules {
         let raw = line.trim();
         if raw.is_empty() || raw.starts_with('#') {
+            continue;
+        }
+        if is_builtin_group_rule(raw) {
+            if !has_builtin_group {
+                rules.push(CompiledRule::BuiltinGroup);
+                has_builtin_group = true;
+            }
             continue;
         }
         let parts: Vec<&str> = raw.split(',').map(|s| s.trim()).collect();
@@ -633,6 +647,12 @@ fn compile_snapshot(cfg: &AppConfig) -> Result<RouterSnapshot> {
             }
             _ => bail!("无法编译规则: '{}'", raw),
         }
+    }
+
+    // Backward compatibility: configs constructed programmatically without an explicit
+    // `BUILTIN-GROUP` entry evaluate the built-in group at the top of the pipeline.
+    if !has_builtin_group {
+        rules.insert(0, CompiledRule::BuiltinGroup);
     }
 
     let first_outbound = cfg
@@ -925,5 +945,104 @@ mod tests {
 
         c_needs_dns.dst_ip = Some("198.51.100.77".parse().unwrap());
         assert_eq!(router.route(&mut c_needs_dns).target, "Proxy-A");
+    }
+
+    #[test]
+    fn test_unified_pipeline_builtin_group_priority_override_and_loopback_guard() {
+        let mut cfg = AppConfig::default();
+        cfg.outbounds.push(OutboundConfig::Socks5 {
+            name: "Proxy-A".to_string(),
+            server: "198.51.100.10".to_string(),
+            port: 1080,
+            username: None,
+            password: None,
+            exit_ip: None,
+            country_code: None,
+            subscription_id: None,
+            detour: None,
+        });
+
+        // Custom rules placed ABOVE `BUILTIN-GROUP` MUST override built-in rules
+        // (e.g. overriding PRIVATE-NET for a specific process or GEOSITE,CN for a .cn domain),
+        // while custom rules BELOW `BUILTIN-GROUP` only match traffic that passed through `BUILTIN-GROUP`.
+        cfg.rules = vec![
+            "DOMAIN,localhost,Proxy-A".to_string(),
+            "PROCESS-NAME,ExampleHelper,REJECT".to_string(),
+            "DOMAIN,override.cn,Proxy-A".to_string(),
+            "BUILTIN-GROUP".to_string(),
+            "DOMAIN,fallback.cn,Proxy-A".to_string(),
+            "DOMAIN-SUFFIX,example.org,Proxy-A".to_string(),
+            "FINAL,DIRECT".to_string(),
+        ];
+
+        let router = Router::from_config(&cfg).unwrap();
+
+        // 1. Loopback protection ALWAYS runs before any user rule (anti-loop safety invariant)
+        let mut c_loopback = RouteContext {
+            domain: Some("localhost".into()),
+            dst_port: 8080,
+            ..Default::default()
+        };
+        let dec_loop = router.route(&mut c_loopback);
+        assert_eq!(dec_loop.target, "DIRECT");
+        assert_eq!(dec_loop.matched_rule, "LOOPBACK,DIRECT");
+
+        // 2. Process rule ABOVE `BUILTIN-GROUP` overrides built-in `PRIVATE-NET,DIRECT`
+        let mut c_lan_reject = RouteContext {
+            dst_ip: Some("192.168.1.50".parse().unwrap()),
+            dst_port: 7000,
+            process_name: Some("ExampleHelper".into()),
+            ..Default::default()
+        };
+        let dec_lan_reject = router.route(&mut c_lan_reject);
+        assert_eq!(dec_lan_reject.target, "REJECT");
+        assert_eq!(
+            dec_lan_reject.matched_rule,
+            "PROCESS-NAME,ExampleHelper,REJECT"
+        );
+
+        // 3. Other LAN traffic still hits `PRIVATE-NET,DIRECT` inside `BUILTIN-GROUP`
+        let mut c_lan_other = RouteContext {
+            dst_ip: Some("192.168.1.50".parse().unwrap()),
+            dst_port: 7000,
+            process_name: Some("OtherApp".into()),
+            ..Default::default()
+        };
+        let dec_lan_other = router.route(&mut c_lan_other);
+        assert_eq!(dec_lan_other.target, "DIRECT");
+        assert_eq!(dec_lan_other.matched_rule, "[内置] PRIVATE-NET,DIRECT");
+
+        // 4. `.cn` domain rule ABOVE `BUILTIN-GROUP` overrides built-in `GEOSITE,CN,DIRECT`
+        let mut c_cn_above = RouteContext {
+            domain: Some("override.cn".into()),
+            dst_port: 443,
+            ..Default::default()
+        };
+        let dec_cn_above = router.route(&mut c_cn_above);
+        assert_eq!(dec_cn_above.target, "Proxy-A");
+        assert_eq!(dec_cn_above.matched_rule, "DOMAIN,override.cn,Proxy-A");
+
+        // 5. `.cn` domain rule BELOW `BUILTIN-GROUP` is caught earlier by `BUILTIN-GROUP` (`GEOSITE,CN,DIRECT`)
+        let mut c_cn_below = RouteContext {
+            domain: Some("fallback.cn".into()),
+            dst_port: 443,
+            ..Default::default()
+        };
+        let dec_cn_below = router.route(&mut c_cn_below);
+        assert_eq!(dec_cn_below.target, "DIRECT");
+        assert_eq!(dec_cn_below.matched_rule, "[内置] GEOSITE,CN,DIRECT");
+
+        // 6. Non-CN domain passes through `BUILTIN-GROUP` and hits custom rule BELOW it
+        let mut c_overseas_below = RouteContext {
+            domain: Some("docs.example.org".into()),
+            dst_port: 443,
+            ..Default::default()
+        };
+        let dec_overseas = router.route(&mut c_overseas_below);
+        assert_eq!(dec_overseas.target, "Proxy-A");
+        assert_eq!(
+            dec_overseas.matched_rule,
+            "DOMAIN-SUFFIX,example.org,Proxy-A"
+        );
     }
 }

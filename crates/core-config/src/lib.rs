@@ -22,6 +22,60 @@ pub const SUB_AUTO_FASTEST: &str = "AUTO";
 /// Prefix for dynamic country/region group targets inside a subscription (`"REGION:US"`, `"REGION:JP"`, etc.).
 pub const SUB_REGION_PREFIX: &str = "REGION:";
 
+/// Reserved unified-pipeline rule token representing the Built-in Rules Group (`builtin_rules`).
+/// Participates in the same ordered `rules` pipeline as custom rules so users can drag custom
+/// rules above it (to override built-in lists) or below it (to act as fallbacks before `FINAL`).
+pub const BUILTIN_RULES_GROUP_TOKEN: &str = "BUILTIN-GROUP";
+
+/// Returns `true` if a raw rule line is the `BUILTIN-GROUP` built-in rules group placeholder.
+pub fn is_builtin_group_rule(raw: &str) -> bool {
+    raw.trim().eq_ignore_ascii_case(BUILTIN_RULES_GROUP_TOKEN)
+}
+
+/// Ensures `rules` contains exactly one canonical `BUILTIN-GROUP` entry positioned before `FINAL`.
+/// Legacy configs without `BUILTIN-GROUP` get it inserted at index `0` to preserve existing behavior.
+pub fn ensure_builtin_group_in_rules(rules: &mut Vec<String>) -> bool {
+    let mut modified = false;
+    let mut seen_builtin = false;
+    let mut deduped = Vec::with_capacity(rules.len() + 1);
+    for r in rules.drain(..) {
+        if is_builtin_group_rule(&r) {
+            if !seen_builtin {
+                if r != BUILTIN_RULES_GROUP_TOKEN {
+                    modified = true;
+                }
+                deduped.push(BUILTIN_RULES_GROUP_TOKEN.to_string());
+                seen_builtin = true;
+            } else {
+                modified = true;
+            }
+        } else {
+            deduped.push(r);
+        }
+    }
+
+    if !seen_builtin {
+        deduped.insert(0, BUILTIN_RULES_GROUP_TOKEN.to_string());
+        modified = true;
+    }
+
+    // Guarantee `BUILTIN-GROUP` never sits after `FINAL` / `MATCH`
+    let final_idx = deduped
+        .iter()
+        .position(|r| r.trim().starts_with("FINAL,") || r.trim().starts_with("MATCH,"));
+    let builtin_idx = deduped.iter().position(|r| is_builtin_group_rule(r));
+    if let (Some(f_idx), Some(b_idx)) = (final_idx, builtin_idx) {
+        if b_idx > f_idx {
+            let item = deduped.remove(b_idx);
+            deduped.insert(f_idx, item);
+            modified = true;
+        }
+    }
+
+    *rules = deduped;
+    modified
+}
+
 /// Extracts the normalized 2-letter uppercase ISO country code if `target` is a `REGION:<CC>` target.
 pub fn parse_region_target(target: &str) -> Option<String> {
     let rest = target.trim().strip_prefix(SUB_REGION_PREFIX)?;
@@ -630,7 +684,10 @@ fn default_nameservers() -> Vec<String> {
 }
 
 fn default_rules() -> Vec<String> {
-    vec!["FINAL,DIRECT".to_string()]
+    vec![
+        BUILTIN_RULES_GROUP_TOKEN.to_string(),
+        "FINAL,DIRECT".to_string(),
+    ]
 }
 
 fn is_legacy_default_lan_rule(rule_line: &str) -> bool {
@@ -920,6 +977,10 @@ impl AppConfig {
                 cleaned_rules.push(rule.clone());
                 continue;
             }
+            if is_builtin_group_rule(trimmed) {
+                cleaned_rules.push(BUILTIN_RULES_GROUP_TOKEN.to_string());
+                continue;
+            }
             let parts: Vec<&str> = trimmed.split(',').map(str::trim).collect();
             match parts.as_slice() {
                 ["FINAL" | "MATCH", target, ..] => {
@@ -960,14 +1021,18 @@ impl AppConfig {
             cleaned_rules.push("FINAL,DIRECT".to_string());
             modified = true;
         }
+        if ensure_builtin_group_in_rules(&mut cleaned_rules) {
+            modified = true;
+        }
         self.rules = cleaned_rules;
 
         modified
     }
 
     /// Transparently migrates any flat `subscription_id`-tagged outbounds from older configs
-    /// into their owning `SubscriptionConfig.nodes` private pool, and folds the 5 legacy
-    /// boilerplate LAN rules into Built-in Rule #1 (`private_direct`).
+    /// into their owning `SubscriptionConfig.nodes` private pool, folds the 5 legacy
+    /// boilerplate LAN rules into Built-in Rule #1 (`private_direct`), and ensures
+    /// `BUILTIN-GROUP` exists in the unified `rules` pipeline.
     pub fn migrate_legacy_flat_nodes(&mut self) {
         if self.builtin_rules.private_direct {
             self.rules.retain(|r| !is_legacy_default_lan_rule(r));
@@ -975,6 +1040,7 @@ impl AppConfig {
                 self.rules = default_rules();
             }
         }
+        ensure_builtin_group_in_rules(&mut self.rules);
         if self.subscriptions.is_empty() {
             for ob in &mut self.outbounds {
                 let _ = ob.take_legacy_subscription_id();
@@ -1344,7 +1410,7 @@ impl AppConfig {
         // Validate top-level rules: CANNOT reference any subscription's private child nodes!
         for rule in &self.rules {
             let trimmed = rule.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
+            if trimmed.is_empty() || trimmed.starts_with('#') || is_builtin_group_rule(trimmed) {
                 continue;
             }
             let parts: Vec<&str> = trimmed.split(',').map(|s| s.trim()).collect();
@@ -1784,5 +1850,65 @@ dns:
 
         let cfg_default = AppConfig::default();
         assert!(cfg_default.dns.fake_ip_filter.is_empty());
+    }
+
+    #[test]
+    fn test_builtin_group_rule_migration_dedup_and_validation() {
+        // 1. Legacy config without `BUILTIN-GROUP` gets `BUILTIN-GROUP` auto-prepended at index 0
+        //    to preserve historical "built-in before custom" priority seamlessly.
+        let legacy_yaml = r#"
+inbound:
+  mixed_port: 7890
+outbounds:
+  - type: socks5
+    name: Proxy-A
+    server: 198.51.100.10
+    port: 1080
+rules:
+  - DOMAIN-SUFFIX,example.org,Proxy-A
+  - FINAL,DIRECT
+"#;
+        let parsed = AppConfig::parse_str(legacy_yaml, false).unwrap();
+        assert_eq!(
+            parsed.rules,
+            vec![
+                "BUILTIN-GROUP".to_string(),
+                "DOMAIN-SUFFIX,example.org,Proxy-A".to_string(),
+                "FINAL,DIRECT".to_string(),
+            ]
+        );
+        assert!(parsed.validate().is_ok());
+
+        // 2. Duplicate / lowercase / post-FINAL `BUILTIN-GROUP` entries are canonicalized & kept before FINAL.
+        let mut messy = vec![
+            "DOMAIN,first.example,DIRECT".to_string(),
+            "builtin-group".to_string(),
+            "BUILTIN-GROUP".to_string(),
+            "FINAL,DIRECT".to_string(),
+        ];
+        assert!(ensure_builtin_group_in_rules(&mut messy));
+        assert_eq!(
+            messy,
+            vec![
+                "DOMAIN,first.example,DIRECT".to_string(),
+                "BUILTIN-GROUP".to_string(),
+                "FINAL,DIRECT".to_string(),
+            ]
+        );
+
+        let mut after_final = vec![
+            "DOMAIN,first.example,DIRECT".to_string(),
+            "FINAL,DIRECT".to_string(),
+            "BUILTIN-GROUP".to_string(),
+        ];
+        assert!(ensure_builtin_group_in_rules(&mut after_final));
+        assert_eq!(
+            after_final,
+            vec![
+                "DOMAIN,first.example,DIRECT".to_string(),
+                "BUILTIN-GROUP".to_string(),
+                "FINAL,DIRECT".to_string(),
+            ]
+        );
     }
 }

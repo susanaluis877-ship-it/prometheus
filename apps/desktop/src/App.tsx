@@ -14,6 +14,7 @@ import {
   Cpu,
   Download,
   FlaskConical,
+  GripVertical,
   Layers,
   Monitor,
   Moon,
@@ -249,6 +250,8 @@ interface ProcessTrafficSummary {
   downBps: number;
 }
 
+const BUILTIN_GROUP_RULE_TOKEN = "BUILTIN-GROUP";
+
 interface ParsedTopRule {
   kind: string;
   pattern: string;
@@ -256,9 +259,22 @@ interface ParsedTopRule {
   option?: string;
   noResolve: boolean;
   isFinal: boolean;
+  isBuiltinGroup: boolean;
 }
 
 function parseTopRule(raw: string): ParsedTopRule {
+  const trimmed = raw.trim();
+  if (trimmed.toUpperCase() === BUILTIN_GROUP_RULE_TOKEN) {
+    return {
+      kind: BUILTIN_GROUP_RULE_TOKEN,
+      pattern: "",
+      target: "",
+      option: undefined,
+      noResolve: false,
+      isFinal: false,
+      isBuiltinGroup: true,
+    };
+  }
   const parts = raw.split(",").map((p) => p.trim());
   const rawKind = parts[0] ?? "DOMAIN-SUFFIX";
   const isFinal = rawKind === "FINAL" || rawKind === "MATCH";
@@ -270,6 +286,7 @@ function parseTopRule(raw: string): ParsedTopRule {
       option: undefined,
       noResolve: false,
       isFinal: true,
+      isBuiltinGroup: false,
     };
   }
   const lastLower = parts.length >= 4 ? parts[parts.length - 1].toLowerCase() : "";
@@ -286,10 +303,14 @@ function parseTopRule(raw: string): ParsedTopRule {
     option,
     noResolve,
     isFinal: false,
+    isBuiltinGroup: false,
   };
 }
 
 function formatTopRule(parsed: ParsedTopRule): string {
+  if (parsed.isBuiltinGroup) {
+    return BUILTIN_GROUP_RULE_TOKEN;
+  }
   if (parsed.isFinal) {
     return `FINAL,${parsed.target.trim()}`;
   }
@@ -641,8 +662,11 @@ export default function App() {
   const [subRuleTarget, setSubRuleTarget] = useState("AUTO");
   const [subRuleFailover, setSubRuleFailover] = useState<RuleFailoverPolicy>("reject");
 
-  // Top-Level Rules Sub-Tab (`custom` vs `builtin`), Composer & Collapsible Tester
-  const [rulesSubTab, setRulesSubTab] = useState<"custom" | "builtin">("custom");
+  // Unified Routing Rules Pipeline: expandable Built-in Rules group, pointer drag-and-drop & tester
+  const [builtinGroupExpanded, setBuiltinGroupExpanded] = useState(false);
+  const [dragRuleIdx, setDragRuleIdx] = useState<number | null>(null);
+  const [dragOverSlot, setDragOverSlot] = useState<number | null>(null);
+  const ruleRowRefs = useRef<Map<number, HTMLDivElement>>(new Map());
   const [showRuleTester, setShowRuleTester] = useState(false);
   const [simTarget, setSimTarget] = useState("https://claude.ai");
   const [simProcess, setSimProcess] = useState("");
@@ -1572,10 +1596,12 @@ export default function App() {
     if (!config || !newRuleValue.trim()) return;
     const formatted = `${newRuleKind},${newRuleValue.trim()},${newRuleOutbound}`;
     const rules = [...config.rules];
-    const finalIdx = rules.findIndex(
-      (r) => r.trim().startsWith("FINAL,") || r.trim().startsWith("MATCH,")
-    );
-    if (finalIdx >= 0) rules.splice(finalIdx, 0, formatted);
+    // Insert newly added rules right above BUILTIN-GROUP by default so user rules take priority
+    // over built-in lists immediately; users can drag them below BUILTIN-GROUP anytime.
+    const builtinIdx = rules.findIndex((r) => parseTopRule(r).isBuiltinGroup);
+    const finalIdx = rules.findIndex((r) => parseTopRule(r).isFinal);
+    const insertIdx = builtinIdx >= 0 ? builtinIdx : finalIdx;
+    if (insertIdx >= 0) rules.splice(insertIdx, 0, formatted);
     else rules.push(formatted);
 
     try {
@@ -1610,7 +1636,7 @@ export default function App() {
 
     const remaining = config.rules.filter((r) => {
       const p = parseTopRule(r);
-      if (p.isFinal) return true;
+      if (p.isFinal || p.isBuiltinGroup) return true;
       return !(p.kind === cleanKind && normCmp(p.pattern) === normCmp(cleanPat));
     });
 
@@ -1656,6 +1682,114 @@ export default function App() {
     );
   };
 
+  const handleReorderRule = async (fromIdx: number, insertSlot: number) => {
+    if (!config) return;
+    if (fromIdx < 0 || fromIdx >= config.rules.length) return;
+    if (parseTopRule(config.rules[fromIdx] ?? "").isFinal) return;
+    const finalIdx = config.rules.findIndex((r) => parseTopRule(r).isFinal);
+    const maxSlot = finalIdx >= 0 ? finalIdx : config.rules.length;
+    const clampedSlot = Math.max(0, Math.min(insertSlot, maxSlot));
+    if (clampedSlot === fromIdx || clampedSlot === fromIdx + 1) return;
+
+    const prevConfig = config;
+    const rules = [...config.rules];
+    const [moved] = rules.splice(fromIdx, 1);
+    const insertAt = fromIdx < clampedSlot ? clampedSlot - 1 : clampedSlot;
+    rules.splice(insertAt, 0, moved);
+
+    setEditingRuleIdx(null);
+    setConfig({ ...config, rules });
+    try {
+      setConfig(await api.saveCustomRules(rules));
+    } catch (err: unknown) {
+      setConfig(prevConfig);
+      notify("err", err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  /// Pointer-event drag-and-drop for unified routing rules (WKWebView-safe: avoids HTML5 DnD
+  /// conflicts with Tauri v2's native file-drop interceptor on macOS).
+  const handleStartRuleDrag = (e: React.PointerEvent, fromIdx: number) => {
+    if (e.button !== 0 || !config) return;
+    const parsed = parseTopRule(config.rules[fromIdx] ?? "");
+    if (parsed.isFinal) return;
+
+    e.preventDefault();
+    e.stopPropagation();
+
+    if (editingRuleIdx !== null) {
+      setEditingRuleIdx(null);
+    }
+    if (parsed.isBuiltinGroup && builtinGroupExpanded) {
+      setBuiltinGroupExpanded(false);
+    }
+
+    const finalIdx = config.rules.findIndex((r) => parseTopRule(r).isFinal);
+    const maxSlot = finalIdx >= 0 ? finalIdx : config.rules.length;
+    let activeSlot = fromIdx;
+
+    setDragRuleIdx(fromIdx);
+    setDragOverSlot(fromIdx);
+
+    const prevCursor = document.body.style.cursor;
+    const prevUserSelect = document.body.style.userSelect;
+    document.body.style.cursor = "grabbing";
+    document.body.style.userSelect = "none";
+
+    const computeSlot = (clientY: number): number => {
+      for (let i = 0; i < maxSlot; i++) {
+        const el = ruleRowRefs.current.get(i);
+        if (!el) continue;
+        const rect = el.getBoundingClientRect();
+        if (clientY < rect.top + rect.height / 2) {
+          return i;
+        }
+      }
+      return maxSlot;
+    };
+
+    const cleanup = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onCancel);
+      window.removeEventListener("keydown", onKeyDown);
+      document.body.style.cursor = prevCursor;
+      document.body.style.userSelect = prevUserSelect;
+      setDragRuleIdx(null);
+      setDragOverSlot(null);
+    };
+
+    const onMove = (ev: PointerEvent) => {
+      const nextSlot = computeSlot(ev.clientY);
+      if (nextSlot !== activeSlot) {
+        activeSlot = nextSlot;
+        setDragOverSlot(nextSlot);
+      }
+    };
+
+    const onUp = () => {
+      const finalSlot = activeSlot;
+      cleanup();
+      void handleReorderRule(fromIdx, finalSlot);
+    };
+
+    const onCancel = () => {
+      cleanup();
+    };
+
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        cleanup();
+      }
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onCancel);
+    window.addEventListener("keydown", onKeyDown);
+  };
+
   const handleMoveRule = async (index: number, delta: -1 | 1) => {
     if (!config) return;
     if (parseTopRule(config.rules[index] ?? "").isFinal) return;
@@ -1678,6 +1812,10 @@ export default function App() {
     const raw = config.rules[index];
     if (raw === undefined) return;
     const parsed = parseTopRule(raw);
+    if (parsed.isBuiltinGroup) {
+      setBuiltinGroupExpanded((v) => !v);
+      return;
+    }
     setEditingRuleIdx(index);
     setEditRuleIsFinal(parsed.isFinal);
     setEditRuleKind(parsed.kind);
@@ -1706,6 +1844,7 @@ export default function App() {
       option: editRuleOption,
       noResolve: editRuleNoResolve,
       isFinal: editRuleIsFinal,
+      isBuiltinGroup: false,
     });
     const rules = [...config.rules];
     rules[index] = formatted;
@@ -1725,7 +1864,8 @@ export default function App() {
 
   const handleDeleteRule = async (index: number) => {
     if (!config) return;
-    if (parseTopRule(config.rules[index] ?? "").isFinal) return;
+    const parsed = parseTopRule(config.rules[index] ?? "");
+    if (parsed.isFinal || parsed.isBuiltinGroup) return;
     try {
       setEditingRuleIdx(null);
       setConfig(
@@ -3320,7 +3460,7 @@ export default function App() {
           )}
 
           {/* ==============================================================
-              VIEW 3: TOP-LEVEL ROUTING RULES (Claude Projects / Capabilities Paradigm)
+              VIEW 3: UNIFIED ROUTING RULES PIPELINE (Custom Rules + Built-in Group + Drag-and-Drop)
              ============================================================== */}
           {tab === "rules" && (
             <div className="mx-auto w-full max-w-4xl space-y-4 pt-2">
@@ -3333,28 +3473,6 @@ export default function App() {
                 </div>
 
                 <div className="flex items-center gap-2">
-                  <div className="cl-segmented inline-flex text-xs">
-                    <button
-                      type="button"
-                      data-active={rulesSubTab === "custom"}
-                      onClick={() => setRulesSubTab("custom")}
-                      className="cl-segmented-item whitespace-nowrap px-3.5 py-1.5 font-medium"
-                    >
-                      {fmt(m.rules.tabCustom, { count: config?.rules.length ?? 0 })}
-                    </button>
-                    <button
-                      type="button"
-                      data-active={rulesSubTab === "builtin"}
-                      onClick={() => setRulesSubTab("builtin")}
-                      className="cl-segmented-item whitespace-nowrap px-3.5 py-1.5 font-medium"
-                    >
-                      {fmt(m.rules.tabBuiltin, {
-                        enabled: enabledBuiltinCount,
-                        total: BUILTIN_RULE_ITEMS.length,
-                      })}
-                    </button>
-                  </div>
-
                   <button
                     type="button"
                     onClick={() => setShowRuleTester((v) => !v)}
@@ -3408,193 +3526,11 @@ export default function App() {
                 </form>
               )}
 
-              {rulesSubTab === "builtin" ? (
-                <div className="space-y-3.5">
-                  {/* Quiet Editorial Guardrail Bar (Preserves all essential priority, immutability & zero-DNS-leak hints!) */}
-                  <div
-                    className="cl-well flex items-start gap-2.5 px-4 py-2.5 text-xs leading-relaxed"
-                    style={{ color: "var(--text-secondary)" }}
-                  >
-                    <Shield
-                      className="mt-0.5 h-3.5 w-3.5 shrink-0"
-                      style={{ color: "var(--accent)" }}
-                    />
-                    <div className="min-w-0 flex-1 space-y-0.5">
-                      <div className="flex flex-wrap items-center gap-x-1.5">
-                        <span
-                          className="font-medium"
-                          style={{ color: "var(--text-primary)" }}
-                        >
-                          {m.rules.builtinPriorityTitle}
-                        </span>
-                        <span>·</span>
-                        <span>
-                          {m.rules.builtinImmutablePrefix}{" "}
-                          <code className="font-mono text-[11px]">DIRECT</code>{" "}
-                          {m.rules.builtinOr}{" "}
-                          <code className="font-mono text-[11px]">REJECT</code>
-                        </span>
-                      </div>
-                      <div>
-                        {m.rules.builtinZeroDnsLeakPrefix}
-                        <code className="font-mono text-[11px]">no-resolve</code>
-                        {m.rules.builtinZeroDnsLeakSuffix}
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Cohesive Claude Capabilities Sheet + Integrated Ruleset Status Footer */}
-                  <section className="cl-card divide-y overflow-hidden">
-                    {BUILTIN_RULE_ITEMS.map((item) => {
-                      const enabled = effectiveBuiltinRules[item.key];
-                      const busy = busyAction === `builtin-${item.key}`;
-                      const copy = m.builtinRules[item.key];
-                      return (
-                        <div
-                          key={item.key}
-                          className="flex items-center justify-between gap-4 px-5 py-3.5 transition-colors"
-                          style={{ borderColor: "var(--border-subtle)" }}
-                        >
-                          <div className="min-w-0 flex-1">
-                            <div className="flex items-center gap-2">
-                              <span
-                                className="w-5 shrink-0 font-mono text-[11px] tabular-nums"
-                                style={{ color: "var(--text-muted)" }}
-                              >
-                                0{item.priority}
-                              </span>
-                              <span
-                                className="text-[13.5px] font-medium"
-                                style={{
-                                  color: enabled
-                                    ? "var(--text-primary)"
-                                    : "var(--text-secondary)",
-                                }}
-                              >
-                                {copy.title}
-                              </span>
-                              <span
-                                className="truncate font-mono text-[11px]"
-                                style={{ color: "var(--text-muted)" }}
-                              >
-                                {item.expr}
-                              </span>
-                            </div>
-                            <div
-                              className="mt-0.5 truncate pl-7 text-xs"
-                              style={{ color: "var(--text-secondary)" }}
-                              title={copy.description}
-                            >
-                              {copy.description}
-                            </div>
-                          </div>
-
-                          <div className="flex shrink-0 items-center gap-3">
-                            <span
-                              className={`w-[58px] py-0.5 text-center font-mono text-[10.5px] font-medium ${
-                                item.target === "DIRECT"
-                                  ? "cl-pill-ok"
-                                  : "cl-pill-danger"
-                              }`}
-                              style={{ opacity: enabled ? 1 : 0.55 }}
-                            >
-                              {item.target}
-                            </span>
-
-                            <ClaudeSwitch
-                              checked={enabled}
-                              disabled={busy}
-                              onChange={() => handleToggleBuiltinRule(item.key)}
-                            />
-                          </div>
-                        </div>
-                      );
-                    })}
-
-                    {/* Calm Integrated Ruleset Footer (Matches Overview Telemetry Strip) */}
-                    <div
-                      className="flex flex-wrap items-center justify-between gap-3 px-5 py-2.5 text-[11.5px]"
-                      style={{
-                        backgroundColor: "var(--bg-subtle)",
-                        borderColor: "var(--border-subtle)",
-                        color: "var(--text-secondary)",
-                      }}
-                    >
-                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-                        <span className="font-medium" style={{ color: "var(--text-primary)" }}>
-                          {status?.builtin_ruleset?.source_label
-                            ? localizeDaemonText(status.builtin_ruleset.source_label, locale)
-                            : m.rules.defaultRulesetSource}
-                        </span>
-                        {status?.builtin_ruleset && (
-                          <span
-                            className="font-mono text-[11px] tabular-nums"
-                            style={{ color: "var(--text-muted)" }}
-                          >
-                            {fmt(m.rules.rulesetStats, {
-                              cnDomains: status.builtin_ruleset.geosite_cn_count.toLocaleString(),
-                              cnIps: status.builtin_ruleset.geoip_cn_count.toLocaleString(),
-                              apple: status.builtin_ruleset.apple_cn_count.toLocaleString(),
-                              ads: status.builtin_ruleset.ads_count.toLocaleString(),
-                            })}
-                          </span>
-                        )}
-                        {status?.builtin_ruleset?.updated_at_ms && (
-                          <span
-                            className="font-mono text-[11px]"
-                            style={{ color: "var(--text-muted)" }}
-                          >
-                            · {formatTime24h(status.builtin_ruleset.updated_at_ms)}
-                          </span>
-                        )}
-                      </div>
-
-                      <button
-                        type="button"
-                        disabled={busyAction === "refresh-builtin-db"}
-                        onClick={handleRefreshBuiltinRulesets}
-                        className="cl-btn-secondary inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap px-2.5 py-1 text-[11px] disabled:opacity-50"
-                      >
-                        <RefreshCw
-                          className={`h-3 w-3 ${
-                            busyAction === "refresh-builtin-db" ? "animate-spin" : ""
-                          }`}
-                        />
-                        <span>
-                          {busyAction === "refresh-builtin-db"
-                            ? m.rules.updatingRuleset
-                            : m.rules.updateRuleset}
-                        </span>
-                      </button>
-                    </div>
-                  </section>
-                </div>
-              ) : (
-                <>
-                  {enabledBuiltinCount > 0 && (
-                    <div
-                      className="cl-well flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 text-xs"
-                      style={{ color: "var(--text-secondary)" }}
-                    >
-                      <span>
-                        {fmt(m.rules.builtinEnabledBanner, { count: enabledBuiltinCount })}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => setRulesSubTab("builtin")}
-                        className="shrink-0 font-medium transition hover:opacity-80"
-                        style={{ color: "var(--accent-text)" }}
-                      >
-                        {m.rules.viewBuiltinRules}
-                      </button>
-                    </div>
-                  )}
-
-                  {/* Claude Composer-Style Single Rule Bar */}
-                  <form
-                    onSubmit={handleAddTopRule}
-                    className="cl-composer grid grid-cols-[152px_minmax(0,1fr)_172px_72px] items-center gap-2 p-2 text-xs"
-                  >
+              {/* Claude Composer-Style Single Rule Bar */}
+              <form
+                onSubmit={handleAddTopRule}
+                className="cl-composer grid grid-cols-[152px_minmax(0,1fr)_172px_72px] items-center gap-2 p-2 text-xs"
+              >
                 <select
                   value={newRuleKind}
                   onChange={(e) => setNewRuleKind(e.target.value)}
@@ -3632,16 +3568,17 @@ export default function App() {
                 </button>
               </form>
 
-              {/* Strictly Aligned Tabular Rule Sheet */}
+              {/* Unified Tabular Pipeline Sheet (Custom Rules + Built-in Rules Group + FINAL) */}
               <div className="cl-card overflow-hidden">
                 <div
-                  className="grid grid-cols-[32px_132px_minmax(0,1fr)_172px_92px] items-center gap-3 px-4 py-2 text-[11px] font-medium"
+                  className="grid grid-cols-[20px_28px_132px_minmax(0,1fr)_172px_92px] items-center gap-2.5 px-3.5 py-2 text-[11px] font-medium"
                   style={{
                     backgroundColor: "var(--bg-subtle)",
                     color: "var(--text-secondary)",
                     borderBottom: "1px solid var(--border-subtle)",
                   }}
                 >
+                  <span />
                   <span className="text-right">#</span>
                   <span>{m.rules.colType}</span>
                   <span>{m.rules.colPattern}</span>
@@ -3650,38 +3587,518 @@ export default function App() {
                 </div>
 
                 <div className="divide-y">
-                  {config?.rules.map((rule, idx) => {
-                    const parsed = parseTopRule(rule);
-                    const isEditing = editingRuleIdx === idx;
-                    const nextIsFinal =
-                      idx + 1 < config.rules.length &&
-                      parseTopRule(config.rules[idx + 1]).isFinal;
-                    const canMoveUp = !parsed.isFinal && idx > 0;
-                    const canMoveDown =
-                      !parsed.isFinal &&
-                      idx < config.rules.length - 1 &&
-                      !nextIsFinal;
+                  {(() => {
+                    const rulesList = config?.rules ?? [];
+                    const finalIdx = rulesList.findIndex((r) => parseTopRule(r).isFinal);
+                    const maxSlot = finalIdx >= 0 ? finalIdx : rulesList.length;
+                    const showDropIndicator =
+                      dragRuleIdx !== null &&
+                      dragOverSlot !== null &&
+                      dragOverSlot !== dragRuleIdx &&
+                      dragOverSlot !== dragRuleIdx + 1;
 
-                    if (isEditing) {
+                    return rulesList.map((rule, idx) => {
+                      const parsed = parseTopRule(rule);
+                      const isEditing = editingRuleIdx === idx && !parsed.isBuiltinGroup;
+                      const isDraggingThis = dragRuleIdx === idx;
+                      const showTopIndicator = showDropIndicator && dragOverSlot === idx;
+                      const showBottomIndicator =
+                        showDropIndicator &&
+                        ((finalIdx === -1 &&
+                          idx === rulesList.length - 1 &&
+                          dragOverSlot === maxSlot) ||
+                          (finalIdx >= 0 &&
+                            idx === finalIdx - 1 &&
+                            dragOverSlot === maxSlot));
+
+                      const nextIsFinal =
+                        idx + 1 < rulesList.length &&
+                        parseTopRule(rulesList[idx + 1]).isFinal;
+                      const canMoveUp = !parsed.isFinal && idx > 0;
+                      const canMoveDown =
+                        !parsed.isFinal &&
+                        idx < rulesList.length - 1 &&
+                        !nextIsFinal;
+
+                      const dropIndicatorTop = showTopIndicator && (
+                        <div
+                          className="pointer-events-none absolute inset-x-0 top-0 z-20 flex items-center"
+                          style={{ transform: "translateY(-1px)" }}
+                        >
+                          <span
+                            className="ml-2 h-2 w-2 rounded-full"
+                            style={{ backgroundColor: "var(--accent)" }}
+                          />
+                          <div
+                            className="h-[2px] flex-1"
+                            style={{ backgroundColor: "var(--accent)" }}
+                          />
+                        </div>
+                      );
+
+                      const dropIndicatorBottom = showBottomIndicator && (
+                        <div
+                          className="pointer-events-none absolute inset-x-0 bottom-0 z-20 flex items-center"
+                          style={{ transform: "translateY(1px)" }}
+                        >
+                          <span
+                            className="ml-2 h-2 w-2 rounded-full"
+                            style={{ backgroundColor: "var(--accent)" }}
+                          />
+                          <div
+                            className="h-[2px] flex-1"
+                            style={{ backgroundColor: "var(--accent)" }}
+                          />
+                        </div>
+                      );
+
+                      if (parsed.isBuiltinGroup) {
+                        return (
+                          <div
+                            key="builtin-group-row"
+                            ref={(el) => {
+                              if (el) ruleRowRefs.current.set(idx, el);
+                              else ruleRowRefs.current.delete(idx);
+                            }}
+                            className="relative transition-opacity"
+                            style={{
+                              borderColor: "var(--border-subtle)",
+                              opacity: isDraggingThis ? 0.45 : 1,
+                              backgroundColor: isDraggingThis
+                                ? "var(--accent-soft)"
+                                : builtinGroupExpanded
+                                ? "var(--bg-subtle)"
+                                : "transparent",
+                            }}
+                          >
+                            {dropIndicatorTop}
+
+                            {/* Built-in Group Summary Row (aligned with pipeline columns) */}
+                            <div
+                              onClick={() => setBuiltinGroupExpanded((v) => !v)}
+                              className="group grid cursor-pointer grid-cols-[20px_28px_132px_minmax(0,1fr)_172px_92px] items-center gap-2.5 px-3.5 py-2.5 text-xs transition-colors"
+                            >
+                              <button
+                                type="button"
+                                onPointerDown={(e) => handleStartRuleDrag(e, idx)}
+                                onClick={(e) => e.stopPropagation()}
+                                title={m.rules.dragToReorderTooltip}
+                                className="flex h-6 w-5 touch-none select-none items-center justify-center rounded opacity-45 transition hover:opacity-100 group-hover:opacity-80 cursor-grab active:cursor-grabbing"
+                                style={{
+                                  color: isDraggingThis
+                                    ? "var(--accent)"
+                                    : "var(--text-muted)",
+                                }}
+                              >
+                                <GripVertical className="h-3.5 w-3.5" />
+                              </button>
+
+                              <span
+                                className="text-right font-mono tabular-nums"
+                                style={{ color: "var(--text-muted)" }}
+                              >
+                                {idx + 1}
+                              </span>
+
+                              <div>
+                                <span className="cl-pill-accent inline-flex w-[124px] items-center justify-center gap-1 py-0.5 font-mono text-[10px] font-medium">
+                                  <Shield className="h-3 w-3 shrink-0" />
+                                  <span className="truncate">{m.rules.builtinGroupBadge}</span>
+                                </span>
+                              </div>
+
+                              <div className="flex min-w-0 items-center gap-2">
+                                <span
+                                  className="truncate font-medium"
+                                  style={{ color: "var(--text-primary)" }}
+                                >
+                                  {m.rules.builtinGroupTitle}
+                                </span>
+                                <span
+                                  className="shrink-0 font-mono text-[11px] tabular-nums"
+                                  style={{ color: "var(--text-muted)" }}
+                                >
+                                  {fmt(m.rules.builtinGroupSummary, {
+                                    enabled: enabledBuiltinCount,
+                                    total: BUILTIN_RULE_ITEMS.length,
+                                  })}
+                                </span>
+                              </div>
+
+                              <div className="min-w-0">
+                                <span
+                                  className="cl-pill inline-flex max-w-full items-center gap-1 px-2.5 py-0.5 text-[11px] font-medium transition"
+                                  style={{ color: "var(--text-secondary)" }}
+                                >
+                                  {builtinGroupExpanded ? (
+                                    <ChevronDown className="h-3 w-3 shrink-0" />
+                                  ) : (
+                                    <ChevronRight className="h-3 w-3 shrink-0" />
+                                  )}
+                                  <span className="truncate">
+                                    {builtinGroupExpanded
+                                      ? m.rules.builtinGroupCollapse
+                                      : m.rules.builtinGroupExpand}
+                                  </span>
+                                </span>
+                              </div>
+
+                              <div
+                                className="flex items-center justify-end gap-0.5"
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                <button
+                                  type="button"
+                                  disabled={!canMoveUp}
+                                  onClick={() => handleMoveRule(idx, -1)}
+                                  className="rounded px-1 py-0.5 font-mono opacity-0 transition hover:opacity-100 disabled:pointer-events-none disabled:!opacity-20 group-hover:opacity-65"
+                                  style={{ color: "var(--text-secondary)" }}
+                                  title={m.common.moveUp}
+                                >
+                                  ↑
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={!canMoveDown}
+                                  onClick={() => handleMoveRule(idx, 1)}
+                                  className="rounded px-1 py-0.5 font-mono opacity-0 transition hover:opacity-100 disabled:pointer-events-none disabled:!opacity-20 group-hover:opacity-65"
+                                  style={{ color: "var(--text-secondary)" }}
+                                  title={m.common.moveDown}
+                                >
+                                  ↓
+                                </button>
+                              </div>
+                            </div>
+
+                            {/* Expanded Inline Built-in Rules Sheet */}
+                            {builtinGroupExpanded && (
+                              <div
+                                className="border-t"
+                                style={{
+                                  borderColor: "var(--border-subtle)",
+                                  backgroundColor: "var(--bg-card)",
+                                }}
+                              >
+                                <div
+                                  className="flex items-start gap-2.5 px-5 py-2.5 text-[11.5px] leading-relaxed"
+                                  style={{
+                                    backgroundColor: "var(--bg-subtle)",
+                                    borderBottom: "1px solid var(--border-subtle)",
+                                    color: "var(--text-secondary)",
+                                  }}
+                                >
+                                  <Shield
+                                    className="mt-0.5 h-3.5 w-3.5 shrink-0"
+                                    style={{ color: "var(--accent)" }}
+                                  />
+                                  <div className="min-w-0 flex-1 space-y-0.5">
+                                    <div className="flex flex-wrap items-center gap-x-1.5">
+                                      <span
+                                        className="font-medium"
+                                        style={{ color: "var(--text-primary)" }}
+                                      >
+                                        {m.rules.builtinPriorityTitle}
+                                      </span>
+                                      <span>·</span>
+                                      <span>
+                                        {m.rules.builtinImmutablePrefix}{" "}
+                                        <code className="font-mono text-[11px]">DIRECT</code>{" "}
+                                        {m.rules.builtinOr}{" "}
+                                        <code className="font-mono text-[11px]">REJECT</code>
+                                      </span>
+                                    </div>
+                                    <div>
+                                      {m.rules.builtinZeroDnsLeakPrefix}
+                                      <code className="font-mono text-[11px]">no-resolve</code>
+                                      {m.rules.builtinZeroDnsLeakSuffix}
+                                    </div>
+                                  </div>
+                                </div>
+
+                                <div className="divide-y">
+                                  {BUILTIN_RULE_ITEMS.map((item) => {
+                                    const enabled = effectiveBuiltinRules[item.key];
+                                    const busy = busyAction === `builtin-${item.key}`;
+                                    const copy = m.builtinRules[item.key];
+                                    return (
+                                      <div
+                                        key={item.key}
+                                        className="flex items-center justify-between gap-4 px-5 py-3 transition-colors"
+                                        style={{ borderColor: "var(--border-subtle)" }}
+                                      >
+                                        <div className="min-w-0 flex-1">
+                                          <div className="flex items-center gap-2">
+                                            <span
+                                              className="w-5 shrink-0 font-mono text-[11px] tabular-nums"
+                                              style={{ color: "var(--text-muted)" }}
+                                            >
+                                              0{item.priority}
+                                            </span>
+                                            <span
+                                              className="text-[13px] font-medium"
+                                              style={{
+                                                color: enabled
+                                                  ? "var(--text-primary)"
+                                                  : "var(--text-secondary)",
+                                              }}
+                                            >
+                                              {copy.title}
+                                            </span>
+                                            <span
+                                              className="truncate font-mono text-[11px]"
+                                              style={{ color: "var(--text-muted)" }}
+                                            >
+                                              {item.expr}
+                                            </span>
+                                          </div>
+                                          <div
+                                            className="mt-0.5 truncate pl-7 text-xs"
+                                            style={{ color: "var(--text-secondary)" }}
+                                            title={copy.description}
+                                          >
+                                            {copy.description}
+                                          </div>
+                                        </div>
+
+                                        <div className="flex shrink-0 items-center gap-3">
+                                          <span
+                                            className={`w-[58px] py-0.5 text-center font-mono text-[10.5px] font-medium ${
+                                              item.target === "DIRECT"
+                                                ? "cl-pill-ok"
+                                                : "cl-pill-danger"
+                                            }`}
+                                            style={{ opacity: enabled ? 1 : 0.55 }}
+                                          >
+                                            {item.target}
+                                          </span>
+
+                                          <ClaudeSwitch
+                                            checked={enabled}
+                                            disabled={busy}
+                                            onChange={() => handleToggleBuiltinRule(item.key)}
+                                          />
+                                        </div>
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+
+                                <div
+                                  className="flex flex-wrap items-center justify-between gap-3 border-t px-5 py-2.5 text-[11.5px]"
+                                  style={{
+                                    backgroundColor: "var(--bg-subtle)",
+                                    borderColor: "var(--border-subtle)",
+                                    color: "var(--text-secondary)",
+                                  }}
+                                >
+                                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                                    <span
+                                      className="font-medium"
+                                      style={{ color: "var(--text-primary)" }}
+                                    >
+                                      {status?.builtin_ruleset?.source_label
+                                        ? localizeDaemonText(
+                                            status.builtin_ruleset.source_label,
+                                            locale
+                                          )
+                                        : m.rules.defaultRulesetSource}
+                                    </span>
+                                    {status?.builtin_ruleset && (
+                                      <span
+                                        className="font-mono text-[11px] tabular-nums"
+                                        style={{ color: "var(--text-muted)" }}
+                                      >
+                                        {fmt(m.rules.rulesetStats, {
+                                          cnDomains:
+                                            status.builtin_ruleset.geosite_cn_count.toLocaleString(),
+                                          cnIps:
+                                            status.builtin_ruleset.geoip_cn_count.toLocaleString(),
+                                          apple:
+                                            status.builtin_ruleset.apple_cn_count.toLocaleString(),
+                                          ads: status.builtin_ruleset.ads_count.toLocaleString(),
+                                        })}
+                                      </span>
+                                    )}
+                                    {status?.builtin_ruleset?.updated_at_ms && (
+                                      <span
+                                        className="font-mono text-[11px]"
+                                        style={{ color: "var(--text-muted)" }}
+                                      >
+                                        · {formatTime24h(status.builtin_ruleset.updated_at_ms)}
+                                      </span>
+                                    )}
+                                  </div>
+
+                                  <button
+                                    type="button"
+                                    disabled={busyAction === "refresh-builtin-db"}
+                                    onClick={handleRefreshBuiltinRulesets}
+                                    className="cl-btn-secondary inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap px-2.5 py-1 text-[11px] disabled:opacity-50"
+                                  >
+                                    <RefreshCw
+                                      className={`h-3 w-3 ${
+                                        busyAction === "refresh-builtin-db" ? "animate-spin" : ""
+                                      }`}
+                                    />
+                                    <span>
+                                      {busyAction === "refresh-builtin-db"
+                                        ? m.rules.updatingRuleset
+                                        : m.rules.updateRuleset}
+                                    </span>
+                                  </button>
+                                </div>
+                              </div>
+                            )}
+
+                            {dropIndicatorBottom}
+                          </div>
+                        );
+                      }
+
+                      if (isEditing) {
+                        return (
+                          <div
+                            key={`edit-${idx}`}
+                            ref={(el) => {
+                              if (el) ruleRowRefs.current.set(idx, el);
+                              else ruleRowRefs.current.delete(idx);
+                            }}
+                            className="relative"
+                            style={{ borderColor: "var(--border-subtle)" }}
+                          >
+                            {dropIndicatorTop}
+                            <form
+                              onSubmit={(e) => {
+                                e.preventDefault();
+                                handleSaveEditRule(idx);
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === "Escape") {
+                                  e.preventDefault();
+                                  handleCancelEditRule();
+                                }
+                              }}
+                              className="grid grid-cols-[20px_28px_132px_minmax(0,1fr)_172px_92px] items-center gap-2.5 px-3.5 py-2.5 text-xs"
+                              style={{ backgroundColor: "var(--bg-subtle)" }}
+                            >
+                              <span />
+                              <span
+                                className="text-right font-mono tabular-nums"
+                                style={{ color: "var(--text-muted)" }}
+                              >
+                                {idx + 1}
+                              </span>
+
+                              {editRuleIsFinal ? (
+                                <span className="cl-pill inline-flex w-[124px] items-center justify-center py-1 font-mono text-[10px]">
+                                  FINAL
+                                </span>
+                              ) : (
+                                <select
+                                  value={editRuleKind}
+                                  onChange={(e) => setEditRuleKind(e.target.value)}
+                                  className="cl-select w-full px-2 py-1 font-mono text-[10px]"
+                                >
+                                  <option value="DOMAIN-SUFFIX">DOMAIN-SUFFIX</option>
+                                  <option value="DOMAIN">DOMAIN</option>
+                                  <option value="DOMAIN-KEYWORD">DOMAIN-KEYWORD</option>
+                                  <option value="IP-CIDR">IP-CIDR</option>
+                                  <option value="IP-CIDR6">IP-CIDR6</option>
+                                  <option value="PROCESS-NAME">PROCESS-NAME</option>
+                                  <option value="PROCESS-PATH">PROCESS-PATH</option>
+                                </select>
+                              )}
+
+                              {editRuleIsFinal ? (
+                                <span
+                                  className="truncate text-xs"
+                                  style={{ color: "var(--text-secondary)" }}
+                                >
+                                  {m.rules.finalRuleEditDesc}
+                                </span>
+                              ) : (
+                                <input
+                                  autoFocus
+                                  value={editRulePattern}
+                                  onChange={(e) => setEditRulePattern(e.target.value)}
+                                  placeholder={m.rules.patternInputPlaceholder}
+                                  className="cl-input w-full px-2.5 py-1 font-mono text-xs"
+                                />
+                              )}
+
+                              <select
+                                autoFocus={editRuleIsFinal}
+                                value={editRuleTarget}
+                                onChange={(e) => setEditRuleTarget(e.target.value)}
+                                className="cl-select w-full truncate px-2.5 py-1 font-mono text-xs font-medium"
+                              >
+                                {topLevelTargets.map((t) => (
+                                  <option key={t} value={t}>
+                                    {t}
+                                  </option>
+                                ))}
+                              </select>
+
+                              <div className="flex items-center justify-end gap-1">
+                                <button
+                                  type="submit"
+                                  className="cl-btn-primary rounded-md p-1.5"
+                                  title={m.rules.saveEnterTooltip}
+                                >
+                                  <Check className="h-3.5 w-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={handleCancelEditRule}
+                                  className="cl-btn-secondary rounded-md p-1.5"
+                                  title={m.rules.cancelEscTooltip}
+                                >
+                                  <X className="h-3.5 w-3.5" />
+                                </button>
+                              </div>
+                            </form>
+                            {dropIndicatorBottom}
+                          </div>
+                        );
+                      }
+
                       return (
-                        <form
-                          key={`edit-${idx}`}
-                          onSubmit={(e) => {
-                            e.preventDefault();
-                            handleSaveEditRule(idx);
+                        <div
+                          key={`${idx}-${rule}`}
+                          ref={(el) => {
+                            if (el) ruleRowRefs.current.set(idx, el);
+                            else ruleRowRefs.current.delete(idx);
                           }}
-                          onKeyDown={(e) => {
-                            if (e.key === "Escape") {
-                              e.preventDefault();
-                              handleCancelEditRule();
-                            }
-                          }}
-                          className="grid grid-cols-[32px_132px_minmax(0,1fr)_172px_92px] items-center gap-3 px-4 py-2.5 text-xs"
+                          onDoubleClick={() => handleStartEditRule(idx)}
+                          className="group relative grid grid-cols-[20px_28px_132px_minmax(0,1fr)_172px_92px] items-center gap-2.5 px-3.5 py-2.5 text-xs transition-all"
                           style={{
                             borderColor: "var(--border-subtle)",
-                            backgroundColor: "var(--bg-subtle)",
+                            opacity: isDraggingThis ? 0.45 : 1,
+                            backgroundColor: isDraggingThis
+                              ? "var(--accent-soft)"
+                              : "transparent",
                           }}
                         >
+                          {dropIndicatorTop}
+
+                          {parsed.isFinal ? (
+                            <span />
+                          ) : (
+                            <button
+                              type="button"
+                              onPointerDown={(e) => handleStartRuleDrag(e, idx)}
+                              title={m.rules.dragToReorderTooltip}
+                              className="flex h-6 w-5 touch-none select-none items-center justify-center rounded opacity-35 transition hover:opacity-100 group-hover:opacity-80 cursor-grab active:cursor-grabbing"
+                              style={{
+                                color: isDraggingThis
+                                  ? "var(--accent)"
+                                  : "var(--text-muted)",
+                              }}
+                            >
+                              <GripVertical className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+
                           <span
                             className="text-right font-mono tabular-nums"
                             style={{ color: "var(--text-muted)" }}
@@ -3689,195 +4106,113 @@ export default function App() {
                             {idx + 1}
                           </span>
 
-                          {editRuleIsFinal ? (
-                            <span className="cl-pill inline-flex w-[124px] items-center justify-center py-1 font-mono text-[10px]">
-                              FINAL
+                          <div>
+                            <span className="cl-pill inline-flex w-[124px] items-center justify-center py-0.5 font-mono text-[10px]">
+                              {parsed.kind}
                             </span>
-                          ) : (
-                            <select
-                              value={editRuleKind}
-                              onChange={(e) => setEditRuleKind(e.target.value)}
-                              className="cl-select w-full px-2 py-1 font-mono text-[10px]"
-                            >
-                              <option value="DOMAIN-SUFFIX">DOMAIN-SUFFIX</option>
-                              <option value="DOMAIN">DOMAIN</option>
-                              <option value="DOMAIN-KEYWORD">DOMAIN-KEYWORD</option>
-                              <option value="IP-CIDR">IP-CIDR</option>
-                              <option value="IP-CIDR6">IP-CIDR6</option>
-                              <option value="PROCESS-NAME">PROCESS-NAME</option>
-                              <option value="PROCESS-PATH">PROCESS-PATH</option>
-                            </select>
-                          )}
+                          </div>
 
-                          {editRuleIsFinal ? (
+                          <div className="flex min-w-0 items-center gap-2">
                             <span
-                              className="truncate text-xs"
-                              style={{ color: "var(--text-secondary)" }}
+                              className={`truncate ${
+                                parsed.isFinal ? "font-sans" : "font-mono"
+                              }`}
+                              style={{
+                                color: parsed.isFinal
+                                  ? "var(--text-secondary)"
+                                  : "var(--text-primary)",
+                              }}
                             >
-                              {m.rules.finalRuleEditDesc}
+                              {parsed.isFinal
+                                ? m.rules.finalRuleLabel
+                                : parsed.pattern}
                             </span>
-                          ) : (
-                            <input
-                              autoFocus
-                              value={editRulePattern}
-                              onChange={(e) => setEditRulePattern(e.target.value)}
-                              placeholder={m.rules.patternInputPlaceholder}
-                              className="cl-input w-full px-2.5 py-1 font-mono text-xs"
-                            />
-                          )}
+                            {parsed.noResolve && (
+                              <span
+                                className="cl-pill shrink-0 px-1.5 py-0.5 font-mono text-[10px]"
+                                style={{ color: "var(--text-muted)" }}
+                              >
+                                no-resolve
+                              </span>
+                            )}
+                          </div>
 
-                          <select
-                            autoFocus={editRuleIsFinal}
-                            value={editRuleTarget}
-                            onChange={(e) => setEditRuleTarget(e.target.value)}
-                            className="cl-select w-full truncate px-2.5 py-1 font-mono text-xs font-medium"
-                          >
-                            {topLevelTargets.map((t) => (
-                              <option key={t} value={t}>
-                                {t}
-                              </option>
-                            ))}
-                          </select>
-
-                          <div className="flex items-center justify-end gap-1">
-                            <button
-                              type="submit"
-                              className="cl-btn-primary rounded-md p-1.5"
-                              title={m.rules.saveEnterTooltip}
-                            >
-                              <Check className="h-3.5 w-3.5" />
-                            </button>
+                          <div className="min-w-0">
                             <button
                               type="button"
-                              onClick={handleCancelEditRule}
-                              className="cl-btn-secondary rounded-md p-1.5"
-                              title={m.rules.cancelEscTooltip}
+                              onClick={() => handleStartEditRule(idx)}
+                              title={m.rules.clickToEditTooltip}
+                              className={`inline-flex max-w-full items-center truncate px-2.5 py-0.5 font-mono text-[11px] font-medium transition hover:opacity-80 ${
+                                parsed.target === "DIRECT"
+                                  ? "cl-pill-ok"
+                                  : parsed.target === "REJECT"
+                                  ? "cl-pill-danger"
+                                  : "cl-pill-accent"
+                              }`}
                             >
-                              <X className="h-3.5 w-3.5" />
+                              <span className="truncate">{parsed.target}</span>
                             </button>
                           </div>
-                        </form>
-                      );
-                    }
 
-                    return (
-                      <div
-                        key={`${idx}-${rule}`}
-                        onDoubleClick={() => handleStartEditRule(idx)}
-                        className="group grid grid-cols-[32px_132px_minmax(0,1fr)_172px_92px] items-center gap-3 px-4 py-2.5 text-xs transition-colors"
-                        style={{ borderColor: "var(--border-subtle)" }}
-                      >
-                        <span
-                          className="text-right font-mono tabular-nums"
-                          style={{ color: "var(--text-muted)" }}
-                        >
-                          {idx + 1}
-                        </span>
-
-                        <div>
-                          <span className="cl-pill inline-flex w-[124px] items-center justify-center py-0.5 font-mono text-[10px]">
-                            {parsed.kind}
-                          </span>
-                        </div>
-
-                        <div className="flex min-w-0 items-center gap-2">
-                          <span
-                            className={`truncate ${
-                              parsed.isFinal ? "font-sans" : "font-mono"
-                            }`}
-                            style={{
-                              color: parsed.isFinal
-                                ? "var(--text-secondary)"
-                                : "var(--text-primary)",
-                            }}
-                          >
-                            {parsed.isFinal
-                              ? m.rules.finalRuleLabel
-                              : parsed.pattern}
-                          </span>
-                          {parsed.noResolve && (
-                            <span
-                              className="cl-pill shrink-0 px-1.5 py-0.5 font-mono text-[10px]"
-                              style={{ color: "var(--text-muted)" }}
+                          <div className="flex items-center justify-end gap-0.5">
+                            <button
+                              type="button"
+                              onClick={() => handleStartEditRule(idx)}
+                              className={`rounded p-1 transition hover:opacity-100 ${
+                                parsed.isFinal
+                                  ? "opacity-65"
+                                  : "opacity-0 group-hover:opacity-65"
+                              }`}
+                              style={{ color: "var(--text-secondary)" }}
+                              title={
+                                parsed.isFinal
+                                  ? m.rules.editFinalTooltip
+                                  : m.rules.editRuleTooltip
+                              }
                             >
-                              no-resolve
-                            </span>
-                          )}
-                        </div>
+                              <Pencil className="h-3.5 w-3.5" />
+                            </button>
 
-                        <div className="min-w-0">
-                          <button
-                            type="button"
-                            onClick={() => handleStartEditRule(idx)}
-                            title={m.rules.clickToEditTooltip}
-                            className={`inline-flex max-w-full items-center truncate px-2.5 py-0.5 font-mono text-[11px] font-medium transition hover:opacity-80 ${
-                              parsed.target === "DIRECT"
-                                ? "cl-pill-ok"
-                                : parsed.target === "REJECT"
-                                ? "cl-pill-danger"
-                                : "cl-pill-accent"
-                            }`}
-                          >
-                            <span className="truncate">{parsed.target}</span>
-                          </button>
-                        </div>
+                            {!parsed.isFinal && (
+                              <>
+                                <button
+                                  type="button"
+                                  disabled={!canMoveUp}
+                                  onClick={() => handleMoveRule(idx, -1)}
+                                  className="rounded px-1 py-0.5 font-mono opacity-0 transition hover:opacity-100 disabled:pointer-events-none disabled:!opacity-20 group-hover:opacity-65"
+                                  style={{ color: "var(--text-secondary)" }}
+                                  title={m.common.moveUp}
+                                >
+                                  ↑
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={!canMoveDown}
+                                  onClick={() => handleMoveRule(idx, 1)}
+                                  className="rounded px-1 py-0.5 font-mono opacity-0 transition hover:opacity-100 disabled:pointer-events-none disabled:!opacity-20 group-hover:opacity-65"
+                                  style={{ color: "var(--text-secondary)" }}
+                                  title={m.common.moveDown}
+                                >
+                                  ↓
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteRule(idx)}
+                                  className="rounded p-1 opacity-0 transition hover:!opacity-100 group-hover:opacity-65"
+                                  style={{ color: "var(--danger-text)" }}
+                                  title={m.common.delete}
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
+                              </>
+                            )}
+                          </div>
 
-                        <div className="flex items-center justify-end gap-0.5">
-                          <button
-                            type="button"
-                            onClick={() => handleStartEditRule(idx)}
-                            className={`rounded p-1 transition hover:opacity-100 ${
-                              parsed.isFinal
-                                ? "opacity-65"
-                                : "opacity-0 group-hover:opacity-65"
-                            }`}
-                            style={{ color: "var(--text-secondary)" }}
-                            title={
-                              parsed.isFinal
-                                ? m.rules.editFinalTooltip
-                                : m.rules.editRuleTooltip
-                            }
-                          >
-                            <Pencil className="h-3.5 w-3.5" />
-                          </button>
-
-                          {!parsed.isFinal && (
-                            <>
-                              <button
-                                type="button"
-                                disabled={!canMoveUp}
-                                onClick={() => handleMoveRule(idx, -1)}
-                                className="rounded px-1 py-0.5 font-mono opacity-0 transition hover:opacity-100 disabled:pointer-events-none disabled:!opacity-20 group-hover:opacity-65"
-                                style={{ color: "var(--text-secondary)" }}
-                                title={m.common.moveUp}
-                              >
-                                ↑
-                              </button>
-                              <button
-                                type="button"
-                                disabled={!canMoveDown}
-                                onClick={() => handleMoveRule(idx, 1)}
-                                className="rounded px-1 py-0.5 font-mono opacity-0 transition hover:opacity-100 disabled:pointer-events-none disabled:!opacity-20 group-hover:opacity-65"
-                                style={{ color: "var(--text-secondary)" }}
-                                title={m.common.moveDown}
-                              >
-                                ↓
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => handleDeleteRule(idx)}
-                                className="rounded p-1 opacity-0 transition hover:!opacity-100 group-hover:opacity-65"
-                                style={{ color: "var(--danger-text)" }}
-                                title={m.common.delete}
-                              >
-                                <Trash2 className="h-3.5 w-3.5" />
-                              </button>
-                            </>
-                          )}
+                          {dropIndicatorBottom}
                         </div>
-                      </div>
-                    );
-                  })}
+                      );
+                    });
+                  })()}
                 </div>
               </div>
 
@@ -3901,8 +4236,6 @@ export default function App() {
                   </p>
                 );
               })()}
-                </>
-              )}
             </div>
           )}
 
@@ -6831,7 +7164,7 @@ function SettingsModal({
                     color: "var(--text-secondary)",
                   }}
                 >
-                  v{updateInfo?.current_version ?? "0.1.0-beta.24"}
+                  v{updateInfo?.current_version ?? "0.1.0-beta.25"}
                 </span>
                 {checkedUpToDate && !updateInfo?.has_update && (
                   <span className="text-[11px]" style={{ color: "var(--ok-text)" }}>

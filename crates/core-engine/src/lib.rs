@@ -609,15 +609,17 @@ impl Engine {
     }
 
     /// Atomically updates ONLY user custom top-level `rules` on the authoritative `AppConfig`,
-    /// guaranteeing zero accidental loss of `outbounds` or `subscriptions`!
-    pub async fn set_custom_rules(self: &Arc<Self>, rules: Vec<String>) -> Result<AppConfig> {
+    /// guaranteeing zero accidental loss of `outbounds`, `subscriptions`, or `BUILTIN-GROUP`!
+    pub async fn set_custom_rules(self: &Arc<Self>, mut rules: Vec<String>) -> Result<AppConfig> {
+        core_config::ensure_builtin_group_in_rules(&mut rules);
         let mut cfg = self.get_config();
         cfg.rules = rules;
         self.update_config(cfg.clone()).await?;
         Ok(cfg)
     }
 
-    pub async fn apply_config_in_memory(self: &Arc<Self>, new_cfg: AppConfig) -> Result<()> {
+    pub async fn apply_config_in_memory(self: &Arc<Self>, mut new_cfg: AppConfig) -> Result<()> {
+        core_config::ensure_builtin_group_in_rules(&mut new_cfg.rules);
         new_cfg.validate()?;
         let port_changed = {
             let old = self.config.read();
@@ -2321,11 +2323,15 @@ fn sanitize_top_level_rules(cfg: &mut AppConfig) {
         }
     }
 
-    let mut cleaned = Vec::with_capacity(cfg.rules.len());
+    let mut cleaned = Vec::with_capacity(cfg.rules.len() + 1);
     for rule in &cfg.rules {
         let trimmed = rule.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             cleaned.push(rule.clone());
+            continue;
+        }
+        if core_config::is_builtin_group_rule(trimmed) {
+            cleaned.push(core_config::BUILTIN_RULES_GROUP_TOKEN.to_string());
             continue;
         }
         let parts: Vec<&str> = trimmed.split(',').map(str::trim).collect();
@@ -2351,6 +2357,7 @@ fn sanitize_top_level_rules(cfg: &mut AppConfig) {
     {
         cleaned.push("FINAL,DIRECT".to_string());
     }
+    core_config::ensure_builtin_group_in_rules(&mut cleaned);
     cfg.rules = cleaned;
 }
 

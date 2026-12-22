@@ -262,9 +262,8 @@ export const zhCN = {
   },
   rules: {
     title: "分流规则",
-    subtitle: "匹配顺序：本机回环 → 内置规则 → 自定义规则 → 兜底路由",
-    tabCustom: "自定义规则 ({count})",
-    tabBuiltin: "内置规则 ({enabled}/{total})",
+    subtitle:
+      "从上到下顺序匹配（本机回环始终最先保护）· 拖拽左侧把手可调整自定义规则与内置规则组的优先级",
     hideSimulator: "收起模拟",
     simulator: "模拟测试",
     simTargetPlaceholder:
@@ -272,19 +271,23 @@ export const zhCN = {
     simProcessPlaceholder: "进程名 (可选)",
     runTest: "运行测试",
     matchedPrefix: "命中 {rule} →",
-    builtinPriorityTitle: "优先级高于「自定义规则」",
-    builtinImmutablePrefix: "系统预置项仅支持开关切换、不可删除，目标出口严格限定为",
+    builtinGroupBadge: "内置规则组",
+    builtinGroupTitle: "系统内置分流规则组",
+    builtinGroupSummary: "已启用 {enabled}/{total} 项",
+    builtinGroupExpand: "展开配置",
+    builtinGroupCollapse: "收起",
+    dragToReorderTooltip: "按住拖拽调整优先级",
+    builtinPriorityTitle: "可拖拽调整优先级",
+    builtinImmutablePrefix:
+      "排在此组上方的自定义规则将优先覆盖内置规则；内置项目标严格限定为",
     builtinOr: "或",
     builtinZeroDnsLeakPrefix: "零 DNS 泄漏 (",
     builtinZeroDnsLeakSuffix:
-      ")：仅明确归属中国大陆的域名与纯 IP 走直连；归属不明的目标绝不发起本地 DNS 解析，直接交由自定义规则处理。",
+      ")：仅明确归属中国大陆的域名与纯 IP 走直连；归属不明的目标绝不发起本地 DNS 解析，继续交由下方规则处理。",
     defaultRulesetSource: "Loyalsoldier 权威防污染库",
     rulesetStats: "CN 域名 {cnDomains} · CN 网段 {cnIps} · Apple {apple} · 广告 {ads}",
     updatingRuleset: "校验更新中...",
     updateRuleset: "更新规则库",
-    builtinEnabledBanner:
-      "已启用 {count} 条高优先级内置规则 · 未命中流量按下方自定义规则顺序匹配",
-    viewBuiltinRules: "查看内置规则 →",
     addRulePlaceholder: "输入域名、CIDR 网段或本地进程名，回车即可添加...",
     colType: "规则类型",
     colPattern: "匹配内容",

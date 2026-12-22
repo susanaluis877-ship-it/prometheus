@@ -273,9 +273,8 @@ export const en: Messages = {
   },
   rules: {
     title: "Routing Rules",
-    subtitle: "Evaluation order: Loopback → Built-in Rules → Custom Rules → Final Fallback",
-    tabCustom: "Custom ({count})",
-    tabBuiltin: "Built-in ({enabled}/{total})",
+    subtitle:
+      "Evaluated top-to-bottom (loopback is always protected first) · Drag handles to reorder custom rules and the Built-in Rules group",
     hideSimulator: "Hide Tester",
     simulator: "Rule Tester",
     simTargetPlaceholder:
@@ -283,20 +282,23 @@ export const en: Messages = {
     simProcessPlaceholder: "Process (optional)",
     runTest: "Test",
     matchedPrefix: "Matched {rule} →",
-    builtinPriorityTitle: "Higher priority than Custom Rules",
+    builtinGroupBadge: "BUILTIN GROUP",
+    builtinGroupTitle: "Built-in Routing Rules",
+    builtinGroupSummary: "{enabled}/{total} enabled",
+    builtinGroupExpand: "Expand",
+    builtinGroupCollapse: "Collapse",
+    dragToReorderTooltip: "Drag to reorder priority",
+    builtinPriorityTitle: "Reorderable Priority Group",
     builtinImmutablePrefix:
-      "System presets can be toggled on or off but cannot be removed; targets are strictly limited to",
+      "Custom rules placed above this group override built-in rules; preset targets are strictly limited to",
     builtinOr: "or",
     builtinZeroDnsLeakPrefix: "Zero DNS leak (",
     builtinZeroDnsLeakSuffix:
-      "): only domains and raw IPs definitively belonging to Mainland China bypass the proxy; unknown targets never trigger local DNS resolution and pass through to Custom Rules.",
+      "): only domains and raw IPs definitively belonging to Mainland China bypass the proxy; unknown targets never trigger local DNS resolution and continue to rules below.",
     defaultRulesetSource: "Loyalsoldier Curated Ruleset",
     rulesetStats: "CN Domains {cnDomains} · CN CIDRs {cnIps} · Apple {apple} · Ads {ads}",
     updatingRuleset: "Updating...",
     updateRuleset: "Update Rulesets",
-    builtinEnabledBanner:
-      "{count} high-priority built-in rules enabled · Unmatched traffic evaluates Custom Rules below in order",
-    viewBuiltinRules: "View built-in rules →",
     addRulePlaceholder: "Enter domain, CIDR, or process name and press Enter...",
     colType: "Type",
     colPattern: "Pattern",
