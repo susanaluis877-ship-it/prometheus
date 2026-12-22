@@ -426,11 +426,16 @@ impl Engine {
                 // Detect Wi-Fi / corporate office <-> home IP roam (or periodic 30s VPN DNS refresh)
                 if tick % 20 == 0 && eng._watcher.lock().is_some() && !eng.is_standby() {
                     let cur_ip = eng.dialer.current_bound_ipv4();
-                    if cur_ip != prev_phys_ip || tick % 120 == 0 {
+                    let ip_changed = cur_ip != prev_phys_ip;
+                    if ip_changed || tick % 120 == 0 {
                         prev_phys_ip = cur_ip;
-                        let eng_dns = eng.clone();
+                        let eng_net = eng.clone();
                         tokio::task::spawn_blocking(move || {
-                            eng_dns.refresh_system_dns();
+                            if ip_changed {
+                                let phys = eng_net.dialer.current_interface();
+                                eng_net.net_mgr.rebind_tun_gateway_if_changed(phys.as_ref());
+                            }
+                            eng_net.refresh_system_dns();
                         });
                     }
                 }

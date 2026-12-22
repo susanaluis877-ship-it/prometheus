@@ -29,6 +29,19 @@ const BYPASS_DOMAINS: &[&str] = &[
     "172.16.0.0/12",
 ];
 
+/// Standard RFC1918 LAN prefixes bypassed around the macOS TUN `/1` catch-all routes via the
+/// physical gateway (`route -n add -net <cidr> <gw>`, never `route change`).
+///
+/// - Prevents macOS background LAN/BLE-AirPlay probes (e.g. `AirPlayXPCHelper` probing cached
+///   `192.168.x.x:7000` peers from other Wi-Fi networks) from entering `utun` and polluting
+///   Activity logs with 10s timeouts.
+/// - Keeps local LAN devices directly on the kernel stack with zero TUN overhead, while more
+///   specific local `/24`, VM `bridge100`, or corporate VPN routes always win via longest-prefix
+///   match and are never overwritten.
+/// - Intentionally omits `10.0.0.0/8` so corporate split-tunnel VPNs dynamically attaching `10/8`
+///   never collide with our LAN bypass.
+const TUN_LAN_BYPASS_CIDRS: &[&str] = &["192.168.0.0/16", "172.16.0.0/12"];
+
 #[derive(Debug, Clone)]
 struct SavedDnsState {
     service: String,
@@ -61,6 +74,7 @@ struct ActiveTunRouteState {
     phys_if_name: Option<String>,
     phys_gateway: Option<Ipv4Addr>,
     added_bypass_ips: HashSet<Ipv4Addr>,
+    added_bypass_nets: Vec<String>,
 }
 
 pub struct MacosNetManager {
@@ -201,9 +215,12 @@ impl MacosNetManager {
         ensure_macos_ifscope_routes(&phys_name, phys_gw_v4.map(IpAddr::V4));
 
         // 3. Install explicit `/32` direct gateway host bypass routes for configured IPv4 proxy
-        //    nodes & bootstrap DNS servers so upstream proxy traffic can never loop into `utun`.
+        //    nodes & bootstrap DNS servers, plus RFC1918 LAN bypass prefixes (`192.168.0.0/16`,
+        //    `172.16.0.0/12`) so upstream proxy traffic can never loop and macOS LAN/AirPlay
+        //    probes bypass `utun` without overwriting any existing VPN/VM routes.
         let fake_net: Option<Ipv4Net> = fake_ip_cidr.parse().ok();
         let mut added_bypass_ips = HashSet::new();
+        let mut added_bypass_nets = Vec::new();
         if let Some(gw_v4) = phys_gw_v4 {
             let gw_str = gw_v4.to_string();
             for &ip in bypass_ips {
@@ -211,6 +228,14 @@ impl MacosNetManager {
                     let ip_str = ip.to_string();
                     if run_cmd("route", &["-n", "add", "-host", &ip_str, &gw_str]).is_ok() {
                         added_bypass_ips.insert(ip);
+                    }
+                }
+            }
+            for &cidr in TUN_LAN_BYPASS_CIDRS {
+                if is_eligible_lan_bypass_cidr(cidr, fake_net) {
+                    // Strictly `add` (never `change`) so existing VPN / VM routes are untouched.
+                    if run_cmd("route", &["-n", "add", "-net", cidr, &gw_str]).is_ok() {
+                        added_bypass_nets.push(cidr.to_string());
                     }
                 }
             }
@@ -250,12 +275,13 @@ impl MacosNetManager {
         flush_macos_dns_cache();
 
         info!(
-            "TUN 路由与 Fake-IP DNS ({}) 已就绪: TUN={}, 物理出口={} (网关={:?}, 节点直连旁路={} 条, 已关闭 IPv6 服务={} 个, 主服务='{}')",
+            "TUN 路由与 Fake-IP DNS ({}) 已就绪: TUN={}, 物理出口={} (网关={:?}, 节点直连旁路={} 条, 局域网旁路={} 条, 已关闭 IPv6 服务={} 个, 主服务='{}')",
             fake_dns_ip,
             tun_if_name,
             phys_name,
             phys_gw_v4,
             added_bypass_ips.len(),
+            added_bypass_nets.len(),
             disabled_v6_count,
             service
         );
@@ -267,9 +293,89 @@ impl MacosNetManager {
             phys_if_name: Some(phys_name),
             phys_gateway: phys_gw_v4,
             added_bypass_ips,
+            added_bypass_nets,
         });
 
         Ok(())
+    }
+
+    /// Rebinds active TUN direct bypass routes (host `/32` bypasses, RFC1918 LAN bypasses, and
+    /// `-ifscope` routes) whenever the host roams to a different Wi-Fi / gateway while TUN stays on.
+    pub fn rebind_tun_gateway_if_changed(&self, phys_if: Option<&PhysicalInterface>) {
+        if !Self::is_root() {
+            return;
+        }
+        let mut guard = self.tun_routes.lock();
+        let Some(ref mut state) = *guard else {
+            return;
+        };
+        let resolved_phys = phys_if.cloned().or_else(detect_macos_default_interface);
+        let new_if_name = resolved_phys.as_ref().map(|p| p.name.clone());
+        let new_gw_v4 = resolved_phys
+            .as_ref()
+            .and_then(|p| p.gateway)
+            .and_then(|ip| match ip {
+                IpAddr::V4(v4) => Some(v4),
+                IpAddr::V6(_) => None,
+            });
+        let Some(new_gw) = new_gw_v4 else {
+            return;
+        };
+        if state.phys_gateway == Some(new_gw) && state.phys_if_name == new_if_name {
+            return;
+        }
+
+        if let Some(old_gw) = state.phys_gateway {
+            let old_gw_str = old_gw.to_string();
+            for ip in &state.added_bypass_ips {
+                let ip_str = ip.to_string();
+                let _ = run_cmd("route", &["-n", "delete", "-host", &ip_str, &old_gw_str]);
+            }
+            for cidr in &state.added_bypass_nets {
+                let _ = run_cmd("route", &["-n", "delete", "-net", cidr, &old_gw_str]);
+            }
+            if let Some(ref old_if) = state.phys_if_name {
+                for split in ["0.0.0.0/1", "128.0.0.0/1"] {
+                    let _ = run_cmd(
+                        "route",
+                        &["-n", "delete", "-net", "-ifscope", old_if, split, &old_gw_str],
+                    );
+                }
+            }
+        }
+
+        let fake_net: Option<Ipv4Net> = state.fake_ip_cidr.parse().ok();
+        let new_gw_str = new_gw.to_string();
+        let prev_ips: Vec<Ipv4Addr> = state.added_bypass_ips.drain().collect();
+        for ip in prev_ips {
+            if is_eligible_public_bypass_ipv4(ip, fake_net) {
+                let ip_str = ip.to_string();
+                if run_cmd("route", &["-n", "add", "-host", &ip_str, &new_gw_str]).is_ok() {
+                    state.added_bypass_ips.insert(ip);
+                }
+            }
+        }
+        state.added_bypass_nets.clear();
+        for &cidr in TUN_LAN_BYPASS_CIDRS {
+            if is_eligible_lan_bypass_cidr(cidr, fake_net)
+                && run_cmd("route", &["-n", "add", "-net", cidr, &new_gw_str]).is_ok()
+            {
+                state.added_bypass_nets.push(cidr.to_string());
+            }
+        }
+
+        if let Some(ref if_name) = new_if_name {
+            ensure_macos_ifscope_routes(if_name, Some(IpAddr::V4(new_gw)));
+        }
+        info!(
+            "检测到物理网络网关切换 ({:?} -> {}), 已刷新 TUN 旁路路由 (节点={} 条, 局域网={} 条)",
+            state.phys_gateway,
+            new_gw,
+            state.added_bypass_ips.len(),
+            state.added_bypass_nets.len()
+        );
+        state.phys_if_name = new_if_name;
+        state.phys_gateway = Some(new_gw);
     }
 
     /// Synchronizes `/32` direct gateway bypass routes when nodes or subscriptions are added/updated
@@ -326,6 +432,9 @@ impl MacosNetManager {
                 for ip in &state.added_bypass_ips {
                     let ip_str = ip.to_string();
                     let _ = run_cmd("route", &["-n", "delete", "-host", &ip_str, &gw_str]);
+                }
+                for cidr in &state.added_bypass_nets {
+                    let _ = run_cmd("route", &["-n", "delete", "-net", cidr, &gw_str]);
                 }
                 if let Some(ref phys_name) = state.phys_if_name {
                     for split in ["0.0.0.0/1", "128.0.0.0/1"] {
@@ -792,6 +901,18 @@ fn is_eligible_public_bypass_ipv4(ip: Ipv4Addr, fake_net: Option<Ipv4Net>) -> bo
     true
 }
 
+fn is_eligible_lan_bypass_cidr(cidr: &str, fake_net: Option<Ipv4Net>) -> bool {
+    let Ok(net) = cidr.parse::<Ipv4Net>() else {
+        return false;
+    };
+    if let Some(fnet) = fake_net {
+        if net.contains(&fnet.network()) || fnet.contains(&net.network()) {
+            return false;
+        }
+    }
+    true
+}
+
 fn get_current_dns_servers(service: &str) -> Result<Vec<String>> {
     let out = Command::new("networksetup")
         .args(["-getdnsservers", service])
@@ -1028,7 +1149,7 @@ mod tests {
     fn test_public_bypass_ipv4_filter() {
         let fake_net: Option<Ipv4Net> = Some("198.18.0.0/15".parse().unwrap());
         assert!(is_eligible_public_bypass_ipv4(
-            Ipv4Addr::new(23, 246, 152, 41),
+            Ipv4Addr::new(203, 0, 113, 41),
             fake_net
         ));
         assert!(is_eligible_public_bypass_ipv4(
@@ -1054,6 +1175,25 @@ mod tests {
         assert!(!is_eligible_public_bypass_ipv4(
             Ipv4Addr::new(198, 19, 12, 34),
             fake_net
+        ));
+    }
+
+    #[test]
+    fn test_lan_bypass_cidr_eligibility_avoids_fake_ip_overlap() {
+        let default_fake: Option<Ipv4Net> = Some("198.18.0.0/15".parse().unwrap());
+        assert!(is_eligible_lan_bypass_cidr("192.168.0.0/16", default_fake));
+        assert!(is_eligible_lan_bypass_cidr("172.16.0.0/12", default_fake));
+        assert!(!is_eligible_lan_bypass_cidr("not-a-cidr", default_fake));
+
+        // If user customized Fake-IP inside 192.168.0.0/16, must NOT bypass 192.168.0.0/16!
+        let overlapping_fake: Option<Ipv4Net> = Some("192.168.250.0/24".parse().unwrap());
+        assert!(!is_eligible_lan_bypass_cidr(
+            "192.168.0.0/16",
+            overlapping_fake
+        ));
+        assert!(is_eligible_lan_bypass_cidr(
+            "172.16.0.0/12",
+            overlapping_fake
         ));
     }
 

@@ -73,7 +73,7 @@ import type {
 } from "./types";
 
 type NavTab = "overview" | "outbounds" | "rules" | "activity";
-type ConnStatusFilter = "all" | "active" | "closed" | "failed";
+type ConnStatusFilter = "all" | "active" | "closed" | "rejected" | "failed";
 type ThemeMode = "light" | "dark" | "system";
 type SelectedPeer = { kind: "sub"; id: string } | { kind: "node"; name: string };
 
@@ -440,9 +440,9 @@ function getConnectionStatusMeta(
     case "rejected":
       return {
         label: st.rejected,
-        dotColor: "var(--danger-text)",
-        textColor: "var(--danger-text)",
-        pillClass: "cl-pill-danger",
+        dotColor: "#d97706",
+        textColor: "#b45309",
+        pillClass: "cl-pill",
         pulse: false,
       };
     case "error":
@@ -1101,13 +1101,15 @@ export default function App() {
   const connCounts = useMemo(() => {
     let active = 0;
     let closed = 0;
+    let rejected = 0;
     let failed = 0;
     for (const c of processScopedConnections) {
       if (isConnectionLive(c.status)) active += 1;
-      else if (c.status === "error" || c.status === "rejected") failed += 1;
+      else if (c.status === "rejected") rejected += 1;
+      else if (c.status === "error") failed += 1;
       else closed += 1;
     }
-    return { all: processScopedConnections.length, active, closed, failed };
+    return { all: processScopedConnections.length, active, closed, rejected, failed };
   }, [processScopedConnections]);
 
   const filteredConnections = useMemo(() => {
@@ -1115,13 +1117,8 @@ export default function App() {
     return processScopedConnections.filter((c) => {
       if (connStatusFilter === "active" && !isConnectionLive(c.status)) return false;
       if (connStatusFilter === "closed" && c.status !== "closed") return false;
-      if (
-        connStatusFilter === "failed" &&
-        c.status !== "error" &&
-        c.status !== "rejected"
-      ) {
-        return false;
-      }
+      if (connStatusFilter === "rejected" && c.status !== "rejected") return false;
+      if (connStatusFilter === "failed" && c.status !== "error") return false;
       if (!q) return true;
       return (
         c.destination.toLowerCase().includes(q) ||
@@ -4285,6 +4282,11 @@ export default function App() {
                         { id: "all", label: m.activity.filterAll, count: connCounts.all },
                         { id: "active", label: m.activity.filterActive, count: connCounts.active },
                         { id: "closed", label: m.activity.filterClosed, count: connCounts.closed },
+                        {
+                          id: "rejected",
+                          label: m.activity.filterRejected,
+                          count: connCounts.rejected,
+                        },
                         { id: "failed", label: m.activity.filterFailed, count: connCounts.failed },
                       ] as const
                     ).map((opt) => {
@@ -4311,6 +4313,8 @@ export default function App() {
                                 color:
                                   opt.id === "active" && opt.count > 0
                                     ? "var(--ok-text)"
+                                    : opt.id === "rejected" && opt.count > 0
+                                    ? "#b45309"
                                     : opt.id === "failed" && opt.count > 0
                                     ? "var(--danger-text)"
                                     : "var(--text-muted)",
@@ -5022,6 +5026,10 @@ export default function App() {
                               ? fmt(m.activity.emptyProcessActive, {
                                   name: selectedProcessSummary.label,
                                 })
+                              : connStatusFilter === "rejected"
+                              ? fmt(m.activity.emptyProcessRejected, {
+                                  name: selectedProcessSummary.label,
+                                })
                               : connStatusFilter === "failed"
                               ? fmt(m.activity.emptyProcessFailed, {
                                   name: selectedProcessSummary.label,
@@ -5031,6 +5039,8 @@ export default function App() {
                                 })
                             : connStatusFilter === "active"
                             ? m.activity.emptyActive
+                            : connStatusFilter === "rejected"
+                            ? m.activity.emptyRejected
                             : connStatusFilter === "failed"
                             ? m.activity.emptyFailed
                             : m.activity.emptyAll}
@@ -6685,8 +6695,10 @@ function ConnectionRuleDrawer({
                       className="cl-well mt-2.5 break-all px-2.5 py-2 text-[11px] leading-relaxed"
                       style={{
                         color:
-                          conn.status === "error" || conn.status === "rejected"
+                          conn.status === "error"
                             ? "var(--danger-text)"
+                            : conn.status === "rejected"
+                            ? "#b45309"
                             : "var(--text-secondary)",
                       }}
                     >
@@ -7164,7 +7176,7 @@ function SettingsModal({
                     color: "var(--text-secondary)",
                   }}
                 >
-                  v{updateInfo?.current_version ?? "0.1.0-beta.25"}
+                  v{updateInfo?.current_version ?? "0.1.0-beta.26"}
                 </span>
                 {checkedUpToDate && !updateInfo?.has_update && (
                   <span className="text-[11px]" style={{ color: "var(--ok-text)" }}>
