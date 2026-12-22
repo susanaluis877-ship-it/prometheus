@@ -31,10 +31,27 @@ const FOREIGN_DOMAIN_CANARIES: &[&str] = &[
     "claude.ai",
     "api.anthropic.com",
     "www.google.com",
+    "dl.google.com",
+    "update.googleapis.com",
     "api.openai.com",
     "github.com",
     "x.com",
     "telegram.org",
+];
+
+/// Overseas Google/Alphabet root domains partially present in upstream Loyalsoldier `geosite-cn`
+/// via legacy China-CDN `full:` entries (e.g. `dl.google.com`, `update.googleapis.com`,
+/// `redirector.gvt1.com`). Stripping them by exact domain suffix keeps `gcloud-cli`, Homebrew,
+/// Android SDK, and TLS handshakes routed through the user's proxy instead of broken CN direct paths.
+const GEOSITE_CN_EXCLUDED_FOREIGN_ROOTS: &[&str] = &[
+    "google.com",
+    "googleapis.com",
+    "gstatic.com",
+    "googleusercontent.com",
+    "gvt1.com",
+    "gvt2.com",
+    "pki.goog",
+    "youtubeeducation.com",
 ];
 
 const FOREIGN_IP_CANARIES: &[IpAddr] = &[
@@ -316,7 +333,12 @@ impl BuiltinRulesetDb {
         updated_at_ms: Option<u64>,
     ) -> Result<Self> {
         let geoip_cn = CidrSetMatcher::parse_from_text(geoip_txt)?;
-        let geosite_cn = DomainSetMatcher::parse_from_text(cn_txt);
+        let filtered_cn_txt: String = cn_txt
+            .lines()
+            .filter(|l| !is_excluded_foreign_cn_line(l))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let geosite_cn = DomainSetMatcher::parse_from_text(&filtered_cn_txt);
         // Strip Siri / Apple Intelligence endpoints (`guzzoni`, `siri.apple.com`, `apple-relay`, `swallow`)
         // so `APPLE-CN -> DIRECT` accelerates App Store & macOS updates without breaking overseas Apple Intelligence!
         let filtered_apple_txt: String = apple_txt
@@ -456,6 +478,27 @@ pub fn is_private_lan_target(norm_domain: Option<&str>, dst_ip: Option<IpAddr>) 
     false
 }
 
+fn is_excluded_foreign_cn_line(raw_line: &str) -> bool {
+    let line = raw_line.trim();
+    if line.is_empty() || line.starts_with('#') {
+        return false;
+    }
+    let token = line.split_whitespace().next().unwrap_or(line);
+    let cleaned = token
+        .strip_prefix("full:")
+        .or_else(|| token.strip_prefix("domain:"))
+        .or_else(|| token.strip_prefix("+."))
+        .or_else(|| token.strip_prefix('.'))
+        .unwrap_or(token);
+    let d = normalize_host(cleaned);
+    if d.is_empty() {
+        return false;
+    }
+    GEOSITE_CN_EXCLUDED_FOREIGN_ROOTS
+        .iter()
+        .any(|&root| d == root || d.ends_with(&format!(".{}", root)))
+}
+
 fn normalize_host(raw: &str) -> String {
     raw.trim()
         .trim_start_matches('.')
@@ -544,6 +587,11 @@ mod tests {
         assert!(!db.apple_cn.matches("tv.apple.com"));
         assert!(!is_explicit_cn_domain("claude.ai", &db));
         assert!(!is_explicit_cn_domain("www.google.com", &db));
+        assert!(!is_explicit_cn_domain("dl.google.com", &db));
+        assert!(!is_explicit_cn_domain("dl.l.google.com", &db));
+        assert!(!is_explicit_cn_domain("update.googleapis.com", &db));
+        assert!(!is_explicit_cn_domain("fonts.gstatic.com", &db));
+        assert!(!is_explicit_cn_domain("redirector.gvt1.com", &db));
 
         // Explicit CN IPv4 matches; foreign/anycast IPv4 does NOT match
         assert!(db.geoip_cn.contains("223.5.5.5".parse().unwrap()));
