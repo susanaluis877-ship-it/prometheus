@@ -338,7 +338,7 @@ impl Router {
 
         if let Some(d) = norm_domain {
             // 2. Ad & Tracker Blocking
-            if b.reject_ads && db.ads.matches(d) {
+            if b.reject_ads && db.matches_ads(d) {
                 return Some(RouteDecision {
                     target: "REJECT".to_string(),
                     matched_rule: "[内置] GEOSITE,CATEGORY-ADS,REJECT".to_string(),
@@ -360,7 +360,22 @@ impl Router {
             }
         }
 
-        // 5. Mainland China IP CIDR Direct (STRICT `no-resolve`: only matches when `ctx.dst_ip` is already present!)
+        // 5a. Apple APNs raw-IPv4 direct (`17.0.0.0/8` strictly when `ctx.domain.is_none()`):
+        // iOS/macOS `apsd` connects to Apple Push courier IPs directly without DNS, and `17/8` is
+        // outside `geoip-cn`. Gating on `ctx.domain.is_none()` guarantees domain-based overseas
+        // Apple services (Apple Intelligence, Siri, Apple TV+, Private Relay) are never affected.
+        if b.apple_cn_direct && ctx.domain.is_none() {
+            if let Some(IpAddr::V4(v4)) = ctx.dst_ip {
+                if v4.octets()[0] == 17 {
+                    return Some(RouteDecision {
+                        target: "DIRECT".to_string(),
+                        matched_rule: "[内置] IP-CIDR,17.0.0.0/8,DIRECT (Apple APNs)".to_string(),
+                    });
+                }
+            }
+        }
+
+        // 5b. Mainland China IP CIDR Direct (STRICT `no-resolve`: only matches when `ctx.dst_ip` is already present!)
         if b.geoip_cn_direct && ctx.domain.is_none() {
             if let Some(ip) = ctx.dst_ip {
                 if db.geoip_cn.contains(ip) {
@@ -1044,5 +1059,45 @@ mod tests {
             dec_overseas.matched_rule,
             "DOMAIN-SUFFIX,example.org,Proxy-A"
         );
+    }
+
+    #[test]
+    fn test_apple_apns_raw_ipv4_direct_without_affecting_overseas_apple_domains() {
+        let mut cfg = AppConfig::default();
+        cfg.builtin_rules.apple_cn_direct = true;
+        cfg.rules = vec!["BUILTIN-GROUP".to_string(), "FINAL,Proxy-A".to_string()];
+        let router = Router::from_config(&cfg).unwrap();
+
+        // Raw IPv4 APNs connection (no domain) -> DIRECT
+        let mut raw_apns = RouteContext {
+            domain: None,
+            dst_ip: Some("17.188.171.31".parse().unwrap()),
+            dst_port: 443,
+            ..Default::default()
+        };
+        let dec_apns = router.route(&mut raw_apns);
+        assert_eq!(dec_apns.target, "DIRECT");
+        assert!(dec_apns.matched_rule.contains("17.0.0.0/8"));
+
+        // Overseas Apple domain (even if resolved to a 17.x IP) MUST stay proxied
+        let mut siri = RouteContext {
+            domain: Some("guzzoni.apple.com".into()),
+            dst_ip: Some("17.188.171.31".parse().unwrap()),
+            dst_port: 443,
+            ..Default::default()
+        };
+        let dec_siri = router.route(&mut siri);
+        assert_eq!(dec_siri.target, "Proxy-A");
+
+        // Disabled `apple_cn_direct` -> raw 17.x follows FINAL
+        cfg.builtin_rules.apple_cn_direct = false;
+        let router_off = Router::from_config(&cfg).unwrap();
+        let mut raw_apns_off = RouteContext {
+            domain: None,
+            dst_ip: Some("17.188.171.31".parse().unwrap()),
+            dst_port: 443,
+            ..Default::default()
+        };
+        assert_eq!(router_off.route(&mut raw_apns_off).target, "Proxy-A");
     }
 }

@@ -500,16 +500,16 @@ mod tests {
         assert_eq!(ui.total_bytes, 214748364800);
 
         let title =
-            parse_disposition_filename("attachment;filename*=UTF-8''FlyintPro").unwrap();
-        assert_eq!(title, "FlyintPro");
+            parse_disposition_filename("attachment;filename*=UTF-8''ExampleSub").unwrap();
+        assert_eq!(title, "ExampleSub");
 
         let sample_yaml = r#"
 dns:
   nameserver-policy:
-    '*.bestvmr.com': 'https://custom.alidns.com/dns-query'
+    '*.example.net': 'https://dns.example.net/dns-query'
 proxies:
-  - { name: 'Hongkong 008', type: vless, server: fly-nncb.bestvmr.com, port: 45936, uuid: 2d4c3abc-a5de-45c4-a474-68f8e6607d0d, flow: xtls-rprx-vision, tls: true, servername: dl.google.com, reality-opts: { public-key: P19XXUlwyKVPMXjSqKLBJmnrPGTQlzOu04QC2w640D4, short-id: 968278 }, client-fingerprint: chrome, network: tcp }
-  - { name: 'Hongkong 020', type: trojan, server: fly-nncb.bestvmr.com, port: 45904, password: secret-pass, skip-cert-verify: false, sni: hk020.example.com, network: tcp }
+  - { name: 'Hongkong 008', type: vless, server: edge-hk.example.net, port: 443, uuid: 00000000-0000-4000-8000-000000000001, flow: xtls-rprx-vision, tls: true, servername: www.example.com, reality-opts: { public-key: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA, short-id: a1b2c3d4 }, client-fingerprint: chrome, network: tcp }
+  - { name: 'Hongkong 020', type: trojan, server: edge-hk.example.net, port: 8443, password: secret-pass, skip-cert-verify: false, sni: hk020.example.com, network: tcp }
 "#;
         let parsed = parse_clash_subscription(sample_yaml).unwrap();
         assert_eq!(parsed.nodes.len(), 2);

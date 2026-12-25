@@ -8,14 +8,18 @@ use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
 use core_config::clash::parse_clash_subscription;
 use core_config::region::country_display_name;
+#[cfg(not(target_os = "ios"))]
+use core_config::spawn_config_watcher;
 use core_config::{
-    parse_region_target, spawn_config_watcher, AppConfig, BuiltinRulesConfig, OutboundConfig,
-    RoutingMode, RuleFailoverPolicy, SubDefaultMode, SubInternalRule, SubscriptionConfig,
-    TargetAddr, SUB_AUTO_FASTEST,
+    parse_region_target, AppConfig, BuiltinRulesConfig, OutboundConfig, RoutingMode,
+    RuleFailoverPolicy, SubDefaultMode, SubInternalRule, SubscriptionConfig, TargetAddr,
+    SUB_AUTO_FASTEST,
 };
 use core_dns::{DnsEngine, FakeIpPool};
 use core_inbound::macos_net::{detect_lan_ipv4, MacosNetManager};
 use core_inbound::mixed::{start_mixed_inbound, MixedInboundHandle};
+use core_inbound::packet_inbound::{start_packet_tunnel_stack, PacketTunnelHandle};
+#[cfg(not(target_os = "ios"))]
 use core_inbound::tun_inbound::{start_tun_inbound, TunHandle};
 use core_inbound::InboundDispatcher;
 use core_outbound::dialer::{as_udp_exchange, host_still_owns_ipv4, ProtectedDialer};
@@ -25,22 +29,36 @@ use core_outbound::{
 };
 pub use core_router::{BuiltinRulesetStatus, RouteDecision};
 use core_router::{match_sub_rules, BuiltinRulesetDb, RouteContext, RouteStep, Router};
+#[cfg(not(target_os = "ios"))]
 use notify::RecommendedWatcher;
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncWriteExt;
-use tokio::sync::{broadcast, Mutex as AsyncMutex, Notify};
+use tokio::sync::{broadcast, mpsc, Mutex as AsyncMutex, Notify};
 use tracing::{info, warn};
 use uuid::Uuid;
 
+#[cfg(target_os = "ios")]
+const MAX_RECENT_CONNECTIONS: usize = 80;
+#[cfg(not(target_os = "ios"))]
 const MAX_RECENT_CONNECTIONS: usize = 200;
+
+#[cfg(target_os = "ios")]
+const FAKE_IP_POOL_CAPACITY: usize = 2048;
+#[cfg(not(target_os = "ios"))]
+const FAKE_IP_POOL_CAPACITY: usize = 8192;
+
+#[cfg(target_os = "ios")]
+const RELAY_BUF_SIZE: usize = 8192;
+#[cfg(not(target_os = "ios"))]
+const RELAY_BUF_SIZE: usize = 16384;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConnectionRecord {
@@ -182,11 +200,14 @@ pub struct Engine {
     net_mgr: Arc<MacosNetManager>,
 
     mixed_handle: AsyncMutex<Option<MixedInboundHandle>>,
+    #[cfg(not(target_os = "ios"))]
     tun_handle: AsyncMutex<Option<TunHandle>>,
+    packet_tunnel_handle: AsyncMutex<Option<Arc<PacketTunnelHandle>>>,
     lifecycle_lock: AsyncMutex<()>,
     service_mode: bool,
     standby: AtomicBool,
     system_proxy_active: Mutex<bool>,
+    #[cfg(not(target_os = "ios"))]
     _watcher: Mutex<Option<RecommendedWatcher>>,
     last_self_save_ms: AtomicU64,
 
@@ -244,7 +265,7 @@ impl Engine {
         let fakeip_cache_path = config_path.parent().map(|p| p.join("fakeip-cache.json"));
         let fake_pool = Arc::new(FakeIpPool::new_with_persistence(
             cfg.inbound.tun.fake_ip_range,
-            8192,
+            FAKE_IP_POOL_CAPACITY,
             fakeip_cache_path,
         ));
         let dns = Arc::new(DnsEngine::new(
@@ -300,11 +321,14 @@ impl Engine {
             events,
             net_mgr,
             mixed_handle: AsyncMutex::new(None),
+            #[cfg(not(target_os = "ios"))]
             tun_handle: AsyncMutex::new(None),
+            packet_tunnel_handle: AsyncMutex::new(None),
             lifecycle_lock: AsyncMutex::new(()),
             service_mode,
             standby: AtomicBool::new(start_in_standby),
             system_proxy_active: Mutex::new(false),
+            #[cfg(not(target_os = "ios"))]
             _watcher: Mutex::new(None),
             last_self_save_ms: AtomicU64::new(0),
             next_conn_id: AtomicU64::new(1),
@@ -341,6 +365,7 @@ impl Engine {
 
         Self::spawn_telemetry_loop(Arc::downgrade(&engine));
 
+        #[cfg(not(target_os = "ios"))]
         if watch_file {
             if let Ok((watcher, mut rx)) = spawn_config_watcher(config_path) {
                 *engine._watcher.lock() = Some(watcher);
@@ -366,6 +391,144 @@ impl Engine {
         }
 
         Ok(engine)
+    }
+
+    /// Lightweight engine constructor tailored for iOS `NEPacketTunnelProvider` & in-app manager:
+    /// loads config + rulesets from the App Group shared directory without touching macOS system
+    /// proxy/DNS settings or spawning an FSEvents watcher.
+    pub async fn start_for_mobile(config_path: PathBuf, start_mixed_listener: bool) -> Result<Arc<Self>> {
+        let cfg = AppConfig::load_from_path(&config_path)?;
+        cfg.validate()?;
+
+        let dialer = Arc::new(ProtectedDialer::new());
+        let fakeip_cache_path = config_path.parent().map(|p| p.join("fakeip-cache.json"));
+        let fake_pool = Arc::new(FakeIpPool::new_with_persistence(
+            cfg.inbound.tun.fake_ip_range,
+            FAKE_IP_POOL_CAPACITY,
+            fakeip_cache_path,
+        ));
+        let dns = Arc::new(DnsEngine::new(
+            fake_pool.clone(),
+            &cfg.dns.nameservers,
+            as_udp_exchange(&dialer),
+        ));
+        dns.update_policies(&merged_dns_policies(&cfg));
+        dns.update_fake_ip_filter(&cfg.dns.fake_ip_filter);
+
+        let ruleset_dir = config_path.parent().map(|p| p.join("rulesets"));
+        let router = Arc::new(Router::from_config_with_ruleset_dir(
+            &cfg,
+            ruleset_dir.as_deref(),
+        )?);
+        let outbounds = Arc::new(OutboundManager::new(
+            &cfg.outbounds,
+            &cfg.subscriptions,
+            dialer.clone(),
+            dns.clone(),
+        )?);
+        let events = Arc::new(EventStore::load_for_config_path(&config_path));
+        {
+            let events_for_hook = events.clone();
+            outbounds.set_relay_fallback_hook(Arc::new(move |notice| {
+                events_for_hook.upsert_relay_fallback_event(
+                    notice.owner_is_sub,
+                    &notice.owner_id,
+                    &notice.owner_name,
+                    &notice.detour_name,
+                    &notice.error_summary,
+                    true,
+                );
+            }));
+        }
+        let net_mgr = Arc::new(MacosNetManager::new());
+        let (event_tx, _) = broadcast::channel(32);
+
+        let engine = Arc::new(Self {
+            config_path,
+            config: RwLock::new(cfg),
+            dialer,
+            dns,
+            router,
+            outbounds,
+            events,
+            net_mgr,
+            mixed_handle: AsyncMutex::new(None),
+            #[cfg(not(target_os = "ios"))]
+            tun_handle: AsyncMutex::new(None),
+            packet_tunnel_handle: AsyncMutex::new(None),
+            lifecycle_lock: AsyncMutex::new(()),
+            service_mode: false,
+            standby: AtomicBool::new(false),
+            system_proxy_active: Mutex::new(false),
+            #[cfg(not(target_os = "ios"))]
+            _watcher: Mutex::new(None),
+            last_self_save_ms: AtomicU64::new(0),
+            next_conn_id: AtomicU64::new(1),
+            active_conns: AtomicUsize::new(0),
+            upload_total: AtomicU64::new(0),
+            download_total: AtomicU64::new(0),
+            upload_speed: AtomicU64::new(0),
+            download_speed: AtomicU64::new(0),
+            active_conn_entries: Mutex::new(HashMap::with_capacity(32)),
+            connections: Mutex::new(VecDeque::with_capacity(MAX_RECENT_CONNECTIONS)),
+            event_tx,
+        });
+
+        if start_mixed_listener {
+            engine.restart_mixed_listener().await?;
+        }
+        Self::spawn_telemetry_loop(Arc::downgrade(&engine));
+        Ok(engine)
+    }
+
+    /// Starts the userspace `netstack-smoltcp` packet tunnel stack for iOS `NEPacketTunnelProvider`.
+    pub async fn start_packet_tunnel(
+        self: &Arc<Self>,
+        mtu: u16,
+        egress_tx: mpsc::Sender<Vec<u8>>,
+    ) -> Result<Arc<PacketTunnelHandle>> {
+        let mut guard = self.packet_tunnel_handle.lock().await;
+        if let Some(existing) = guard.as_ref() {
+            return Ok(existing.clone());
+        }
+        let disp: Arc<dyn InboundDispatcher> = self.clone();
+        let handle = Arc::new(start_packet_tunnel_stack(
+            mtu,
+            self.dialer.clone(),
+            self.dns.clone(),
+            disp,
+            egress_tx,
+        )?);
+        *guard = Some(handle.clone());
+        Ok(handle)
+    }
+
+    pub async fn stop_packet_tunnel(&self) {
+        if let Some(handle) = self.packet_tunnel_handle.lock().await.take() {
+            if let Ok(owned) = Arc::try_unwrap(handle) {
+                owned.stop().await;
+            }
+        }
+    }
+
+    /// Returns `(gateway_ip, dns_server_ip, prefix_len, network_ip, mtu)` for configuring iOS
+    /// `NEPacketTunnelNetworkSettings` directly from the active Fake-IP pool & TUN config.
+    pub fn packet_tunnel_network_params(&self) -> (Ipv4Addr, Ipv4Addr, u8, Ipv4Addr, u16) {
+        let pool = self.dns.fake_pool();
+        let mtu = self.config.read().inbound.tun.mtu.max(1280);
+        (
+            pool.gateway_ip(),
+            pool.dns_server_ip(),
+            pool.network().prefix_len(),
+            pool.network().network(),
+            mtu,
+        )
+    }
+
+    /// Injects host DNS servers & search domains discovered externally (e.g. iOS NetworkExtension).
+    pub fn set_external_system_dns(&self, servers: Vec<SocketAddr>, search_domains: Vec<String>) {
+        self.router.update_local_search_domains(search_domains.clone());
+        self.dns.update_system_dns(servers, search_domains, Vec::new());
     }
 
     fn refresh_system_dns(&self) {
@@ -402,6 +565,9 @@ impl Engine {
                 .upgrade()
                 .and_then(|e| e.dialer.current_bound_ipv4());
             let mut tick = 0u64;
+            #[cfg(target_os = "ios")]
+            let mut interval = tokio::time::interval(Duration::from_millis(1000));
+            #[cfg(not(target_os = "ios"))]
             let mut interval = tokio::time::interval(Duration::from_millis(250));
 
             loop {
@@ -410,7 +576,11 @@ impl Engine {
                     break;
                 };
                 tick = tick.wrapping_add(1);
-                if tick % 4 == 0 {
+                #[cfg(target_os = "ios")]
+                let speed_mod = 1u64;
+                #[cfg(not(target_os = "ios"))]
+                let speed_mod = 4u64;
+                if tick % speed_mod == 0 {
                     let cur_up = eng.upload_total.load(Ordering::Relaxed);
                     let cur_down = eng.download_total.load(Ordering::Relaxed);
                     eng.upload_speed
@@ -420,10 +590,15 @@ impl Engine {
                     prev_up = cur_up;
                     prev_down = cur_down;
                 }
-                if tick % 8 == 0 {
+                #[cfg(target_os = "ios")]
+                let flush_mod = 4u64;
+                #[cfg(not(target_os = "ios"))]
+                let flush_mod = 8u64;
+                if tick % flush_mod == 0 {
                     eng.dns.fake_pool().flush_if_dirty();
                 }
                 // Detect Wi-Fi / corporate office <-> home IP roam (or periodic 30s VPN DNS refresh)
+                #[cfg(not(target_os = "ios"))]
                 if tick % 20 == 0 && eng._watcher.lock().is_some() && !eng.is_standby() {
                     let cur_ip = eng.dialer.current_bound_ipv4();
                     let ip_changed = cur_ip != prev_phys_ip;
@@ -439,6 +614,8 @@ impl Engine {
                         });
                     }
                 }
+                #[cfg(target_os = "ios")]
+                let _ = &mut prev_phys_ip;
 
                 if eng.event_tx.receiver_count() > 0 {
                     let evt = TelemetryEvent {
@@ -1479,7 +1656,7 @@ impl Engine {
     /// starting the Mixed inbound listener, and restoring System Proxy & TUN without prompting.
     pub async fn activate_from_standby(
         self: &Arc<Self>,
-        override_tun: Option<bool>,
+        #[cfg_attr(target_os = "ios", allow(unused_variables))] override_tun: Option<bool>,
     ) -> Result<EngineStatus> {
         let _guard = self.lifecycle_lock.lock().await;
         let was_standby = self.is_standby();
@@ -1505,19 +1682,25 @@ impl Engine {
                     warn!("激活服务模式时恢复系统代理失败: {:#}", e);
                 }
             }
-            let want_tun = override_tun.unwrap_or(cfg.inbound.tun.enabled);
-            if want_tun && MacosNetManager::is_root() && self.tun_handle.lock().await.is_none() {
-                if let Err(e) = self.set_tun_enabled(true).await {
-                    warn!("激活服务模式时开启 TUN 失败: {:#}", e);
+            #[cfg(not(target_os = "ios"))]
+            {
+                let want_tun = override_tun.unwrap_or(cfg.inbound.tun.enabled);
+                if want_tun && MacosNetManager::is_root() && self.tun_handle.lock().await.is_none() {
+                    if let Err(e) = self.set_tun_enabled(true).await {
+                        warn!("激活服务模式时开启 TUN 失败: {:#}", e);
+                    }
                 }
             }
             info!("Prometheus Engine 已从待命态激活");
-        } else if override_tun == Some(true)
-            && MacosNetManager::is_root()
-            && self.tun_handle.lock().await.is_none()
-        {
-            if let Err(e) = self.set_tun_enabled(true).await {
-                warn!("服务激活请求补启 TUN 失败: {:#}", e);
+        } else {
+            #[cfg(not(target_os = "ios"))]
+            if override_tun == Some(true)
+                && MacosNetManager::is_root()
+                && self.tun_handle.lock().await.is_none()
+            {
+                if let Err(e) = self.set_tun_enabled(true).await {
+                    warn!("服务激活请求补启 TUN 失败: {:#}", e);
+                }
             }
         }
 
@@ -1538,10 +1721,12 @@ impl Engine {
             let _ = self.net_mgr.disable_system_proxy();
             *self.system_proxy_active.lock() = false;
         }
+        #[cfg(not(target_os = "ios"))]
         if let Some(tun) = self.tun_handle.lock().await.take() {
             self.dialer.set_tun_active(false);
             tun.stop().await;
         }
+        self.stop_packet_tunnel().await;
         info!("Prometheus Engine 已进入待命态，系统代理与 TUN 路由已安全回滚");
         Ok(self.status().await)
     }
@@ -1572,50 +1757,60 @@ impl Engine {
     }
 
     pub async fn set_tun_enabled(self: &Arc<Self>, enabled: bool) -> Result<()> {
-        if enabled && self.is_standby() {
-            if self.mixed_handle.lock().await.is_none() {
-                self.restart_mixed_listener().await?;
-            }
-            self.standby.store(false, Ordering::SeqCst);
-            self.refresh_system_dns();
+        #[cfg(target_os = "ios")]
+        {
+            let mut cfg = self.config.write();
+            cfg.inbound.tun.enabled = enabled;
+            let _ = self.save_config_file(&cfg);
+            return Ok(());
         }
-        let mut guard = self.tun_handle.lock().await;
-        if enabled {
-            if guard.is_some() {
-                return Ok(());
-            }
-            let tun_cfg = self.config.read().inbound.tun.clone();
-            let bypass_ips = self.outbounds.collect_upstream_ipv4_servers();
-            let disp: Arc<dyn InboundDispatcher> = self.clone();
-            self.dialer.set_tun_active(true);
-            match start_tun_inbound(
-                &tun_cfg,
-                self.dialer.clone(),
-                self.dns.clone(),
-                self.net_mgr.clone(),
-                &bypass_ips,
-                disp,
-            )
-            .await
-            {
-                Ok(handle) => {
-                    *guard = Some(handle);
-                    self.refresh_system_dns();
+        #[cfg(not(target_os = "ios"))]
+        {
+            if enabled && self.is_standby() {
+                if self.mixed_handle.lock().await.is_none() {
+                    self.restart_mixed_listener().await?;
                 }
-                Err(e) => {
-                    self.dialer.set_tun_active(false);
-                    return Err(e);
-                }
+                self.standby.store(false, Ordering::SeqCst);
+                self.refresh_system_dns();
             }
-        } else if let Some(handle) = guard.take() {
-            self.dialer.set_tun_active(false);
-            handle.stop().await;
-        }
+            let mut guard = self.tun_handle.lock().await;
+            if enabled {
+                if guard.is_some() {
+                    return Ok(());
+                }
+                let tun_cfg = self.config.read().inbound.tun.clone();
+                let bypass_ips = self.outbounds.collect_upstream_ipv4_servers();
+                let disp: Arc<dyn InboundDispatcher> = self.clone();
+                self.dialer.set_tun_active(true);
+                match start_tun_inbound(
+                    &tun_cfg,
+                    self.dialer.clone(),
+                    self.dns.clone(),
+                    self.net_mgr.clone(),
+                    &bypass_ips,
+                    disp,
+                )
+                .await
+                {
+                    Ok(handle) => {
+                        *guard = Some(handle);
+                        self.refresh_system_dns();
+                    }
+                    Err(e) => {
+                        self.dialer.set_tun_active(false);
+                        return Err(e);
+                    }
+                }
+            } else if let Some(handle) = guard.take() {
+                self.dialer.set_tun_active(false);
+                handle.stop().await;
+            }
 
-        let mut cfg = self.config.write();
-        cfg.inbound.tun.enabled = enabled;
-        let _ = self.save_config_file(&cfg);
-        Ok(())
+            let mut cfg = self.config.write();
+            cfg.inbound.tun.enabled = enabled;
+            let _ = self.save_config_file(&cfg);
+            Ok(())
+        }
     }
 
     pub fn test_rule(&self, raw_target: &str, process_name: Option<String>) -> RouteDecision {
@@ -1722,12 +1917,18 @@ impl Engine {
 
     pub async fn status(&self) -> EngineStatus {
         let cfg = self.config.read().clone();
-        let tun_if = self
+        #[cfg(not(target_os = "ios"))]
+        let mut tun_if = self
             .tun_handle
             .lock()
             .await
             .as_ref()
             .map(|t| t.interface_name().to_string());
+        #[cfg(target_os = "ios")]
+        let mut tun_if: Option<String> = None;
+        if tun_if.is_none() && self.packet_tunnel_handle.lock().await.is_some() {
+            tun_if = Some("utun-ios".to_string());
+        }
         let phys_if = self.dialer.current_interface().map(|i| i.name);
         let lan_ip = detect_lan_ipv4(phys_if.as_deref()).map(|ip| ip.to_string());
         let (bind_address, mixed_port) = self
@@ -1841,10 +2042,12 @@ impl Engine {
             let _ = self.net_mgr.disable_system_proxy();
             *self.system_proxy_active.lock() = false;
         }
+        #[cfg(not(target_os = "ios"))]
         if let Some(tun) = self.tun_handle.lock().await.take() {
             self.dialer.set_tun_active(false);
             tun.stop().await;
         }
+        self.stop_packet_tunnel().await;
     }
 
     fn record_history_connection(&self, rec: ConnectionRecord) {
@@ -2961,7 +3164,7 @@ enum HalfState {
 }
 
 struct TransferHalf {
-    buf: Box<[u8; 16384]>,
+    buf: Box<[u8; RELAY_BUF_SIZE]>,
     pos: usize,
     cap: usize,
     need_flush: bool,
@@ -2972,7 +3175,7 @@ struct TransferHalf {
 impl TransferHalf {
     fn new() -> Self {
         Self {
-            buf: Box::new([0u8; 16384]),
+            buf: Box::new([0u8; RELAY_BUF_SIZE]),
             pos: 0,
             cap: 0,
             need_flush: false,

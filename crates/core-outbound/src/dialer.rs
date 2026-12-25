@@ -11,15 +11,23 @@ use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+#[cfg(target_os = "macos")]
 use std::num::NonZeroU32;
+#[cfg(target_os = "macos")]
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
-use std::sync::{Arc, OnceLock};
+#[cfg(target_os = "macos")]
+use std::sync::atomic::AtomicI32;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+#[cfg(target_os = "macos")]
+use std::sync::OnceLock;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio_rustls::TlsConnector;
-use tracing::{debug, warn};
+use tracing::debug;
+#[cfg(target_os = "macos")]
+use tracing::warn;
 use url::Url;
 
 #[derive(Debug, Clone)]
@@ -60,6 +68,11 @@ impl ProtectedDialer {
             tun_active: AtomicBool::new(false),
             own_tun_if_index: AtomicU32::new(0),
             recent_outbound_flows: Mutex::new(HashMap::with_capacity(128)),
+            // Cellular (5G/LTE) SYN retransmits on iOS occur at 0s/1s/3s/7s; an 8s budget survives
+            // transient mobile packet loss while still fitting inside the 12s upstream connect cap.
+            #[cfg(target_os = "ios")]
+            connect_timeout: Duration::from_secs(8),
+            #[cfg(not(target_os = "ios"))]
             connect_timeout: Duration::from_secs(5),
             doh_tls_connector: TlsConnector::from(Arc::new(tls_cfg)),
         }
@@ -243,8 +256,19 @@ impl ProtectedDialer {
                         Err(_) => {}
                     }
                 }
+                // On iOS cellular/Wi-Fi handoff, BSD sockets have no `IP_BOUND_IF` binding, so a
+                // transient route-flap errno (`ENETUNREACH` / `EHOSTUNREACH` / `ENETDOWN` / `ECONNABORTED`)
+                // recovers cleanly after a brief settle pause without waiting for app-level retries.
+                #[cfg(target_os = "ios")]
+                if is_transient_route_flap_error(&first_err) {
+                    tokio::time::sleep(Duration::from_millis(180)).await;
+                    if let Ok(s) = self.dial_tcp_addr_with_iface(addr, None).await {
+                        return Ok(s);
+                    }
+                }
                 // If Prometheus's own TUN is NOT active, fall back once to unbound kernel routing
                 // so transient `IP_BOUND_IF` `ENETDOWN` during interface handoff never blocks traffic.
+                #[cfg(not(target_os = "ios"))]
                 if !self.is_tun_active() {
                     if let Ok(s) = self.dial_tcp_addr_with_iface(addr, None).await {
                         return Ok(s);
@@ -1084,7 +1108,11 @@ fn is_transient_route_flap_error(err: &anyhow::Error) -> bool {
             if let Some(code) = io_err.raw_os_error() {
                 if matches!(
                     code,
-                    libc::EHOSTUNREACH | libc::ENETUNREACH | libc::ENETDOWN | libc::EADDRNOTAVAIL
+                    libc::EHOSTUNREACH
+                        | libc::ENETUNREACH
+                        | libc::ENETDOWN
+                        | libc::EADDRNOTAVAIL
+                        | libc::ECONNABORTED
                 ) {
                     return true;
                 }

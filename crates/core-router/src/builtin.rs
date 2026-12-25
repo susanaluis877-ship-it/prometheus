@@ -15,11 +15,10 @@ use flate2::write::ZlibEncoder;
 use flate2::Compression;
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Cursor, Write};
 use std::net::{IpAddr, Ipv4Addr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 const EMBEDDED_GEOIP_CN_ZZ: &[u8] = include_bytes!("../assets/geoip-cn.txt.zz");
@@ -77,52 +76,109 @@ struct PersistedRulesetMeta {
     source_label: String,
 }
 
+/// Compact, zero-per-entry-allocation domain matcher backed by a single flat ASCII byte arena
+/// and sorted `(offset, len)` span tables. Cuts RAM by ~5x compared to `HashSet<String>` (vital
+/// for staying well under iOS `NEPacketTunnelProvider`'s 50 MB Jetsam memory ceiling).
 #[derive(Debug, Clone, Default)]
 pub struct DomainSetMatcher {
-    exact: HashSet<String>,
-    suffix: HashSet<String>,
+    arena: Box<[u8]>,
+    exact: Box<[(u32, u16)]>,
+    suffix: Box<[(u32, u16)]>,
     total_entries: usize,
 }
 
 impl DomainSetMatcher {
     pub fn parse_from_text(text: &str) -> Self {
-        let mut exact = HashSet::new();
-        let mut suffix = HashSet::new();
+        Self::parse_from_reader(Cursor::new(text.as_bytes()), |_| true).unwrap_or_default()
+    }
 
-        for raw_line in text.lines() {
-            let line = raw_line.trim();
-            if line.is_empty() || line.starts_with('#') {
+    pub fn parse_from_text_filtered<F: FnMut(&str) -> bool>(text: &str, allow_line: F) -> Self {
+        Self::parse_from_reader(Cursor::new(text.as_bytes()), allow_line).unwrap_or_default()
+    }
+
+    /// Streams lines directly from a `BufRead` (e.g. `BufReader<ZlibDecoder>`) into the compact
+    /// ASCII arena without allocating an intermediate multi-megabyte `String`.
+    pub fn parse_from_reader<R: BufRead, F: FnMut(&str) -> bool>(
+        mut reader: R,
+        mut allow_line: F,
+    ) -> Result<Self> {
+        let mut arena: Vec<u8> = Vec::with_capacity(64 * 1024);
+        let mut exact: Vec<(u32, u16)> = Vec::new();
+        let mut suffix: Vec<(u32, u16)> = Vec::new();
+        let mut raw_line = String::with_capacity(128);
+
+        loop {
+            raw_line.clear();
+            let n = reader.read_line(&mut raw_line).context("读取域名规则流失败")?;
+            if n == 0 {
+                break;
+            }
+            if !allow_line(&raw_line) {
                 continue;
             }
-            // Strip trailing attributes like `@cn` if present
-            let token = line.split_whitespace().next().unwrap_or(line);
-            if let Some(rest) = token.strip_prefix("full:") {
-                let d = normalize_host(rest);
-                if !d.is_empty() {
-                    exact.insert(d);
-                }
-            } else if token.starts_with("regexp:") || token.starts_with("keyword:") {
-                // Intentionally skip regex rules to guarantee deterministic O(1) lookup & zero ReDoS
+            let Some((is_exact, trimmed)) = parse_domain_rule_line(&raw_line) else {
                 continue;
+            };
+            if trimmed.len() > u16::MAX as usize || arena.len() + trimmed.len() > u32::MAX as usize
+            {
+                continue;
+            }
+            let off = arena.len() as u32;
+            arena.extend(trimmed.bytes().map(|b| b.to_ascii_lowercase()));
+            let span = (off, trimmed.len() as u16);
+            if is_exact {
+                exact.push(span);
             } else {
-                let cleaned = token
-                    .strip_prefix("domain:")
-                    .or_else(|| token.strip_prefix("+."))
-                    .or_else(|| token.strip_prefix('.'))
-                    .unwrap_or(token);
-                let d = normalize_host(cleaned);
-                if !d.is_empty() && !d.contains('*') {
-                    suffix.insert(d);
-                }
+                suffix.push(span);
             }
         }
+
+        fn slice_of<'a>(a: &'a [u8], (off, len): (u32, u16)) -> &'a [u8] {
+            let start = off as usize;
+            &a[start..start + len as usize]
+        }
+
+        exact.sort_unstable_by(|&a, &b| slice_of(&arena, a).cmp(slice_of(&arena, b)));
+        exact.dedup_by(|a, b| slice_of(&arena, *a) == slice_of(&arena, *b));
+
+        suffix.sort_unstable_by(|&a, &b| slice_of(&arena, a).cmp(slice_of(&arena, b)));
+        suffix.dedup_by(|a, b| slice_of(&arena, *a) == slice_of(&arena, *b));
 
         let total_entries = exact.len() + suffix.len();
-        Self {
-            exact,
-            suffix,
+        Ok(Self {
+            arena: arena.into_boxed_slice(),
+            exact: exact.into_boxed_slice(),
+            suffix: suffix.into_boxed_slice(),
             total_entries,
+        })
+    }
+
+    /// Streams a compressed or plain domain list using ~8 KB RAM solely to count valid entries
+    /// (so disabled rulesets like `geosite-ads` keep accurate counts with 0 MB steady heap).
+    pub fn count_from_reader<R: BufRead>(mut reader: R) -> Result<usize> {
+        let mut count = 0usize;
+        let mut raw_line = String::with_capacity(128);
+        loop {
+            raw_line.clear();
+            let n = reader.read_line(&mut raw_line).context("统计域名规则流失败")?;
+            if n == 0 {
+                break;
+            }
+            if parse_domain_rule_line(&raw_line).is_some() {
+                count += 1;
+            }
         }
+        Ok(count)
+    }
+
+    #[inline]
+    fn contains_span(&self, spans: &[(u32, u16)], needle: &[u8]) -> bool {
+        spans
+            .binary_search_by(|&(off, len)| {
+                let start = off as usize;
+                self.arena[start..start + len as usize].cmp(needle)
+            })
+            .is_ok()
     }
 
     #[inline]
@@ -141,12 +197,13 @@ impl DomainSetMatcher {
         if norm_domain.is_empty() {
             return false;
         }
-        if self.exact.contains(norm_domain) || self.suffix.contains(norm_domain) {
+        let bytes = norm_domain.as_bytes();
+        if self.contains_span(&self.exact, bytes) || self.contains_span(&self.suffix, bytes) {
             return true;
         }
         let mut cur = norm_domain;
         while let Some((_, parent)) = cur.split_once('.') {
-            if self.suffix.contains(parent) {
+            if self.contains_span(&self.suffix, parent.as_bytes()) {
                 return true;
             }
             cur = parent;
@@ -164,11 +221,21 @@ pub struct CidrSetMatcher {
 
 impl CidrSetMatcher {
     pub fn parse_from_text(text: &str) -> Result<Self> {
+        Self::parse_from_reader(Cursor::new(text.as_bytes()))
+    }
+
+    pub fn parse_from_reader<R: BufRead>(mut reader: R) -> Result<Self> {
         let mut v4 = Vec::new();
         let mut v6 = Vec::new();
         let mut count = 0usize;
+        let mut raw_line = String::with_capacity(64);
 
-        for raw_line in text.lines() {
+        loop {
+            raw_line.clear();
+            let n = reader.read_line(&mut raw_line).context("读取 CIDR 规则流失败")?;
+            if n == 0 {
+                break;
+            }
             let line = raw_line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
@@ -221,32 +288,87 @@ impl CidrSetMatcher {
     }
 }
 
+enum AdsRulesetSource {
+    Embedded,
+    CachedFile(PathBuf),
+    Preloaded(DomainSetMatcher),
+}
+
 pub struct BuiltinRulesetDb {
     pub geoip_cn: CidrSetMatcher,
     pub geosite_cn: DomainSetMatcher,
     pub apple_cn: DomainSetMatcher,
-    pub ads: DomainSetMatcher,
+    ads_source: AdsRulesetSource,
+    ads_lazy: OnceLock<DomainSetMatcher>,
     pub status: BuiltinRulesetStatus,
 }
 
 static EMBEDDED_BASELINE: OnceLock<std::sync::Arc<BuiltinRulesetDb>> = OnceLock::new();
 
 impl BuiltinRulesetDb {
-    /// Returns the shared compile-time embedded baseline ruleset (parsed once per process).
+    /// Checks `CATEGORY-ADS` lazily: `geosite-ads.txt.zz` (~200k entries, ~6 MB compiled RAM) is
+    /// ONLY decompressed and indexed if `reject_ads` is actually enabled, saving ~10 MB peak RAM
+    /// inside iOS `NEPacketTunnelProvider`'s 50 MB Jetsam ceiling.
+    #[inline]
+    pub fn matches_ads(&self, norm_domain: &str) -> bool {
+        match &self.ads_source {
+            AdsRulesetSource::Preloaded(m) => m.matches(norm_domain),
+            AdsRulesetSource::Embedded => self
+                .ads_lazy
+                .get_or_init(|| {
+                    let reader = BufReader::new(ZlibDecoder::new(EMBEDDED_ADS_ZZ));
+                    DomainSetMatcher::parse_from_reader(reader, |_| true).unwrap_or_default()
+                })
+                .matches(norm_domain),
+            AdsRulesetSource::CachedFile(path) => self
+                .ads_lazy
+                .get_or_init(|| {
+                    fs::File::open(path)
+                        .ok()
+                        .and_then(|f| {
+                            let reader = BufReader::new(ZlibDecoder::new(f));
+                            DomainSetMatcher::parse_from_reader(reader, |_| true).ok()
+                        })
+                        .unwrap_or_else(|| {
+                            let reader = BufReader::new(ZlibDecoder::new(EMBEDDED_ADS_ZZ));
+                            DomainSetMatcher::parse_from_reader(reader, |_| true)
+                                .unwrap_or_default()
+                        })
+                })
+                .matches(norm_domain),
+        }
+    }
+
+    /// Returns the shared compile-time embedded baseline ruleset (stream-parsed once per process
+    /// with lazy `CATEGORY-ADS` loading for minimal memory footprint).
     pub fn embedded_baseline() -> std::sync::Arc<Self> {
         EMBEDDED_BASELINE
             .get_or_init(|| {
-                let geoip_txt = decompress_zz(EMBEDDED_GEOIP_CN_ZZ).expect("embedded geoip-cn");
-                let cn_txt = decompress_zz(EMBEDDED_GEOSITE_CN_ZZ).expect("embedded geosite-cn");
-                let apple_txt =
-                    decompress_zz(EMBEDDED_APPLE_CN_ZZ).expect("embedded geosite-apple-cn");
-                let ads_txt = decompress_zz(EMBEDDED_ADS_ZZ).expect("embedded geosite-ads");
+                let geoip_cn = CidrSetMatcher::parse_from_reader(BufReader::new(ZlibDecoder::new(
+                    EMBEDDED_GEOIP_CN_ZZ,
+                )))
+                .expect("embedded geoip-cn");
+                let geosite_cn = DomainSetMatcher::parse_from_reader(
+                    BufReader::new(ZlibDecoder::new(EMBEDDED_GEOSITE_CN_ZZ)),
+                    |l| !is_excluded_foreign_cn_line(l) && is_allowed_apple_cn_line(l),
+                )
+                .expect("embedded geosite-cn");
+                let apple_cn = DomainSetMatcher::parse_from_reader(
+                    BufReader::new(ZlibDecoder::new(EMBEDDED_APPLE_CN_ZZ)),
+                    is_allowed_apple_cn_line,
+                )
+                .expect("embedded geosite-apple-cn");
+                let ads_count = DomainSetMatcher::count_from_reader(BufReader::new(
+                    ZlibDecoder::new(EMBEDDED_ADS_ZZ),
+                ))
+                .expect("embedded geosite-ads count");
 
-                let db = Self::compile_and_verify(
-                    &geoip_txt,
-                    &cn_txt,
-                    &apple_txt,
-                    &ads_txt,
+                let db = Self::verify_and_build(
+                    geoip_cn,
+                    geosite_cn,
+                    apple_cn,
+                    AdsRulesetSource::Embedded,
+                    ads_count,
                     "内置权威基准库 (Loyalsoldier)".to_string(),
                     None,
                 )
@@ -270,16 +392,33 @@ impl BuiltinRulesetDb {
     fn try_load_cached_dir(dir: &Path) -> Result<Self> {
         let meta_bytes = fs::read(dir.join("meta.json"))?;
         let meta: PersistedRulesetMeta = serde_json::from_slice(&meta_bytes)?;
-        let geoip_txt = decompress_zz(&fs::read(dir.join("geoip-cn.txt.zz"))?)?;
-        let cn_txt = decompress_zz(&fs::read(dir.join("geosite-cn.txt.zz"))?)?;
-        let apple_txt = decompress_zz(&fs::read(dir.join("geosite-apple-cn.txt.zz"))?)?;
-        let ads_txt = decompress_zz(&fs::read(dir.join("geosite-ads.txt.zz"))?)?;
 
-        Self::compile_and_verify(
-            &geoip_txt,
-            &cn_txt,
-            &apple_txt,
-            &ads_txt,
+        let geoip_cn = CidrSetMatcher::parse_from_reader(BufReader::new(ZlibDecoder::new(
+            fs::File::open(dir.join("geoip-cn.txt.zz"))?,
+        )))?;
+        let geosite_cn = DomainSetMatcher::parse_from_reader(
+            BufReader::new(ZlibDecoder::new(fs::File::open(
+                dir.join("geosite-cn.txt.zz"),
+            )?)),
+            |l| !is_excluded_foreign_cn_line(l) && is_allowed_apple_cn_line(l),
+        )?;
+        let apple_cn = DomainSetMatcher::parse_from_reader(
+            BufReader::new(ZlibDecoder::new(fs::File::open(
+                dir.join("geosite-apple-cn.txt.zz"),
+            )?)),
+            is_allowed_apple_cn_line,
+        )?;
+        let ads_path = dir.join("geosite-ads.txt.zz");
+        let ads_count = DomainSetMatcher::count_from_reader(BufReader::new(ZlibDecoder::new(
+            fs::File::open(&ads_path)?,
+        )))?;
+
+        Self::verify_and_build(
+            geoip_cn,
+            geosite_cn,
+            apple_cn,
+            AdsRulesetSource::CachedFile(ads_path),
+            ads_count,
             meta.source_label,
             Some(meta.updated_at_ms),
         )
@@ -295,7 +434,7 @@ impl BuiltinRulesetDb {
         updated_at_ms: u64,
         ruleset_dir: &Path,
     ) -> Result<Self> {
-        let compiled = Self::compile_and_verify(
+        let mut compiled = Self::compile_and_verify(
             geoip_txt,
             cn_txt,
             apple_txt,
@@ -312,7 +451,8 @@ impl BuiltinRulesetDb {
             &ruleset_dir.join("geosite-apple-cn.txt.zz"),
             apple_txt.as_bytes(),
         )?;
-        write_atomic_zz(&ruleset_dir.join("geosite-ads.txt.zz"), ads_txt.as_bytes())?;
+        let ads_path = ruleset_dir.join("geosite-ads.txt.zz");
+        write_atomic_zz(&ads_path, ads_txt.as_bytes())?;
 
         let meta = PersistedRulesetMeta {
             updated_at_ms,
@@ -321,6 +461,9 @@ impl BuiltinRulesetDb {
         let meta_json = serde_json::to_vec_pretty(&meta)?;
         core_config::write_file_atomic_preserving_user(&ruleset_dir.join("meta.json"), &meta_json)?;
 
+        // Drop preloaded ads arena once safely persisted so disabled ads stay lazy in RAM
+        compiled.ads_source = AdsRulesetSource::CachedFile(ads_path);
+        compiled.ads_lazy = OnceLock::new();
         Ok(compiled)
     }
 
@@ -333,29 +476,34 @@ impl BuiltinRulesetDb {
         updated_at_ms: Option<u64>,
     ) -> Result<Self> {
         let geoip_cn = CidrSetMatcher::parse_from_text(geoip_txt)?;
-        let filtered_cn_txt: String = cn_txt
-            .lines()
-            .filter(|l| !is_excluded_foreign_cn_line(l))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let geosite_cn = DomainSetMatcher::parse_from_text(&filtered_cn_txt);
-        // Strip Siri / Apple Intelligence endpoints (`guzzoni`, `siri.apple.com`, `apple-relay`, `swallow`)
-        // so `APPLE-CN -> DIRECT` accelerates App Store & macOS updates without breaking overseas Apple Intelligence!
-        let filtered_apple_txt: String = apple_txt
-            .lines()
-            .filter(|l| {
-                let low = l.trim().to_ascii_lowercase();
-                !low.contains("guzzoni")
-                    && !low.contains("siri.apple.com")
-                    && !low.contains("swallow")
-                    && !low.contains("apple-relay")
-                    && !low.contains("smoot.apple.com")
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        let apple_cn = DomainSetMatcher::parse_from_text(&filtered_apple_txt);
+        let geosite_cn = DomainSetMatcher::parse_from_text_filtered(cn_txt, |l| {
+            !is_excluded_foreign_cn_line(l) && is_allowed_apple_cn_line(l)
+        });
+        let apple_cn =
+            DomainSetMatcher::parse_from_text_filtered(apple_txt, is_allowed_apple_cn_line);
         let ads = DomainSetMatcher::parse_from_text(ads_txt);
+        let ads_count = ads.len();
 
+        Self::verify_and_build(
+            geoip_cn,
+            geosite_cn,
+            apple_cn,
+            AdsRulesetSource::Preloaded(ads),
+            ads_count,
+            source_label,
+            updated_at_ms,
+        )
+    }
+
+    fn verify_and_build(
+        geoip_cn: CidrSetMatcher,
+        geosite_cn: DomainSetMatcher,
+        apple_cn: DomainSetMatcher,
+        ads_source: AdsRulesetSource,
+        ads_count: usize,
+        source_label: String,
+        updated_at_ms: Option<u64>,
+    ) -> Result<Self> {
         // 1. Sanity threshold checks against truncated / hijacked responses
         if geoip_cn.len() < 5_000 {
             bail!(
@@ -375,10 +523,10 @@ impl BuiltinRulesetDb {
                 apple_cn.len()
             );
         }
-        if ads.len() < 20_000 {
+        if ads_count < 20_000 {
             bail!(
                 "CATEGORY-ADS 规则条目数异常偏少 ({} < 20000)，已拒绝加载",
-                ads.len()
+                ads_count
             );
         }
 
@@ -406,14 +554,15 @@ impl BuiltinRulesetDb {
             geoip_cn_count: geoip_cn.len(),
             geosite_cn_count: geosite_cn.len(),
             apple_cn_count: apple_cn.len(),
-            ads_count: ads.len(),
+            ads_count,
         };
 
         Ok(Self {
             geoip_cn,
             geosite_cn,
             apple_cn,
-            ads,
+            ads_source,
+            ads_lazy: OnceLock::new(),
             status,
         })
     }
@@ -478,6 +627,47 @@ pub fn is_private_lan_target(norm_domain: Option<&str>, dst_ip: Option<IpAddr>) 
     false
 }
 
+#[inline]
+fn parse_domain_rule_line(raw_line: &str) -> Option<(bool, &str)> {
+    let line = raw_line.trim();
+    if line.is_empty() || line.starts_with('#') {
+        return None;
+    }
+    // Strip trailing attributes like `@cn` if present
+    let token = line.split_whitespace().next().unwrap_or(line);
+    let (is_exact, raw_domain) = if let Some(rest) = token.strip_prefix("full:") {
+        (true, rest)
+    } else if token.starts_with("regexp:") || token.starts_with("keyword:") {
+        // Intentionally skip regex rules to guarantee deterministic lookup & zero ReDoS
+        return None;
+    } else {
+        let cleaned = token
+            .strip_prefix("domain:")
+            .or_else(|| token.strip_prefix("+."))
+            .or_else(|| token.strip_prefix('.'))
+            .unwrap_or(token);
+        (false, cleaned)
+    };
+
+    let trimmed = raw_domain.trim().trim_end_matches('.');
+    if trimmed.is_empty() || (!is_exact && trimmed.contains('*')) {
+        return None;
+    }
+    Some((is_exact, trimmed))
+}
+
+/// Strips Siri / Apple Intelligence endpoints so `APPLE-CN -> DIRECT` accelerates App Store & OS
+/// updates without breaking overseas Apple Intelligence.
+#[inline]
+fn is_allowed_apple_cn_line(raw_line: &str) -> bool {
+    let low = raw_line.trim().to_ascii_lowercase();
+    !low.contains("guzzoni")
+        && !low.contains("siri.apple.com")
+        && !low.contains("swallow")
+        && !low.contains("apple-relay")
+        && !low.contains("smoot.apple.com")
+}
+
 fn is_excluded_foreign_cn_line(raw_line: &str) -> bool {
     let line = raw_line.trim();
     if line.is_empty() || line.starts_with('#') {
@@ -504,13 +694,6 @@ fn normalize_host(raw: &str) -> String {
         .trim_start_matches('.')
         .trim_end_matches('.')
         .to_ascii_lowercase()
-}
-
-fn decompress_zz(bytes: &[u8]) -> Result<String> {
-    let mut dec = ZlibDecoder::new(bytes);
-    let mut s = String::new();
-    dec.read_to_string(&mut s).context("解压规则库数据失败")?;
-    Ok(s)
 }
 
 fn write_atomic_zz(dest: &Path, raw: &[u8]) -> Result<()> {
@@ -596,7 +779,7 @@ mod tests {
         // Explicit CN IPv4 matches; foreign/anycast IPv4 does NOT match
         assert!(db.geoip_cn.contains("223.5.5.5".parse().unwrap()));
         assert!(db.geoip_cn.contains("114.114.114.114".parse().unwrap()));
-        assert!(!db.geoip_cn.contains("23.246.152.41".parse().unwrap()));
+        assert!(!db.geoip_cn.contains("198.51.100.41".parse().unwrap()));
         assert!(!db.geoip_cn.contains("1.1.1.1".parse().unwrap()));
     }
 }

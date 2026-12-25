@@ -1,0 +1,4 @@
+module PrometheusCore {
+    header "prometheus_ios.h"
+    export *
+}

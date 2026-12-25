@@ -1,7 +1,13 @@
+#[cfg(target_os = "macos")]
 use parking_lot::Mutex;
+#[cfg(target_os = "macos")]
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+#[cfg(target_os = "macos")]
+use std::net::IpAddr;
+use std::net::SocketAddr;
+#[cfg(target_os = "macos")]
 use std::sync::OnceLock;
+#[cfg(target_os = "macos")]
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -132,6 +138,7 @@ fn raw_proc_pidpath(pid: i32) -> Option<String> {
 
 /// Parses the NUL-terminated `exec_path` immediately following `argc: i32` in a Darwin
 /// `KERN_PROCARGS2` buffer.
+#[cfg(any(target_os = "macos", test))]
 fn parse_procargs2_exec_path(raw: &[u8]) -> Option<String> {
     if raw.len() <= 4 {
         return None;

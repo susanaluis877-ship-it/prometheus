@@ -20,3 +20,9 @@ Thumbs.db
 .vscode/
 .env
 .env.*
+
+# iOS generated artifacts & local developer signing (never commit personal Team ID / Bundle ID)
+apps/ios/Frameworks/PrometheusCore.xcframework
+apps/ios/LocalSigning.xcconfig
+apps/ios/Prometheus.xcodeproj
+apps/ios/build*

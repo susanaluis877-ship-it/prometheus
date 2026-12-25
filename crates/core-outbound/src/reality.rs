@@ -33,6 +33,26 @@ const TLS_AES_256_GCM_SHA384: u16 = 0x1302;
 const TLS_CHACHA20_POLY1305_SHA256: u16 = 0x1303;
 const MAX_TLS_PLAINTEXT: usize = 16384;
 
+#[cfg(target_os = "ios")]
+const REALITY_IO_BUF_CAP: usize = 4 * 1024;
+#[cfg(not(target_os = "ios"))]
+const REALITY_IO_BUF_CAP: usize = 32 * 1024;
+
+#[cfg(target_os = "ios")]
+const REALITY_READ_SCRATCH_LEN: usize = 8192;
+#[cfg(not(target_os = "ios"))]
+const REALITY_READ_SCRATCH_LEN: usize = 16384;
+
+#[inline]
+fn reclaim_oversized_empty_buf(buf: &mut BytesMut) {
+    #[cfg(target_os = "ios")]
+    if buf.is_empty() && buf.capacity() > 32 * 1024 {
+        *buf = BytesMut::with_capacity(REALITY_IO_BUF_CAP);
+    }
+    #[cfg(not(target_os = "ios"))]
+    let _ = buf;
+}
+
 #[derive(Debug, Clone)]
 pub struct RealityClientConfig {
     pub server_name: String,
@@ -532,10 +552,10 @@ impl<S> RealityTlsStream<S> {
             write_secret,
             read_keys,
             write_keys,
-            raw_in: BytesMut::with_capacity(32 * 1024),
-            plain_in: BytesMut::with_capacity(32 * 1024),
+            raw_in: BytesMut::with_capacity(REALITY_IO_BUF_CAP),
+            plain_in: BytesMut::with_capacity(REALITY_IO_BUF_CAP),
             post_hs_buf: BytesMut::new(),
-            write_cipher_buf: BytesMut::with_capacity(32 * 1024),
+            write_cipher_buf: BytesMut::with_capacity(REALITY_IO_BUF_CAP),
             read_direct_raw: false,
             close_notify_sent: false,
             eof: false,
@@ -566,12 +586,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for RealityTlsStream<S> {
             if !this.plain_in.is_empty() {
                 let to_copy = this.plain_in.len().min(buf.remaining());
                 buf.put_slice(&this.plain_in.split_to(to_copy));
+                reclaim_oversized_empty_buf(&mut this.plain_in);
                 return Poll::Ready(Ok(()));
             }
             if this.read_direct_raw {
                 if !this.raw_in.is_empty() {
                     let to_copy = this.raw_in.len().min(buf.remaining());
                     buf.put_slice(&this.raw_in.split_to(to_copy));
+                    reclaim_oversized_empty_buf(&mut this.raw_in);
                     return Poll::Ready(Ok(()));
                 }
                 return Pin::new(&mut this.inner).poll_read(cx, buf);
@@ -681,7 +703,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for RealityTlsStream<S> {
             }
 
             // Pull more bytes from underlying TCP socket
-            let mut tmp = [0u8; 16384];
+            let mut tmp = [0u8; REALITY_READ_SCRATCH_LEN];
             let mut rbuf = ReadBuf::new(&mut tmp);
             match Pin::new(&mut this.inner).poll_read(cx, &mut rbuf) {
                 Poll::Pending => return Poll::Pending,
@@ -726,6 +748,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for RealityTlsStream<S> {
                 }
                 Poll::Ready(Ok(n)) => {
                     this.write_cipher_buf.advance(n);
+                    reclaim_oversized_empty_buf(&mut this.write_cipher_buf);
                 }
             }
         }
@@ -761,6 +784,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for RealityTlsStream<S> {
                 }
                 Poll::Ready(Ok(n)) => {
                     this.write_cipher_buf.advance(n);
+                    reclaim_oversized_empty_buf(&mut this.write_cipher_buf);
                 }
             }
         }

@@ -15,9 +15,11 @@ parking_lot.workspace = true
 socket2.workspace = true
 tokio.workspace = true
 tracing.workspace = true
-tun-rs.workspace = true
 url.workspace = true
 
 core-config.workspace = true
 core-dns.workspace = true
 core-outbound.workspace = true
+
+[target.'cfg(not(target_os = "ios"))'.dependencies]
+tun-rs.workspace = true

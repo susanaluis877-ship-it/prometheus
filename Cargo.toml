@@ -8,6 +8,7 @@ members = [
     "crates/core-inbound",
     "crates/core-engine",
     "crates/core-daemon",
+    "crates/core-ios",
     "apps/desktop/src-tauri",
 ]
 

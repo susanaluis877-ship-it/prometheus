@@ -1,0 +1,5 @@
+// Copy this file to `LocalSigning.xcconfig` (gitignored) and fill in your Apple Developer Team ID
+// and unique reverse-DNS Bundle ID prefix before running on a physical iOS device.
+DEVELOPMENT_TEAM =
+APP_BUNDLE_ID = com.example.prometheus.ios
+APP_GROUP_ID = group.$(APP_BUNDLE_ID)

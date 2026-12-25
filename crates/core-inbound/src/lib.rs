@@ -1,5 +1,7 @@
 pub mod macos_net;
 pub mod mixed;
+pub mod packet_inbound;
+#[cfg(not(target_os = "ios"))]
 pub mod tun_inbound;
 
 use anyhow::Result;

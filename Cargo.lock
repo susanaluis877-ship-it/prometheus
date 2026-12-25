@@ -924,6 +924,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "core-ios"
+version = "0.1.0-beta.27"
+dependencies = [
+ "anyhow",
+ "core-config",
+ "core-engine",
+ "core-inbound",
+ "libc",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "core-outbound"
 version = "0.1.0-beta.27"
 dependencies = [

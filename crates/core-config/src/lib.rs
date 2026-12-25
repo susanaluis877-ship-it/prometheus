@@ -4,6 +4,7 @@ pub mod uri;
 
 use anyhow::{bail, Context, Result};
 use ipnet::Ipv4Net;
+#[cfg(not(target_os = "ios"))]
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -11,9 +12,13 @@ use std::fmt;
 use std::fs;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+#[cfg(not(target_os = "ios"))]
 use std::time::Duration;
+#[cfg(not(target_os = "ios"))]
 use tokio::sync::mpsc;
-use tracing::{info, warn};
+#[cfg(not(target_os = "ios"))]
+use tracing::info;
+use tracing::warn;
 use uuid::Uuid;
 
 /// Reserved target token inside a subscription representing its internal URL-Test fastest node.
@@ -1595,6 +1600,7 @@ fn validate_single_outbound(ob: &OutboundConfig) -> Result<()> {
 
 /// Spawns a background file watcher on `config_path` that emits newly validated `AppConfig`
 /// whenever the file is modified on disk.
+#[cfg(not(target_os = "ios"))]
 pub fn spawn_config_watcher(path: PathBuf) -> Result<(RecommendedWatcher, mpsc::Receiver<AppConfig>)> {
     let (raw_tx, mut raw_rx) = mpsc::unbounded_channel::<()>();
     let watch_target = path
@@ -1674,7 +1680,7 @@ mod tests {
         });
         cfg.subscriptions.push(SubscriptionConfig {
             id: "sub-1".to_string(),
-            name: "FlyintPro".to_string(),
+            name: "ExampleSub".to_string(),
             url: "https://example.com/sub".to_string(),
             updated_at_ms: 0,
             update_interval_hours: None,
@@ -1709,12 +1715,12 @@ mod tests {
             detour: None,
         });
 
-        // Valid: top-level rule targets `FlyintPro` (the subscription entity) and `Self-Reality`
-        cfg.rules.insert(0, "DOMAIN-SUFFIX,google.com,FlyintPro".to_string());
+        // Valid: top-level rule targets `ExampleSub` (the subscription entity) and `Self-Reality`
+        cfg.rules.insert(0, "DOMAIN-SUFFIX,google.com,ExampleSub".to_string());
         cfg.rules.insert(0, "DOMAIN-SUFFIX,ipinfo.io,Self-Reality".to_string());
         assert!(cfg.validate().is_ok());
 
-        // Invalid: top-level rule tries to target `USA 025` (encapsulated inside `FlyintPro`)!
+        // Invalid: top-level rule tries to target `USA 025` (encapsulated inside `ExampleSub`)!
         let mut bad_top = cfg.clone();
         bad_top.rules.insert(0, "DOMAIN-SUFFIX,openai.com,USA 025".to_string());
         assert!(bad_top.validate().is_err());
@@ -1724,12 +1730,12 @@ mod tests {
         bad_sub.subscriptions[0].internal_rules[0].target = "DIRECT".to_string();
         assert!(bad_sub.validate().is_err());
 
-        // Valid proxy chain: `Self-Reality` detours via `FlyintPro`
+        // Valid proxy chain: `Self-Reality` detours via `ExampleSub`
         let mut chained = cfg.clone();
-        chained.outbounds[0].set_detour(Some("FlyintPro".to_string()));
+        chained.outbounds[0].set_detour(Some("ExampleSub".to_string()));
         assert!(chained.validate().is_ok());
 
-        // Invalid cycle: `Self-Reality -> FlyintPro -> Self-Reality`
+        // Invalid cycle: `Self-Reality -> ExampleSub -> Self-Reality`
         chained.subscriptions[0].detour = Some("Self-Reality".to_string());
         assert!(chained.validate().is_err());
     }

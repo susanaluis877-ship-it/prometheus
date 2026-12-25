@@ -76,6 +76,9 @@ impl DnsEngine {
             system_resolvers: RwLock::new(Vec::new()),
             scoped_domain_resolvers: RwLock::new(Vec::new()),
             local_search_domains: RwLock::new(Vec::new()),
+            #[cfg(target_os = "ios")]
+            cache: Mutex::new(LruCache::new(NonZeroUsize::new(512).unwrap())),
+            #[cfg(not(target_os = "ios"))]
             cache: Mutex::new(LruCache::new(NonZeroUsize::new(2048).unwrap())),
             udp_exchange,
         }
