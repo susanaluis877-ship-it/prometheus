@@ -1044,21 +1044,14 @@ pub async fn download_and_install_update_impl(app: AppHandle) -> Result<()> {
         format!("已更新至 v{}，正在自动重启...", info.latest_version),
     );
 
-    // Spawn detached relauncher that waits for THIS old process PID to completely exit
-    // before launching the new `.app`, preventing LaunchServices / `RunEvent::Exit` races!
+    // Self-heal older LaunchAgent plists lacking `AbandonProcessGroup = true` on disk
+    crate::service::repair_launch_agent_plist_if_needed();
+
+    // Spawn a relauncher OUTSIDE the parent LaunchAgent job so even when upgrading from an
+    // older LaunchAgent loaded without `AbandonProcessGroup = true`, `launchd` exiting this
+    // process group cannot SIGKILL the relauncher before `open` runs.
     let old_pid = std::process::id();
-    let escaped_target = target_app.to_string_lossy().replace('\'', "'\\''");
-    let relaunch_script = format!(
-        "for i in $(seq 1 40); do kill -0 {pid} 2>/dev/null || break; sleep 0.1; done; sleep 0.25; open '{target}'",
-        pid = old_pid,
-        target = escaped_target
-    );
-    let _ = Command::new("/bin/sh")
-        .args(["-c", &relaunch_script])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
+    spawn_detached_macos_relauncher(&target_app, old_pid);
 
     // Irreversibly prevent `RunEvent::Exit` (and any in-flight frontend `ensure_daemon_running` poll)
     // from putting the newly handed-off daemon into standby or shutting it down during relaunch!
@@ -1067,6 +1060,102 @@ pub async fn download_and_install_update_impl(app: AppHandle) -> Result<()> {
     tokio::time::sleep(Duration::from_millis(120)).await;
     app.exit(0);
     Ok(())
+}
+
+/// Renders a one-shot transient LaunchAgent plist that runs in its own independent `gui/<uid>`
+/// launchd job (`AbandonProcessGroup = true`, `RunAtLoad = true`, `KeepAlive = false`).
+fn render_relaunch_job_plist(label: &str, relaunch_script: &str) -> String {
+    let label_xml = crate::service::xml_escape(label);
+    let script_xml = crate::service::xml_escape(relaunch_script);
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>{label}</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/sh</string>
+        <string>-c</string>
+        <string>{script}</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <false/>
+    <key>AbandonProcessGroup</key>
+    <true/>
+    <key>LimitLoadToSessionType</key>
+    <string>Aqua</string>
+</dict>
+</plist>
+"#,
+        label = label_xml,
+        script = script_xml,
+    )
+}
+
+fn spawn_detached_macos_relauncher(target_app: &Path, old_pid: u32) {
+    let escaped_target = target_app.to_string_lossy().replace('\'', "'\\''");
+
+    #[cfg(target_os = "macos")]
+    {
+        let uid = unsafe { libc::getuid() };
+        let label = format!("com.prometheus.router.relaunch.{}", old_pid);
+        let tmp_plist = PathBuf::from(format!("/tmp/{}.plist", label));
+        let escaped_plist = tmp_plist.to_string_lossy().replace('\'', "'\\''");
+        let job_script = format!(
+            "for i in $(seq 1 60); do kill -0 {pid} 2>/dev/null || break; sleep 0.1; done; \
+             sleep 0.3; \
+             /usr/bin/open '{target}' || /usr/bin/open -n '{target}'; \
+             rm -f '{plist}'; \
+             /bin/launchctl bootout gui/{uid}/{label} >/dev/null 2>&1 || true",
+            pid = old_pid,
+            target = escaped_target,
+            plist = escaped_plist,
+            uid = uid,
+            label = label,
+        );
+        let plist_xml = render_relaunch_job_plist(&label, &job_script);
+        if fs::write(&tmp_plist, plist_xml.as_bytes()).is_ok() {
+            let domain = format!("gui/{}", uid);
+            let service_target = format!("{}/{}", domain, label);
+            let _ = Command::new("/bin/launchctl")
+                .args(["bootout", &service_target])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            let boot_ok = Command::new("/bin/launchctl")
+                .args(["bootstrap", &domain, &tmp_plist.to_string_lossy()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if boot_ok {
+                return;
+            }
+            let _ = fs::remove_file(&tmp_plist);
+        }
+    }
+
+    // Fallback when `launchctl bootstrap gui/<uid>` is unavailable (e.g. non-Aqua session)
+    let fallback_script = format!(
+        "for i in $(seq 1 60); do kill -0 {pid} 2>/dev/null || break; sleep 0.1; done; \
+         sleep 0.3; \
+         /usr/bin/open '{target}' || /usr/bin/open -n '{target}'",
+        pid = old_pid,
+        target = escaped_target
+    );
+    let _ = Command::new("/bin/sh")
+        .args(["-c", &fallback_script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
 }
 
 fn replace_macos_app_bundle(staged_app: &Path, target_app: &Path) -> Result<()> {
@@ -1171,5 +1260,19 @@ bfcfb68acf711940f0e767d160756f804106f1851f9ed741a2d348e183348be9  Prometheus-v0.
             Some("bfcfb68acf711940f0e767d160756f804106f1851f9ed741a2d348e183348be9")
         );
         assert_eq!(parse_expected_sha256(sums, "nonexistent.zip"), None);
+    }
+
+    #[test]
+    fn test_render_relaunch_job_plist_sets_abandon_process_group_and_escapes_xml() {
+        let xml = render_relaunch_job_plist(
+            "com.prometheus.router.relaunch.1234",
+            "open '/Applications/Prometheus.app' && echo ok > /dev/null",
+        );
+        assert!(xml.contains("<string>com.prometheus.router.relaunch.1234</string>"));
+        assert!(xml.contains("<key>RunAtLoad</key>\n    <true/>"));
+        assert!(xml.contains("<key>KeepAlive</key>\n    <false/>"));
+        assert!(xml.contains("<key>AbandonProcessGroup</key>\n    <true/>"));
+        assert!(xml.contains("&amp;&amp;"));
+        assert!(xml.contains("&gt;"));
     }
 }
