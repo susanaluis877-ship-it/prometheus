@@ -257,7 +257,7 @@ export interface ConnectionRecord {
 export interface TelemetryEvent {
   status: EngineStatus;
   recent_connections: ConnectionRecord[];
-  events: RouterEvent[];
+  events?: RouterEvent[];
 }
 
 export interface UpdateCheckInfo {

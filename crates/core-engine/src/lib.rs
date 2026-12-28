@@ -178,7 +178,10 @@ pub struct EngineStatus {
 pub struct TelemetryEvent {
     pub status: EngineStatus,
     pub recent_connections: Vec<ConnectionRecord>,
-    pub events: Vec<RouterEvent>,
+    /// Populated on initial WebSocket connect and whenever `EventStore` mutates; omitted on
+    /// steady-state 1 Hz ticks to avoid re-serializing ~145 KB of resolved history every second.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub events: Option<Vec<RouterEvent>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -564,11 +567,15 @@ impl Engine {
             let mut prev_phys_ip = weak
                 .upgrade()
                 .and_then(|e| e.dialer.current_bound_ipv4());
+            let mut last_events_ver = weak
+                .upgrade()
+                .map(|e| e.events.version())
+                .unwrap_or(0);
             let mut tick = 0u64;
-            #[cfg(target_os = "ios")]
+            // 1 Hz tick matches 1-second speed sampling and avoids flooding WKWebView WebSockets
+            // with redundant multi-hundred-KB snapshots when the window is idle or App-Napped.
             let mut interval = tokio::time::interval(Duration::from_millis(1000));
-            #[cfg(not(target_os = "ios"))]
-            let mut interval = tokio::time::interval(Duration::from_millis(250));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
             loop {
                 interval.tick().await;
@@ -576,33 +583,28 @@ impl Engine {
                     break;
                 };
                 tick = tick.wrapping_add(1);
-                #[cfg(target_os = "ios")]
-                let speed_mod = 1u64;
-                #[cfg(not(target_os = "ios"))]
-                let speed_mod = 4u64;
-                if tick % speed_mod == 0 {
-                    let cur_up = eng.upload_total.load(Ordering::Relaxed);
-                    let cur_down = eng.download_total.load(Ordering::Relaxed);
-                    eng.upload_speed
-                        .store(cur_up.saturating_sub(prev_up), Ordering::Relaxed);
-                    eng.download_speed
-                        .store(cur_down.saturating_sub(prev_down), Ordering::Relaxed);
-                    prev_up = cur_up;
-                    prev_down = cur_down;
-                }
+                let cur_up = eng.upload_total.load(Ordering::Relaxed);
+                let cur_down = eng.download_total.load(Ordering::Relaxed);
+                eng.upload_speed
+                    .store(cur_up.saturating_sub(prev_up), Ordering::Relaxed);
+                eng.download_speed
+                    .store(cur_down.saturating_sub(prev_down), Ordering::Relaxed);
+                prev_up = cur_up;
+                prev_down = cur_down;
+
                 #[cfg(target_os = "ios")]
                 let flush_mod = 4u64;
                 #[cfg(not(target_os = "ios"))]
-                let flush_mod = 8u64;
+                let flush_mod = 2u64;
                 if tick % flush_mod == 0 {
                     eng.dns.fake_pool().flush_if_dirty();
                 }
-                // Detect Wi-Fi / corporate office <-> home IP roam (or periodic 30s VPN DNS refresh)
+                // Detect Wi-Fi / corporate office <-> home IP roam (every 5s) and periodic 30s DNS refresh
                 #[cfg(not(target_os = "ios"))]
-                if tick % 20 == 0 && eng._watcher.lock().is_some() && !eng.is_standby() {
+                if tick % 5 == 0 && eng._watcher.lock().is_some() && !eng.is_standby() {
                     let cur_ip = eng.dialer.current_bound_ipv4();
                     let ip_changed = cur_ip != prev_phys_ip;
-                    if ip_changed || tick % 120 == 0 {
+                    if ip_changed || tick % 30 == 0 {
                         prev_phys_ip = cur_ip;
                         let eng_net = eng.clone();
                         tokio::task::spawn_blocking(move || {
@@ -618,10 +620,17 @@ impl Engine {
                 let _ = &mut prev_phys_ip;
 
                 if eng.event_tx.receiver_count() > 0 {
+                    let cur_ver = eng.events.version();
+                    let events = if cur_ver != last_events_ver {
+                        last_events_ver = cur_ver;
+                        Some(eng.events.list())
+                    } else {
+                        None
+                    };
                     let evt = TelemetryEvent {
                         status: eng.status().await,
                         recent_connections: eng.recent_connections(),
-                        events: eng.events.list(),
+                        events,
                     };
                     let _ = eng.event_tx.send(evt);
                 }

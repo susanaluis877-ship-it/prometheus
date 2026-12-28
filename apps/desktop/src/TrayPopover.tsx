@@ -215,9 +215,14 @@ export default function TrayPopover() {
 
   const refreshData = useCallback(async () => {
     try {
-      const [st, cfg] = await Promise.all([api.getStatus(), api.getConfig()]);
+      const [st, cfg, conns] = await Promise.all([
+        api.getStatus(),
+        api.getConfig(),
+        api.getConnections(),
+      ]);
       setStatus(st);
       setConfig(cfg);
+      setConnections(conns.slice(0, 8));
     } catch {
       // ignore if daemon starting up
     }
@@ -320,30 +325,40 @@ export default function TrayPopover() {
     };
   }, [drillPeer, refreshData]);
 
-  // Initial fetch & live WebSocket telemetry stream
+  // Initial fetch & lightweight live WebSocket telemetry stream (`?lite=1`, max 8 recent conns)
   useEffect(() => {
     refreshData();
-    let ws: WebSocket | null = null;
+    let activeWs: WebSocket | null = null;
     let closed = false;
+    let daemonClosing = false;
+    let lastMessageAt = Date.now();
     let retry: ReturnType<typeof setTimeout> | null = null;
     let unlistenClosing: (() => void) | null = null;
+    let unlistenTrayWake: (() => void) | null = null;
 
-    listen("prometheus-daemon-closing", () => {
-      if (retry) clearTimeout(retry);
-      ws?.close();
-    })
-      .then((fn) => {
-        unlistenClosing = fn;
-      })
-      .catch(() => {});
+    const clearRetry = () => {
+      if (retry) {
+        clearTimeout(retry);
+        retry = null;
+      }
+    };
 
     const connect = () => {
-      ws = new WebSocket(DAEMON_WS);
+      if (closed || daemonClosing) return;
+      clearRetry();
+      const ws = new WebSocket(`${DAEMON_WS}?lite=1`);
+      activeWs = ws;
+      lastMessageAt = Date.now();
+
       ws.onopen = () => {
+        if (ws !== activeWs) return;
+        lastMessageAt = Date.now();
         setWsConnected(true);
         refreshData();
       };
       ws.onmessage = (ev) => {
+        if (ws !== activeWs) return;
+        lastMessageAt = Date.now();
         try {
           const data = JSON.parse(ev.data) as TelemetryEvent;
           setStatus(data.status);
@@ -353,27 +368,100 @@ export default function TrayPopover() {
         }
       };
       ws.onclose = () => {
+        if (ws !== activeWs) return;
+        activeWs = null;
         setWsConnected(false);
-        if (!closed) {
+        if (!closed && !daemonClosing) {
+          clearRetry();
           retry = setTimeout(() => {
             api
               .ensureDaemon()
               .catch(() => {})
               .finally(() => {
-                if (!closed) connect();
+                if (!closed && !daemonClosing) connect();
               });
           }, 1500);
         }
       };
-      ws.onerror = () => ws?.close();
+      ws.onerror = () => {
+        if (ws !== activeWs) return;
+        ws.close();
+      };
     };
+
+    const forceReconnect = () => {
+      if (closed || daemonClosing) return;
+      clearRetry();
+      const prev = activeWs;
+      activeWs = null;
+      if (prev) {
+        try {
+          prev.close();
+        } catch {
+          // ignore
+        }
+      }
+      setWsConnected(false);
+      connect();
+    };
+
+    const ensureFresh = () => {
+      if (closed || daemonClosing) return;
+      if (
+        !activeWs ||
+        activeWs.readyState !== WebSocket.OPEN ||
+        Date.now() - lastMessageAt > 3000
+      ) {
+        forceReconnect();
+      }
+    };
+
+    listen("prometheus-daemon-closing", () => {
+      daemonClosing = true;
+      clearRetry();
+      const prev = activeWs;
+      activeWs = null;
+      prev?.close();
+    })
+      .then((fn) => {
+        unlistenClosing = fn;
+      })
+      .catch(() => {});
+
+    listen("prometheus-tray-opened", () => {
+      ensureFresh();
+    })
+      .then((fn) => {
+        unlistenTrayWake = fn;
+      })
+      .catch(() => {});
+
+    const watchdog = setInterval(() => {
+      if (closed || daemonClosing) return;
+      if (activeWs && activeWs.readyState === WebSocket.OPEN && Date.now() - lastMessageAt > 5000) {
+        forceReconnect();
+      }
+    }, 2500);
+
+    const onWake = () => {
+      if (document.visibilityState === "hidden") return;
+      ensureFresh();
+    };
+    window.addEventListener("focus", onWake);
+    document.addEventListener("visibilitychange", onWake);
 
     connect();
     return () => {
       closed = true;
-      if (retry) clearTimeout(retry);
+      clearRetry();
+      clearInterval(watchdog);
+      window.removeEventListener("focus", onWake);
+      document.removeEventListener("visibilitychange", onWake);
       if (unlistenClosing) unlistenClosing();
-      ws?.close();
+      if (unlistenTrayWake) unlistenTrayWake();
+      const prev = activeWs;
+      activeWs = null;
+      prev?.close();
     };
   }, [refreshData]);
 

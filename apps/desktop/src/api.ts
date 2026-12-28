@@ -4,6 +4,7 @@ import type {
   AppConfig,
   BuiltinRulesConfig,
   BuiltinRulesetStatus,
+  ConnectionRecord,
   EngineStatus,
   NodeProbeResult,
   OutboundConfig,
@@ -129,6 +130,7 @@ export const api = {
 
   getStatus: () => request<EngineStatus>("/api/status"),
   getConfig: () => request<AppConfig>("/api/config"),
+  getConnections: () => request<ConnectionRecord[]>("/api/connections"),
   closeConnection: (id: number) =>
     request<{ ok: boolean; closed: boolean }>("/api/connections/close", {
       method: "POST",

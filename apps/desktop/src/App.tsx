@@ -842,14 +842,16 @@ export default function App() {
   const refreshAll = useCallback(async () => {
     try {
       await api.ensureDaemon();
-      const [st, cfg, evts] = await Promise.all([
+      const [st, cfg, evts, conns] = await Promise.all([
         api.getStatus(),
         api.getConfig(),
         api.getEvents(),
+        api.getConnections(),
       ]);
       setStatus(st);
       setConfig(cfg);
       setEvents(evts);
+      setConnections(conns);
     } catch (e: unknown) {
       notify("err", e instanceof Error ? e.message : String(e));
     }
@@ -907,34 +909,53 @@ export default function App() {
   }, [refreshAll]);
 
   useEffect(() => {
-    let ws: WebSocket | null = null;
+    let activeWs: WebSocket | null = null;
     let closedByUnmount = false;
+    let daemonClosing = false;
+    let lastMessageAt = Date.now();
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
     let unlistenClosing: (() => void) | null = null;
 
-    listen("prometheus-daemon-closing", () => {
-      if (retryTimer) clearTimeout(retryTimer);
-      ws?.close();
-    })
-      .then((fn) => {
-        unlistenClosing = fn;
-      })
-      .catch(() => {});
+    const clearRetry = () => {
+      if (retryTimer) {
+        clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+    };
+
+    const syncSnapshot = () => {
+      Promise.all([
+        api.getStatus(),
+        api.getConfig(),
+        api.getEvents(),
+        api.getConnections(),
+      ])
+        .then(([st, cfg, evts, conns]) => {
+          setStatus(st);
+          setConfig(cfg);
+          setEvents(evts);
+          setConnections(conns);
+        })
+        .catch(() => {});
+    };
 
     const connectWs = () => {
-      ws = new WebSocket(DAEMON_WS);
+      if (closedByUnmount || daemonClosing) return;
+      clearRetry();
+      const ws = new WebSocket(DAEMON_WS);
+      activeWs = ws;
+      lastMessageAt = Date.now();
+
       ws.onopen = () => {
+        if (ws !== activeWs) return;
+        lastMessageAt = Date.now();
         setWsConnected(true);
-        // Always sync authoritative `AppConfig` whenever daemon starts / reconnects!
-        Promise.all([api.getStatus(), api.getConfig(), api.getEvents()])
-          .then(([st, cfg, evts]) => {
-            setStatus(st);
-            setConfig(cfg);
-            setEvents(evts);
-          })
-          .catch(() => {});
+        // Always sync authoritative config + live connections whenever daemon starts / reconnects!
+        syncSnapshot();
       };
       ws.onmessage = (ev) => {
+        if (ws !== activeWs) return;
+        lastMessageAt = Date.now();
         try {
           const data = JSON.parse(ev.data) as TelemetryEvent;
           setStatus(data.status);
@@ -945,27 +966,92 @@ export default function App() {
         }
       };
       ws.onclose = () => {
+        if (ws !== activeWs) return;
+        activeWs = null;
         setWsConnected(false);
-        if (!closedByUnmount) {
+        if (!closedByUnmount && !daemonClosing) {
+          clearRetry();
           retryTimer = setTimeout(() => {
             api
               .ensureDaemon()
               .catch(() => {})
               .finally(() => {
-                if (!closedByUnmount) connectWs();
+                if (!closedByUnmount && !daemonClosing) connectWs();
               });
           }, 1200);
         }
       };
-      ws.onerror = () => ws?.close();
+      ws.onerror = () => {
+        if (ws !== activeWs) return;
+        ws.close();
+      };
     };
+
+    const forceReconnect = () => {
+      if (closedByUnmount || daemonClosing) return;
+      clearRetry();
+      const prev = activeWs;
+      activeWs = null;
+      if (prev) {
+        try {
+          prev.close();
+        } catch {
+          // ignore
+        }
+      }
+      setWsConnected(false);
+      connectWs();
+    };
+
+    listen("prometheus-daemon-closing", () => {
+      daemonClosing = true;
+      clearRetry();
+      const prev = activeWs;
+      activeWs = null;
+      prev?.close();
+    })
+      .then((fn) => {
+        unlistenClosing = fn;
+      })
+      .catch(() => {});
+
+    // Stale-stream watchdog: recovers automatically if WKWebView / App Nap stalls TCP receive
+    // without firing `ws.onclose` (daemon broadcasts at 1 Hz, so >5s silence means stalled).
+    const watchdog = setInterval(() => {
+      if (closedByUnmount || daemonClosing) return;
+      if (activeWs && activeWs.readyState === WebSocket.OPEN && Date.now() - lastMessageAt > 5000) {
+        forceReconnect();
+        syncSnapshot();
+      }
+    }, 2000);
+
+    const onWake = () => {
+      if (closedByUnmount || daemonClosing) return;
+      if (document.visibilityState === "hidden") return;
+      if (
+        !activeWs ||
+        activeWs.readyState !== WebSocket.OPEN ||
+        Date.now() - lastMessageAt > 3000
+      ) {
+        forceReconnect();
+      } else {
+        syncSnapshot();
+      }
+    };
+    window.addEventListener("focus", onWake);
+    document.addEventListener("visibilitychange", onWake);
 
     connectWs();
     return () => {
       closedByUnmount = true;
-      if (retryTimer) clearTimeout(retryTimer);
+      clearRetry();
+      clearInterval(watchdog);
+      window.removeEventListener("focus", onWake);
+      document.removeEventListener("visibilitychange", onWake);
       if (unlistenClosing) unlistenClosing();
-      ws?.close();
+      const prev = activeWs;
+      activeWs = null;
+      prev?.close();
     };
   }, []);
 

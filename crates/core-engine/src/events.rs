@@ -4,6 +4,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
@@ -48,6 +49,7 @@ pub struct RouterEvent {
 pub struct EventStore {
     storage_path: PathBuf,
     events: Mutex<Vec<RouterEvent>>,
+    version: AtomicU64,
 }
 
 impl EventStore {
@@ -63,7 +65,13 @@ impl EventStore {
         Self {
             storage_path,
             events: Mutex::new(events),
+            version: AtomicU64::new(1),
         }
+    }
+
+    #[inline]
+    pub fn version(&self) -> u64 {
+        self.version.load(Ordering::Relaxed)
     }
 
     pub fn list(&self) -> Vec<RouterEvent> {
@@ -249,6 +257,7 @@ impl EventStore {
     }
 
     fn persist_locked(&self, list: &[RouterEvent]) {
+        self.version.fetch_add(1, Ordering::Relaxed);
         if let Ok(json) = serde_json::to_string_pretty(list) {
             let _ = core_config::write_file_atomic_preserving_user(
                 &self.storage_path,

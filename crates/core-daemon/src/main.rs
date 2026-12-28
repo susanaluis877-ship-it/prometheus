@@ -1,7 +1,7 @@
 use anyhow::Result;
 use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::{HeaderMap, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -1121,39 +1121,98 @@ fn spawn_handoff_successor(plan: &HandoffPlan, config_path: &Path) {
     }
 }
 
-async fn ws_events(
-    ws: WebSocketUpgrade,
-    State(st): State<DaemonState>,
-) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_ws(socket, st))
+#[derive(Debug, Default, Deserialize)]
+struct WsEventsQuery {
+    #[serde(default)]
+    lite: bool,
+    #[serde(default)]
+    max_connections: Option<usize>,
 }
 
-async fn handle_ws(mut socket: WebSocket, st: DaemonState) {
-    let mut rx = st.engine.subscribe_events();
-    let initial = TelemetryEvent {
-        status: st.engine.status().await,
-        recent_connections: st.engine.recent_connections(),
-        events: st.engine.list_events(),
+const WS_SEND_TIMEOUT: Duration = Duration::from_secs(3);
+
+fn shape_ws_telemetry(
+    mut evt: TelemetryEvent,
+    lite: bool,
+    max_connections: Option<usize>,
+    is_initial: bool,
+) -> TelemetryEvent {
+    let limit = max_connections.or(if lite { Some(8) } else { None });
+    if let Some(n) = limit {
+        evt.recent_connections.truncate(n);
+    }
+    if lite && !is_initial {
+        evt.events = None;
+    }
+    evt
+}
+
+async fn send_ws_telemetry(socket: &mut WebSocket, evt: &TelemetryEvent) -> bool {
+    let Ok(txt) = serde_json::to_string(evt) else {
+        return true;
     };
-    if let Ok(txt) = serde_json::to_string(&initial) {
-        if socket.send(Message::Text(txt)).await.is_err() {
-            return;
-        }
+    matches!(
+        tokio::time::timeout(WS_SEND_TIMEOUT, socket.send(Message::Text(txt))).await,
+        Ok(Ok(()))
+    )
+}
+
+async fn ws_events(
+    ws: WebSocketUpgrade,
+    Query(query): Query<WsEventsQuery>,
+    State(st): State<DaemonState>,
+) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_ws(socket, st, query))
+}
+
+async fn handle_ws(mut socket: WebSocket, st: DaemonState, query: WsEventsQuery) {
+    let mut rx = st.engine.subscribe_events();
+    let initial = shape_ws_telemetry(
+        TelemetryEvent {
+            status: st.engine.status().await,
+            recent_connections: st.engine.recent_connections(),
+            events: if query.lite {
+                None
+            } else {
+                Some(st.engine.list_events())
+            },
+        },
+        query.lite,
+        query.max_connections,
+        true,
+    );
+    if !send_ws_telemetry(&mut socket, &initial).await {
+        return;
     }
 
     loop {
         tokio::select! {
             _ = st.shutdown_notify.notified() => {
-                let _ = socket.close().await;
+                let _ = tokio::time::timeout(Duration::from_millis(300), socket.close()).await;
                 break;
+            }
+            maybe_in = socket.recv() => {
+                match maybe_in {
+                    Some(Ok(Message::Ping(payload))) => {
+                        if tokio::time::timeout(WS_SEND_TIMEOUT, socket.send(Message::Pong(payload)))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
+                        break;
+                    }
+                    Some(Ok(_)) => {}
+                }
             }
             maybe_evt = rx.recv() => {
                 match maybe_evt {
                     Ok(evt) => {
-                        if let Ok(txt) = serde_json::to_string(&evt) {
-                            if socket.send(Message::Text(txt)).await.is_err() {
-                                break;
-                            }
+                        let shaped = shape_ws_telemetry(evt, query.lite, query.max_connections, false);
+                        if !send_ws_telemetry(&mut socket, &shaped).await {
+                            break;
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
@@ -1161,5 +1220,105 @@ async fn handle_ws(mut socket: WebSocket, st: DaemonState) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core_config::RoutingMode;
+    use core_engine::{BuiltinRulesetStatus, ConnectionRecord, EngineStatus, RouterEvent, TrafficSnapshot};
+
+    fn dummy_telemetry(conn_count: usize, with_events: bool) -> TelemetryEvent {
+        let status = EngineStatus {
+            running: true,
+            pid: 1,
+            version: "0.1.0".into(),
+            is_root: false,
+            service_mode: false,
+            standby: false,
+            config_path: String::new(),
+            mixed_port: 7890,
+            bind_address: "127.0.0.1".into(),
+            allow_lan: false,
+            lan_ip: None,
+            system_proxy_enabled: false,
+            tun_enabled: false,
+            tun_interface: None,
+            physical_interface: None,
+            mode: RoutingMode::Rule,
+            selected_global: None,
+            outbound_names: vec![],
+            sub_active_defaults: HashMap::new(),
+            node_telemetry: HashMap::new(),
+            unresolved_events: 0,
+            builtin_ruleset: BuiltinRulesetStatus {
+                source_label: String::new(),
+                updated_at_ms: None,
+                geoip_cn_count: 0,
+                geosite_cn_count: 0,
+                apple_cn_count: 0,
+                ads_count: 0,
+            },
+            traffic: TrafficSnapshot::default(),
+        };
+        let conns = (0..conn_count)
+            .map(|i| ConnectionRecord {
+                id: i as u64,
+                timestamp_ms: 0,
+                closed_at_ms: None,
+                inbound: "TUN".into(),
+                source: "198.18.0.1:1000".into(),
+                process_pid: None,
+                process_name: None,
+                process_path: None,
+                destination: "example.com:443".into(),
+                resolved_ip: None,
+                matched_rule: "FINAL".into(),
+                outbound: "DIRECT".into(),
+                status: "active".into(),
+                error_message: None,
+                upload_bytes: 0,
+                download_bytes: 0,
+            })
+            .collect();
+        let events = with_events.then(|| {
+            vec![RouterEvent {
+                id: "evt-1".into(),
+                created_at_ms: 0,
+                updated_at_ms: 0,
+                kind: core_engine::EventKind::RuleTargetOffline,
+                severity: core_engine::EventSeverity::Warning,
+                subscription_id: "sub-1".into(),
+                subscription_name: "Demo".into(),
+                rule_id: "r1".into(),
+                rule_expr: "example.com".into(),
+                failed_node: "Node-A".into(),
+                expected_country: None,
+                backup_node: None,
+                blocked_hits: 1,
+                message: "demo".into(),
+                resolved: true,
+            }]
+        });
+        TelemetryEvent {
+            status,
+            recent_connections: conns,
+            events,
+        }
+    }
+
+    #[test]
+    fn test_shape_ws_telemetry_lite_trims_connections_and_omits_unchanged_events() {
+        let full = dummy_telemetry(50, true);
+        let lite_tick = shape_ws_telemetry(full.clone(), true, None, false);
+        assert_eq!(lite_tick.recent_connections.len(), 8);
+        assert!(lite_tick.events.is_none());
+        let json = serde_json::to_string(&lite_tick).unwrap();
+        assert!(!json.contains("\"events\""));
+
+        let custom_cap = shape_ws_telemetry(full, false, Some(3), false);
+        assert_eq!(custom_cap.recent_connections.len(), 3);
+        assert!(custom_cap.events.is_some());
     }
 }
